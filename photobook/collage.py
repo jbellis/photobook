@@ -1456,13 +1456,13 @@ def main(argv: list[str]) -> int:
         print("No supported images found.", file=sys.stderr)
         return 1
 
-    # Project-specific cache based on the absolute output directory path
+    # Project-specific cache based on the absolute input directory path
     cfg.debug_ascii = args.debug
     cfg.render = args.render
 
     # Create a readable key by replacing filesystem-unfriendly chars with underscores
-    abs_out = str(out_dir.resolve())
-    project_key = "".join([c if c.isalnum() else "_" for c in abs_out]).strip("_")
+    abs_input = str(input_dir.resolve())
+    project_key = "".join([c if c.isalnum() else "_" for c in abs_input]).strip("_")
     cache_base = Path("~/.cache/photobook").expanduser() / project_key
     cache_base.mkdir(parents=True, exist_ok=True)
 
