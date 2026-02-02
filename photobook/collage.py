@@ -1655,7 +1655,7 @@ class CPSatPlacer:
 
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = (
-            30.0  # Allow more time for hierarchical optimization
+            10.0  # Allow more time for hierarchical optimization
         )
         status = solver.Solve(model)
 
