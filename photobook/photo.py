@@ -42,6 +42,12 @@ class Photo:
         default_factory=list
     )  # in grid units relative to inner top-left
 
+    # Hero crop info (in original pixels, 0 = no crop, use full image)
+    crop_x: int = 0
+    crop_y: int = 0
+    crop_w: int = 0  # 0 means no crop
+    crop_h: int = 0
+
     @property
     def inner_w_in(self) -> float:
         """Inner width in inches (computed from grid units)."""

@@ -46,10 +46,17 @@ Specify exactly one action to Brokk, as well as your --goal explaining what you 
 
 Use --code when you know what files to changes, --lutz when you don't.
 
-## ALWAYS USE `brokk` TO FIND IMPLEMENTATION DETAILS. (Unless you really need string search semantics.)
+## ALWAYS USE `brokk` TO FIND IMPLEMENTATION DETAILS AND READ CODE EXCERPTS.
 
-Use the Context Engine actions for low level control. --scan is particularly useful when you don't know yet
-where to start. --search is "Brokk take the wheel."
+--scan will give you a quick overview when you don't know where to start
+--search will give you deeper understanding than search
+
+--list-symbols searches for exactly symbols not substrings, almost always this is what you prefer
+--list-source is much faster and more accurate than reading by line ranges
+--list-directory is faster and more informative than find + cat |head
+--list-summary is a better way to get a more detailed overview of what's in a file
+--list-usages is faster and more accurate than substring search
+
 
 # The project
 

@@ -128,7 +128,7 @@ def natural_sort_key(s: str) -> list[Any]:
 
 def _sort_photos(photos: list[Photo]) -> list[Photo]:
     """Consistent sort key: chronological with filename tiebreak."""
-    return sorted(photos, key=lambda m: (m.capture_dt, m.path))
+    return sorted(photos, key=lambda m: (m.capture_dt, natural_sort_key(str(m.path))))
 
 
 # --------------------------- Data model ---------------------------
@@ -209,6 +209,11 @@ class Placement:
     # Actual pixel dimensions for rendering (may be smaller than grid-based dims)
     inner_w_px: int = 0
     inner_h_px: int = 0
+    # Hero crop info (in original pixels, 0 = no crop)
+    crop_x: int = 0
+    crop_y: int = 0
+    crop_w: int = 0
+    crop_h: int = 0
 
 
 @dataclass
@@ -238,7 +243,7 @@ def discover_images(input_dir: Path) -> list[Path]:
             continue
         if ext in SUPPORTED_EXTS:
             files.append(p)
-    files.sort()
+    files.sort(key=lambda p: natural_sort_key(str(p)))
     return files
 
 
@@ -689,7 +694,9 @@ class CPSatPlacer:
             model.Add(nt_cov == 0).OnlyEnforceIf(is_non_terminal.Not())
             non_terminal_covs.append(nt_cov)
 
-        coverage_score = model.NewIntVar(0, max_possible_area * self.max_pages, "cov_score")
+        coverage_score = model.NewIntVar(
+            0, max_possible_area * self.max_pages, "cov_score"
+        )
         model.Add(coverage_score == sum(non_terminal_covs))
 
         # Hierarchical optimization
@@ -778,6 +785,259 @@ def calculate_page_coverage(page: PageLayout, cfg: Config) -> float:
         total_visible += visible
 
     return total_visible / live_area if live_area > 0 else 0.0
+
+
+def create_hero_page(photo: Photo, cfg: Config) -> PageLayout:
+    """Create a dedicated page for a hero photo, centered and maximally sized.
+
+    Attempts to crop to page aspect ratio (14:11) centered on faces if possible,
+    otherwise falls back to original aspect ratio centered on page.
+    """
+    from photobook.rect import inches_to_grid_ceil
+
+    page_aspect = cfg.page_w_in / cfg.page_h_in  # 14/11 ≈ 1.273
+    live_w_in = cfg.page_w_in - 2 * cfg.margin_in  # 13.5"
+    live_h_in = cfg.page_h_in - 2 * cfg.margin_in  # 10.5"
+
+    # Start with original photo dimensions in inches
+    orig_w_in = photo.w_px / cfg.dpi
+    orig_h_in = photo.h_px / cfg.dpi
+
+    # Default: no crop (use full image)
+    crop_x, crop_y, crop_w, crop_h = 0, 0, 0, 0
+    final_w_in, final_h_in = orig_w_in, orig_h_in
+
+    # Try to crop to page aspect ratio, centered on faces
+    if photo.face_boxes_px:
+        # Compute bounding box of all faces in original pixels
+        face_min_x = min(fb[0] for fb in photo.face_boxes_px)
+        face_min_y = min(fb[1] for fb in photo.face_boxes_px)
+        face_max_x = max(fb[2] for fb in photo.face_boxes_px)
+        face_max_y = max(fb[3] for fb in photo.face_boxes_px)
+        face_cx = (face_min_x + face_max_x) / 2
+        face_cy = (face_min_y + face_max_y) / 2
+        face_bbox_w = face_max_x - face_min_x
+        face_bbox_h = face_max_y - face_min_y
+
+        # Determine crop dimensions that match page aspect ratio
+        orig_aspect = photo.w_px / photo.h_px
+        if orig_aspect > page_aspect:
+            # Photo is wider than page aspect, crop width
+            target_crop_h = photo.h_px
+            target_crop_w = int(target_crop_h * page_aspect)
+        else:
+            # Photo is taller than page aspect, crop height
+            target_crop_w = photo.w_px
+            target_crop_h = int(target_crop_w / page_aspect)
+
+        # Check if face bounding box fits within the crop
+        # Add some padding around faces (20% of face bbox size)
+        face_pad_x = face_bbox_w * 0.2
+        face_pad_y = face_bbox_h * 0.2
+        required_w = face_bbox_w + 2 * face_pad_x
+        required_h = face_bbox_h + 2 * face_pad_y
+
+        if target_crop_w >= required_w and target_crop_h >= required_h:
+            # Faces fit within the crop, center crop on face center
+            crop_w = target_crop_w
+            crop_h = target_crop_h
+
+            # Center the crop on faces, then clamp to image bounds
+            crop_x = int(face_cx - crop_w / 2)
+            crop_y = int(face_cy - crop_h / 2)
+
+            # Clamp to image bounds
+            crop_x = max(0, min(crop_x, photo.w_px - crop_w))
+            crop_y = max(0, min(crop_y, photo.h_px - crop_h))
+
+            final_w_in = crop_w / cfg.dpi
+            final_h_in = crop_h / cfg.dpi
+        # else: faces don't fit in cropped area, use original dimensions
+
+    # Scale to fit within live area
+    scale = min(live_w_in / final_w_in, live_h_in / final_h_in, 1.0)
+    inner_w_in = final_w_in * scale
+    inner_h_in = final_h_in * scale
+
+    # Convert to pixels and grid
+    inner_w_px = int(round(inner_w_in * cfg.dpi))
+    inner_h_px = int(round(inner_h_in * cfg.dpi))
+    inner_w_grid = inches_to_grid_ceil(inner_w_in)
+    inner_h_grid = inches_to_grid_ceil(inner_h_in)
+    outer_w_grid = inner_w_grid + 2 * cfg.margin_grid
+    outer_h_grid = inner_h_grid + 2 * cfg.margin_grid
+
+    # Center on page
+    outer_x = (cfg.page_w_grid - outer_w_grid) // 2
+    outer_y = (cfg.page_h_grid - outer_h_grid) // 2
+    inner_x = outer_x + cfg.margin_grid
+    inner_y = outer_y + cfg.margin_grid
+
+    outer = GridRect(outer_x, outer_y, outer_w_grid, outer_h_grid)
+    inner = GridRect(inner_x, inner_y, inner_w_grid, inner_h_grid)
+
+    # Compute face rects in page coordinates (accounting for crop and scale)
+    face_rects_page: list[GridRect] = []
+    face_safe_rects_page: list[GridRect] = []
+
+    if crop_w > 0:
+        # Cropped: faces need to be translated relative to crop origin, then scaled
+        for fb in photo.face_boxes_px:
+            # Face in crop coordinates
+            fx1 = fb[0] - crop_x
+            fy1 = fb[1] - crop_y
+            fx2 = fb[2] - crop_x
+            fy2 = fb[3] - crop_y
+
+            # Skip faces outside crop region
+            if fx2 < 0 or fy2 < 0 or fx1 > crop_w or fy1 > crop_h:
+                continue
+
+            # Clamp to crop bounds
+            fx1 = max(0, fx1)
+            fy1 = max(0, fy1)
+            fx2 = min(crop_w, fx2)
+            fy2 = min(crop_h, fy2)
+
+            # Scale to rendered size
+            s = inner_w_px / crop_w  # scale factor from crop to rendered
+            fx1_scaled = fx1 * s
+            fy1_scaled = fy1 * s
+            fw_scaled = (fx2 - fx1) * s
+            fh_scaled = (fy2 - fy1) * s
+
+            # Convert to inches then grid
+            fx_in = fx1_scaled / cfg.dpi
+            fy_in = fy1_scaled / cfg.dpi
+            fw_in = fw_scaled / cfg.dpi
+            fh_in = fh_scaled / cfg.dpi
+
+            if fw_in > 0.001 and fh_in > 0.001:
+                from photobook.rect import GRID_INCHES
+
+                gx = int(fx_in / GRID_INCHES) + inner_x
+                gy = int(fy_in / GRID_INCHES) + inner_y
+                gw = inches_to_grid_ceil(fw_in)
+                gh = inches_to_grid_ceil(fh_in)
+                if gw >= 1 and gh >= 1:
+                    fr = GridRect(gx, gy, gw, gh)
+                    face_rects_page.append(fr)
+                    face_safe_rects_page.append(fr.expanded(cfg.face_safe_grid))
+    else:
+        # No crop: use original face positions, scaled
+        s = inner_w_px / photo.w_px
+        for fb in photo.face_boxes_px:
+            fx1_scaled = fb[0] * s
+            fy1_scaled = fb[1] * s
+            fw_scaled = (fb[2] - fb[0]) * s
+            fh_scaled = (fb[3] - fb[1]) * s
+
+            fx_in = fx1_scaled / cfg.dpi
+            fy_in = fy1_scaled / cfg.dpi
+            fw_in = fw_scaled / cfg.dpi
+            fh_in = fh_scaled / cfg.dpi
+
+            if fw_in > 0.001 and fh_in > 0.001:
+                from photobook.rect import GRID_INCHES
+
+                gx = int(fx_in / GRID_INCHES) + inner_x
+                gy = int(fy_in / GRID_INCHES) + inner_y
+                gw = inches_to_grid_ceil(fw_in)
+                gh = inches_to_grid_ceil(fh_in)
+                if gw >= 1 and gh >= 1:
+                    fr = GridRect(gx, gy, gw, gh)
+                    face_rects_page.append(fr)
+                    face_safe_rects_page.append(fr.expanded(cfg.face_safe_grid))
+
+    placement = Placement(
+        photo_id=photo.id,
+        path=photo.path,
+        face_count=photo.face_count,
+        outer=outer,
+        inner=inner,
+        face_rects_page=face_rects_page,
+        face_safe_rects_page=face_safe_rects_page,
+        inner_area=inner.area,
+        occluded_area_est=0,
+        inner_w_px=inner_w_px,
+        inner_h_px=inner_h_px,
+        crop_x=crop_x,
+        crop_y=crop_y,
+        crop_w=crop_w,
+        crop_h=crop_h,
+    )
+
+    return PageLayout(placements=[placement])
+
+
+def find_optimal_insertion(
+    hero: Photo,
+    pages: list[PageLayout],
+    photo_map: dict[int, Photo],
+) -> int:
+    """Find page index that minimizes chronological disorder.
+
+    For each candidate position pos in 0..len(pages):
+    - Count photos on pages [0..pos) with capture_dt > hero.capture_dt -> after_before
+    - Count photos on pages [pos..end] with capture_dt < hero.capture_dt -> before_after
+    - Cost = after_before + before_after
+
+    Returns position with minimum cost.
+    """
+    if not pages:
+        return 0
+
+    hero_dt = hero.capture_dt
+
+    # Precompute: for each page, count of photos with dt > hero_dt and dt < hero_dt
+    page_after_hero: list[int] = []  # photos on page with dt > hero_dt
+    page_before_hero: list[int] = []  # photos on page with dt < hero_dt
+
+    for pg in pages:
+        after_count = 0
+        before_count = 0
+        for pl in pg.placements:
+            p = photo_map.get(pl.photo_id)
+            if p is None:
+                continue
+            if p.capture_dt > hero_dt:
+                after_count += 1
+            elif p.capture_dt < hero_dt:
+                before_count += 1
+        page_after_hero.append(after_count)
+        page_before_hero.append(before_count)
+
+    # Precompute cumulative sums for efficient range queries
+    # after_before[pos] = sum of photos with dt > hero_dt on pages [0..pos)
+    # before_after[pos] = sum of photos with dt < hero_dt on pages [pos..end]
+    n = len(pages)
+
+    # Cumulative sum of after_count from start
+    cum_after = [0] * (n + 1)
+    for i in range(n):
+        cum_after[i + 1] = cum_after[i] + page_after_hero[i]
+
+    # Cumulative sum of before_count from end (suffix sum)
+    cum_before_suffix = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        cum_before_suffix[i] = cum_before_suffix[i + 1] + page_before_hero[i]
+
+    # Find position with minimum cost
+    best_pos = 0
+    best_cost = float("inf")
+
+    for pos in range(n + 1):
+        # after_before: photos on pages [0..pos) with dt > hero_dt
+        after_before = cum_after[pos]
+        # before_after: photos on pages [pos..n) with dt < hero_dt
+        before_after = cum_before_suffix[pos]
+        cost = after_before + before_after
+
+        if cost < best_cost:
+            best_cost = cost
+            best_pos = pos
+
+    return best_pos
 
 
 def improve_underfilled_pages(
@@ -1079,6 +1339,13 @@ def render_gpu_jpg_pages(
             img_gpu = nj.decode(raw_bytes)
             im = Image.fromarray(cp.asnumpy(img_gpu))
             im = ImageOps.exif_transpose(im).convert("RGB")
+
+            # Apply crop if specified (hero photos)
+            if pl.crop_w > 0 and pl.crop_h > 0:
+                im = im.crop(
+                    (pl.crop_x, pl.crop_y, pl.crop_x + pl.crop_w, pl.crop_y + pl.crop_h)
+                )
+
             im = im.resize((iw_px, ih_px), resample=Image.Resampling.BILINEAR)
             img_resized_gpu = cp.asarray(im)
 
@@ -1238,9 +1505,20 @@ def render_pdf(pages: list[PageLayout], cfg: Config, out_pdf: Path) -> None:
 
     c = rl_canvas.Canvas(str(out_pdf), pagesize=(Wpt, Hpt))
 
-    def _load_resized(path: str, w: int, h: int) -> Image.Image:
+    def _load_resized(
+        path: str,
+        w: int,
+        h: int,
+        crop_x: int = 0,
+        crop_y: int = 0,
+        crop_w: int = 0,
+        crop_h: int = 0,
+    ) -> Image.Image:
         with Image.open(path) as im0:
             im = ImageOps.exif_transpose(im0).convert("RGB")
+            # Apply crop if specified (hero photos)
+            if crop_w > 0 and crop_h > 0:
+                im = im.crop((crop_x, crop_y, crop_x + crop_w, crop_y + crop_h))
             if im.size != (w, h):
                 im = im.resize((w, h), resample=Image.Resampling.LANCZOS)
             return im
@@ -1301,7 +1579,9 @@ def render_pdf(pages: list[PageLayout], cfg: Config, out_pdf: Path) -> None:
                 cfg.page_h_in - (inner_y_in + inner_h_in_actual)
             ) * 72.0 - edge_offset_y_pt
 
-            im = _load_resized(pl.path, iw_px, ih_px)
+            im = _load_resized(
+                pl.path, iw_px, ih_px, pl.crop_x, pl.crop_y, pl.crop_w, pl.crop_h
+            )
             c.drawImage(
                 ImageReader(im), ix_pt, iy_pt, width=iw_pt, height=ih_pt, mask="auto"
             )
@@ -1663,7 +1943,35 @@ def main(argv: list[str]) -> int:
             return 1
         print(f"Filtering to groups: {sorted(requested_indices)}", file=sys.stderr)
 
-    # Plan each group sequentially to support carry-forward logic
+    # Extract hero photos (5+ faces with sufficient resolution for large display)
+    # This must happen AFTER group filtering so we only get heroes from filtered groups.
+    hero_threshold_in = 8.0  # same as 3+ face threshold
+    heroes: list[Photo] = []
+
+    # Flatten the filtered groups to extract heroes and rebuild groups without them
+    filtered_metas = [p for g in groups for p in g]
+    regular_metas_set = []
+
+    for m in filtered_metas:
+        short_px = min(m.w_px, m.h_px)
+        if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
+            heroes.append(m)
+        else:
+            regular_metas_set.append(m)
+
+    if heroes:
+        print(
+            f"Hero photos extracted from filtered groups: {len(heroes)} (will get dedicated pages)",
+            file=sys.stderr,
+        )
+        # Re-build groups from the remaining regular photos to ensure groups don't contain heroes
+        groups = build_day_groups(
+            regular_metas_set, target_group_size=int(args.groupsize)
+        )
+
+    # Map photo IDs back to Photo objects for reconstruction during carry-forward
+    # Using filtered_metas ensures we have all photos (including heroes) available for mapping
+    metas = regular_metas_set
     group_layouts: list[GroupLayout] = []
     carried_photos: list[Photo] = []
 
@@ -1709,9 +2017,28 @@ def main(argv: list[str]) -> int:
     for gl in group_layouts:
         pages.extend(gl.pages)
 
+    # Insert hero pages at optimal chronological positions
+    if heroes:
+        # Build photo lookup for date comparison (includes both regular and hero photos)
+        all_photo_map = {p.id: p for p in regular_metas_set + heroes}
+
+        # Create hero pages and sort by capture_dt (process in reverse to preserve indices)
+        hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
+        hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
+
+        for hero_photo, hero_page in hero_pages:
+            pos = find_optimal_insertion(hero_photo, pages, all_photo_map)
+            pages.insert(pos, hero_page)
+
+        print(
+            f"Inserted {len(heroes)} hero pages at optimal positions",
+            file=sys.stderr,
+        )
+
     all_placements = [pl for pg in pages for pl in pg.placements]
+    total_photos = len(regular_metas_set) + len(heroes)
     print(
-        f"Layout summary: Pages={len(pages)}, Photos={len(all_placements)}/{len(metas)}",
+        f"Layout summary: Pages={len(pages)}, Photos={len(all_placements)}/{total_photos}",
         file=sys.stderr,
     )
 
