@@ -252,7 +252,6 @@ class Config:
     scale: float = 1.0
 
     # debug overlays
-    show_grid: bool = False
     debug_ascii: bool = False
 
     # placement search (per-photo)
@@ -735,13 +734,14 @@ def _placement_valid(
     if photo.face_count == 0:
         overlap_allowed *= 0.2
 
+    # Constraint 1: Visibility in live area (cropping by page boundaries)
     # Ensure at least (1 - overlap_allowed) of the inner area remains visible in the live area.
     inner_area = inner.area
     visible_inner = inner.intersection_area(live)
     min_visible = int((1.0 - overlap_allowed) * inner_area)
     if visible_inner < min_visible:
         return fail(
-            f"Insufficient visibility: {visible_inner} grid units visible, "
+            f"Insufficient visibility (cropped by page): {visible_inner} grid units visible, "
             f"minimum required {min_visible} (allowed overlap {overlap_allowed:.1%})"
         )
 
@@ -780,16 +780,7 @@ def _placement_valid(
                     f"Outer {outer} violates safety zone of face {i_f} of photo {pl.path}"
                 )
 
-    # If photos overlap, the overlap should not come within face_safe of faces in either photo.
-    for pl in page.placements:
-        if pl.photo_id == ignore_photo_id or not outer.intersects(pl.outer):
-            continue
-        for i_f, rs in enumerate(face_safe):
-            if pl.outer.intersects(rs):
-                return fail(
-                    f"New photo's face {i_f} safe zone {rs} is occluded by photo {pl.path}"
-                )
-
+    # Constraint 2: Occlusion by other photos
     # Overlap limit: new outer may cover existing inner, but not too much.
     for pl in page.placements:
         if pl.photo_id == ignore_photo_id:
@@ -801,7 +792,7 @@ def _placement_valid(
         max_occlude = int(overlap_allowed_existing * pl.inner_area)
         if (pl.occluded_area_est + add_cov) > max_occlude:
             return fail(
-                f"Occlusion limit exceeded for {pl.path}: "
+                f"Occlusion limit (by other photos) exceeded for {pl.path}: "
                 f"{(pl.occluded_area_est + add_cov)} / {pl.inner_area} "
                 f"(max allowed {max_occlude})"
             )
@@ -1361,6 +1352,7 @@ class CPSatPlacer:
 
         # Overlap and Face Constraints
         ij_areas = {}  # (i, j) -> IntVar for area of i.outer intersecting j.inner
+        areas_outside = []  # Index i -> area of photo i outside live rect
 
         for i, p1 in enumerate(self.photos):
             # 1. Live area intersection (outer must touch the live rect)
@@ -1373,11 +1365,10 @@ class CPSatPlacer:
             model.Add(y[i] < live_y2)
             model.Add(y[i] + p1.outer_h_grid > live_y1)
 
-            # 2. Visibility/cropping constraint (must intersect live_rect sufficiently)
+            # 2. Visibility / Occlusion setup
             inner_w = p1.inner_w_grid
             inner_h = p1.inner_h_grid
-            overlap_allowed = cfg.overlap_max * (0.2 if p1.face_count == 0 else 1.0)
-            min_visible_area = int((1.0 - overlap_allowed) * (inner_w * inner_h))
+            inner_area = inner_w * inner_h
 
             # Inner rect start positions
             ix_start = x[i] + cfg.margin_grid
@@ -1386,12 +1377,6 @@ class CPSatPlacer:
             # Bounds for live_rect: [lm, page_w - lm]
             l_min_x, l_max_x = self.lm, self.page_w - self.lm
             l_min_y, l_max_y = self.lm, self.page_h - self.lm
-
-            # To keep it efficient, ensure the inner rect is not entirely outside live_rect
-            model.Add(ix_start < l_max_x)
-            model.Add(ix_start + inner_w > l_min_x)
-            model.Add(iy_start < l_max_y)
-            model.Add(iy_start + inner_h > l_min_y)
 
             # Intersection variables with live_rect
             v_x_start = model.NewIntVar(l_min_x, l_max_x, f"vx_s_{i}")
@@ -1409,9 +1394,13 @@ class CPSatPlacer:
             model.Add(v_w == v_x_end - v_x_start)
             model.Add(v_h == v_y_end - v_y_start)
 
-            v_area = model.NewIntVar(0, inner_w * inner_h, f"va_{i}")
+            v_area = model.NewIntVar(0, inner_area, f"va_{i}")
             model.AddMultiplicationEquality(v_area, [v_w, v_h])
-            model.Add(v_area >= min_visible_area)
+
+            # Invisible due to cropping (area - visible_area)
+            area_outside = model.NewIntVar(0, inner_area, f"out_area_{i}")
+            model.Add(area_outside == inner_area - v_area)
+            areas_outside.append(area_outside)
 
             # 3. Face safe zones must be within physical page bounds [0, page_w/h]
             for fr in p1.face_rects_grid:
@@ -1431,10 +1420,10 @@ class CPSatPlacer:
                 model.Add(photo_page[i] == photo_page[j]).OnlyEnforceIf(same_page)
                 model.Add(photo_page[i] != photo_page[j]).OnlyEnforceIf(same_page.Not())
 
-                # 3. Face-safe bidirectional & Z-order occlusion
+                # 3. Face-safe zones & Z-order occlusion
                 # If i > j, i is on top of j.
                 if i > j:
-                    # i cannot overlap faces of j
+                    # i (higher-z) cannot overlap faces of j (lower-z)
                     for fr in p2.face_rects_grid:
                         safe_r = fr.expanded(cfg.face_safe_grid)
                         # i.outer must not overlap j.inner + safe_r
@@ -1453,29 +1442,6 @@ class CPSatPlacer:
                         b_bottom = model.NewBoolVar(f"fbb_{i}_{j}")
                         model.Add(
                             y[i] >= y[j] + cfg.margin_grid + safe_r.y2
-                        ).OnlyEnforceIf([same_page, b_bottom])
-                        model.AddBoolOr(
-                            [b_left, b_right, b_top, b_bottom]
-                        ).OnlyEnforceIf(same_page)
-
-                    # i cannot overlap its OWN faces with j.outer (bidirectional safety)
-                    for fr in p1.face_rects_grid:
-                        safe_r = fr.expanded(cfg.face_safe_grid)
-                        b_left = model.NewBoolVar(f"ofbl_{i}_{j}")
-                        model.Add(
-                            x[j] + p2.outer_w_grid <= x[i] + cfg.margin_grid + safe_r.x
-                        ).OnlyEnforceIf([same_page, b_left])
-                        b_right = model.NewBoolVar(f"ofbr_{i}_{j}")
-                        model.Add(
-                            x[j] >= x[i] + cfg.margin_grid + safe_r.x2
-                        ).OnlyEnforceIf([same_page, b_right])
-                        b_top = model.NewBoolVar(f"ofbt_{i}_{j}")
-                        model.Add(
-                            y[j] + p2.outer_h_grid <= y[i] + cfg.margin_grid + safe_r.y
-                        ).OnlyEnforceIf([same_page, b_top])
-                        b_bottom = model.NewBoolVar(f"ofbb_{i}_{j}")
-                        model.Add(
-                            y[j] >= y[i] + cfg.margin_grid + safe_r.y2
                         ).OnlyEnforceIf([same_page, b_bottom])
                         model.AddBoolOr(
                             [b_left, b_right, b_top, b_bottom]
@@ -1529,48 +1495,64 @@ class CPSatPlacer:
                     ij_areas[(i, j)] = ij_area
                     # Note: ij_w/ij_h are already 0 if same_page is false.
 
-        # 4. Total occlusion limit for each photo j from ALL higher-z photos i > j
+        # 4. Independent Visibility and Occlusion limits for each photo j
         for j, p2 in enumerate(self.photos):
-            relevant_areas = [ij_areas[(i, j)] for i in range(j + 1, len(self.photos))]
-            if not relevant_areas:
-                continue
-
-            total_occluded = model.NewIntVar(
-                0, p2.inner_w_grid * p2.inner_h_grid, f"total_occ_{j}"
-            )
-            model.Add(total_occluded == sum(relevant_areas))
-
+            inner_area_const = p2.inner_w_grid * p2.inner_h_grid
+            overlap_allowed_factor = 0.2 if p2.face_count == 0 else 1.0
             overlap_limit = int(
-                cfg.overlap_max
-                * (0.2 if p2.face_count == 0 else 1.0)
-                * (p2.inner_w_grid * p2.inner_h_grid)
+                cfg.overlap_max * overlap_allowed_factor * inner_area_const
             )
-            model.Add(total_occluded <= overlap_limit)
+
+            # Constraint 1: Visibility in live area (cropping by page boundaries)
+            model.Add(areas_outside[j] <= overlap_limit)
+
+            # Constraint 2: Occlusion by other photos (overlapping by higher-z photos)
+            relevant_occlusions = [
+                ij_areas[(i, j)] for i in range(j + 1, len(self.photos))
+            ]
+            if relevant_occlusions:
+                total_occluded = model.NewIntVar(0, inner_area_const, f"total_occ_{j}")
+                model.Add(total_occluded == sum(relevant_occlusions))
+                model.Add(total_occluded <= overlap_limit)
 
         # Objectives
-        # 1. Minimize Page Count
+        # 1. Minimize Page Count (Primary)
         total_pages = model.NewIntVar(0, self.max_pages, "total_pages")
         model.Add(total_pages == sum(page_used))
 
-        # 2. Maximize photo count per used page to encourage density
-        photos_per_page = [
-            model.NewIntVar(0, len(self.photos), f"count_{j}")
-            for j in range(self.max_pages)
-        ]
-        for j in range(self.max_pages):
-            matches = [model.NewBoolVar(f"m_{i}_{j}") for i in range(len(self.photos))]
-            for i in range(len(self.photos)):
-                model.Add(photo_page[i] == j).OnlyEnforceIf(matches[i])
-                model.Add(photo_page[i] != j).OnlyEnforceIf(matches[i].Not())
-            model.Add(photos_per_page[j] == sum(matches))
+        # 2. Maximize Edge Coverage (Secondary)
+        # We'll use a simplified metric: distance from center
+        cx, cy = self.page_w // 2, self.page_h // 2
+        edge_coverage_score = model.NewIntVar(0, 1000000, "edge_score")
+        dist_terms = []
+        for i, p in enumerate(self.photos):
+            # Center of photo i
+            px_c = model.NewIntVar(-self.m, self.page_w + self.m, f"px_c_{i}")
+            py_c = model.NewIntVar(-self.m, self.page_h + self.m, f"py_c_{i}")
+            model.Add(px_c == x[i] + p.outer_w_grid // 2)
+            model.Add(py_c == y[i] + p.outer_h_grid // 2)
 
-        # We maximize the sum of photos on used pages (which is just len(photos))
-        # and minimize total pages.
-        model.Minimize(total_pages)
+            dx = model.NewIntVar(0, self.page_w + 2 * self.m, f"dx_{i}")
+            dy = model.NewIntVar(0, self.page_h + 2 * self.m, f"dy_{i}")
+
+            # Abs distance from page center
+            model.AddAbsEquality(dx, px_c - cx)
+            model.AddAbsEquality(dy, py_c - cy)
+
+            dist_i = model.NewIntVar(
+                0, self.page_w + self.page_h + 4 * self.m, f"dist_{i}"
+            )
+            model.Add(dist_i == dx + dy)
+            dist_terms.append(dist_i)
+
+        model.Add(edge_coverage_score == sum(dist_terms))
+
+        # Hierarchical optimization: Minimize(total_pages * 1000000 - edge_coverage_score)
+        model.Minimize(total_pages * 1000000 - edge_coverage_score)
 
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = (
-            5.0  # Faster iteration for troubleshooting
+            30.0  # Allow more time for hierarchical optimization
         )
         status = solver.Solve(model)
 
@@ -1924,19 +1906,10 @@ def render_gpu_jpg_pages(
     out_dir.mkdir(parents=True, exist_ok=True)
     nj = nvjpeg.NvJpeg()
 
-    # When showing grid, render the full candidate area; otherwise just the page
-    if cfg.show_grid:
-        margin_in = cfg.off_page_margin_in
-        canvas_w_in = cfg.page_w_in + 2 * margin_in
-        canvas_h_in = cfg.page_h_in + 2 * margin_in
-        # Offset to convert page coords to canvas coords
-        offset_x_in = margin_in
-        offset_y_in = margin_in
-    else:
-        canvas_w_in = cfg.page_w_in
-        canvas_h_in = cfg.page_h_in
-        offset_x_in = 0.0
-        offset_y_in = 0.0
+    canvas_w_in = cfg.page_w_in
+    canvas_h_in = cfg.page_h_in
+    offset_x_in = 0.0
+    offset_y_in = 0.0
 
     Wpx = int(round(canvas_w_in * cfg.dpi))
     Hpx = int(round(canvas_h_in * cfg.dpi))
@@ -1952,13 +1925,7 @@ def render_gpu_jpg_pages(
 
     for idx, pg in enumerate(tqdm(pages, desc="Render: GPU JPG", unit="page")):
         # Initialize canvas on GPU (H, W, C)
-        # Use light gray for grid mode to distinguish candidate area from page
-        if cfg.show_grid:
-            canvas = cp.full((Hpx, Wpx, 3), 200, dtype=cp.uint8)
-            # Fill the physical page area with white
-            canvas[page_y0_px:page_y1_px, page_x0_px:page_x1_px] = 255
-        else:
-            canvas = cp.full((Hpx, Wpx, 3), 255, dtype=cp.uint8)
+        canvas = cp.full((Hpx, Wpx, 3), 255, dtype=cp.uint8)
 
         for pl in pg.placements:
             # Use actual pixel dimensions for rendering (may be smaller than grid-based)
@@ -2052,93 +2019,6 @@ def render_gpu_jpg_pages(
                     (canvas[fy : fy + fh, fx : fx + fw].astype(cp.uint16) * 6)
                     + (face_fill.astype(cp.uint16) * 4)
                 ) // 10
-
-        # Draw grid overlay LAST: green squares at VALID locations and the full NxM gridlines
-        if cfg.show_grid:
-            g_px = grid_to_pixels(1, cfg.dpi)  # 1 grid unit in pixels
-
-            # Reconstruct a PageState from this page's placements to compute valid locations.
-            # Use the probe dimensions persisted during layout planning.
-            page_state = PageState(
-                cfg=cfg, probe_w_grid=pg.probe_w_grid, probe_h_grid=pg.probe_h_grid
-            )
-            for pl in pg.placements:
-                add_placement_to_page(page_state, _placement_clone_reset(pl))
-
-            page_state.ensure_valid_locations()
-
-            # Colors for transparent blending
-            valid_fill = cp.array([200, 255, 200], dtype=cp.uint8)
-            grid_line_color = cp.array([180, 180, 180], dtype=cp.uint8)
-
-            # 1. Draw NxM gridlines across the entire canvas at integer grid positions
-            # Compute grid range in grid units
-            offset_grid = cfg.off_page_margin_grid if cfg.show_grid else 0
-            min_grid_x = -offset_grid
-            max_grid_x = cfg.page_w_grid + offset_grid
-            min_grid_y = -offset_grid
-            max_grid_y = cfg.page_h_grid + offset_grid
-
-            # Vertical lines at each integer grid x
-            for gx_grid in range(min_grid_x, max_grid_x + 1):
-                gx = grid_to_pixels(gx_grid, cfg.dpi) + offset_x_px
-                if 0 <= gx < Wpx:
-                    canvas[:, gx : gx + 1] = (canvas[:, gx : gx + 1] // 2) + (
-                        grid_line_color // 2
-                    )
-
-            # Horizontal lines at each integer grid y
-            for gy_grid in range(min_grid_y, max_grid_y + 1):
-                gy = grid_to_pixels(gy_grid, cfg.dpi) + offset_y_px
-                if 0 <= gy < Hpx:
-                    canvas[gy : gy + 1, :] = (canvas[gy : gy + 1, :] // 2) + (
-                        grid_line_color // 2
-                    )
-
-            # 2. Draw green squares for valid candidates (now integer tuples)
-            for x_grid, y_grid in page_state.valid_locations:
-                sx = grid_to_pixels(x_grid, cfg.dpi) + offset_x_px
-                sy = grid_to_pixels(y_grid, cfg.dpi) + offset_y_px
-
-                # 60% transparency: (canvas * 0.6) + (valid_fill * 0.4)
-                canvas[sy : sy + g_px, sx : sx + g_px] = (
-                    (canvas[sy : sy + g_px, sx : sx + g_px].astype(cp.uint16) * 6)
-                    + (valid_fill.astype(cp.uint16) * 4)
-                ) // 10
-
-            # Draw physical page boundary as a thick blue rectangle (also 50% transparent)
-            blue = cp.array([100, 100, 255], dtype=cp.uint8)
-            border_thickness = max(2, int(round(0.02 * cfg.dpi)))
-
-            # Define the boundary edges
-            edges = [
-                (
-                    page_y0_px,
-                    page_y0_px + border_thickness,
-                    page_x0_px,
-                    page_x1_px,
-                ),  # Top
-                (
-                    page_y1_px - border_thickness,
-                    page_y1_px,
-                    page_x0_px,
-                    page_x1_px,
-                ),  # Bottom
-                (
-                    page_y0_px,
-                    page_y1_px,
-                    page_x0_px,
-                    page_x0_px + border_thickness,
-                ),  # Left
-                (
-                    page_y0_px,
-                    page_y1_px,
-                    page_x1_px - border_thickness,
-                    page_x1_px,
-                ),  # Right
-            ]
-            for y1, y2, x1, x2 in edges:
-                canvas[y1:y2, x1:x2] = (canvas[y1:y2, x1:x2] // 2) + (blue // 2)
 
         # Hardware-accelerated JPG encode
         out_path = out_dir / f"page_{idx:04d}.jpg"
@@ -2484,14 +2364,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Draw face/safe boxes on PNG output",
     )
     p.add_argument(
-        "--grid",
-        action="store_true",
-        help="Show the layout candidate grid (green squares) on output pages",
-    )
-    p.add_argument(
         "--debug",
-        action="store_false",
-        dest="debug",
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Print an ASCII representation of the grid instead of rendering files (default: True)",
     )
@@ -2574,7 +2448,6 @@ def main(argv: list[str]) -> int:
         return 1
 
     # Project-specific cache based on the absolute output directory path
-    cfg.show_grid = args.grid
     cfg.debug_ascii = args.debug
 
     # Create a readable key by replacing filesystem-unfriendly chars with underscores
