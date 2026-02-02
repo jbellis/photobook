@@ -1314,8 +1314,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--max-time",
         type=float,
-        default=5.0,
-        help="Max time in seconds for the solver per group (default: 5.0)",
+        default=10.0,
+        help="Max time in seconds for the solver per group (default: 10.0)",
     )
     p.add_argument(
         "--groups",
