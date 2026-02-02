@@ -150,6 +150,7 @@ class Config:
     bleed_in: float = 0.5
     overlap_max: float = 0.40
     scale: float = 1.0
+    max_time: float = 5.0
 
     # debug overlays
     debug_ascii: bool = False
@@ -670,9 +671,7 @@ class CPSatPlacer:
         model.Minimize(total_pages * 1000000 - edge_coverage_score)
 
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = (
-            5.0  # Allow more time for hierarchical optimization
-        )
+        solver.parameters.max_time_in_seconds = self.cfg.max_time
         status = solver.Solve(model)
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -1313,6 +1312,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Target number of photos per planning group; days are kept together (default: 30)",
     )
     p.add_argument(
+        "--max-time",
+        type=float,
+        default=5.0,
+        help="Max time in seconds for the solver per group (default: 5.0)",
+    )
+    p.add_argument(
         "--groups",
         type=str,
         default=None,
@@ -1422,6 +1427,7 @@ def main(argv: list[str]) -> int:
         scale=float(args.scale),
         margin_in=float(args.margin),
         page_margin_in=float(args.page_margin),
+        max_time=float(args.max_time),
     )
 
     # Validate grid alignment for dimensions and margins
