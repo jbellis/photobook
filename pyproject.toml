@@ -14,7 +14,8 @@ dependencies = [
     "onnxruntime-gpu",
     "nvidia-cudnn-cu12",
     "cupy-cuda12x",
-    "pynvjpeg"
+    "pynvjpeg",
+    "ortools>=9.15.6755",
 ]
 
 [tool.uv.extra-build-dependencies]

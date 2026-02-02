@@ -696,7 +696,8 @@ def _placement_valid(
     x: int,
     y: int,
     ignore_photo_id: Optional[int] = None,
-) -> Optional[Placement]:
+    return_reason: bool = False,
+) -> Optional[Placement] | tuple[None, str]:
     """Check if placing photo at grid position (x, y) is valid.
 
     Args:
@@ -704,9 +705,10 @@ def _placement_valid(
         page: Current page state
         x: Grid x coordinate for outer rect top-left
         y: Grid y coordinate for outer rect top-left
+        return_reason: If True, return (None, reason_string) on failure.
 
     Returns:
-        Placement if valid, None otherwise
+        Placement if valid, None (or (None, reason)) otherwise
     """
     cfg = page.cfg
     live = page.live_rect()
@@ -720,9 +722,12 @@ def _placement_valid(
         photo.inner_h_grid,
     )
 
+    def fail(msg: str):
+        return (None, msg) if return_reason else None
+
     # Must intersect the live area at least a bit (page margin stays blank)
     if outer.intersection_area(live) <= 0:
-        return None
+        return fail(f"Outer {outer} does not intersect live area {live}")
 
     # Cropping by the page margin/frame counts against overlap_max.
     # If no faces, we are more conservative about what can be covered.
@@ -735,18 +740,23 @@ def _placement_valid(
     visible_inner = inner.intersection_area(live)
     min_visible = int((1.0 - overlap_allowed) * inner_area)
     if visible_inner < min_visible:
-        return None
+        return fail(
+            f"Insufficient visibility: {visible_inner} grid units visible, "
+            f"minimum required {min_visible} (allowed overlap {overlap_allowed:.1%})"
+        )
 
     # Faces of this photo must remain safely within page
     face_rects_page: list[GridRect] = []
     face_safe: list[GridRect] = []
-    for fr in photo.face_rects_grid:
+    for i_f, fr in enumerate(photo.face_rects_grid):
         # Face rect in page coordinates
         r = GridRect(inner.x + fr.x, inner.y + fr.y, fr.w, fr.h)
         # Face safe zone expanded by face_safe_grid
         rs = r.expanded(cfg.face_safe_grid)
         if not rs.contained_in(page_bounds):
-            return None
+            return fail(
+                f"Face {i_f} safe zone {rs} extends beyond page bounds {page_bounds}"
+            )
         face_rects_page.append(r)
         face_safe.append(rs)
 
@@ -757,22 +767,28 @@ def _placement_valid(
 
         # If X.outer intersects Y.inner, we check against Y's core face rects.
         if outer.intersects(pl.inner):
-            for fr_page in pl.face_rects_page:
+            for i_f, fr_page in enumerate(pl.face_rects_page):
                 if outer.intersects(fr_page):
-                    return None
+                    return fail(
+                        f"Outer {outer} occludes face {i_f} of existing photo {pl.path}"
+                    )
 
         # Check against safety expansion zones of existing photos.
-        for rs in pl.face_safe_rects_page:
+        for i_f, rs in enumerate(pl.face_safe_rects_page):
             if outer.intersects(rs):
-                return None
+                return fail(
+                    f"Outer {outer} violates safety zone of face {i_f} of photo {pl.path}"
+                )
 
     # If photos overlap, the overlap should not come within face_safe of faces in either photo.
     for pl in page.placements:
         if pl.photo_id == ignore_photo_id or not outer.intersects(pl.outer):
             continue
-        for rs in face_safe:
+        for i_f, rs in enumerate(face_safe):
             if pl.outer.intersects(rs):
-                return None
+                return fail(
+                    f"New photo's face {i_f} safe zone {rs} is occluded by photo {pl.path}"
+                )
 
     # Overlap limit: new outer may cover existing inner, but not too much.
     for pl in page.placements:
@@ -784,7 +800,11 @@ def _placement_valid(
         )
         max_occlude = int(overlap_allowed_existing * pl.inner_area)
         if (pl.occluded_area_est + add_cov) > max_occlude:
-            return None
+            return fail(
+                f"Occlusion limit exceeded for {pl.path}: "
+                f"{(pl.occluded_area_est + add_cov)} / {pl.inner_area} "
+                f"(max allowed {max_occlude})"
+            )
 
     # Valid; build placement
     placement = Placement(
@@ -1256,34 +1276,372 @@ def _optimize_pages(
         i += 1
 
     best_pages = pages
-    best_score = _group_score(best_pages, meta_by_id=meta_by_id, cfg=cfg)
 
     # Report final components
-    from photobook.rect import grid_to_inches
-
-    s, p = _group_score_components(best_pages, meta_by_id, cfg)
-
     all_placements = [pl for pg in best_pages for pl in pg.placements]
-    if all_placements:
-        smallest_pl = min(all_placements, key=lambda pl: pl.inner_area)
-        probe_w, probe_h = _conservative_probe_outer_dims_from_placements(
-            cfg, all_placements
-        )
-        smallest_str = (
-            f', Smallest inner: {grid_to_inches(smallest_pl.inner.w):.2f}x{grid_to_inches(smallest_pl.inner.h):.2f}"'
-            f' (outer: {grid_to_inches(smallest_pl.outer.w):.2f}x{grid_to_inches(smallest_pl.outer.h):.2f}")'
-            f', Probe (min w/h): {grid_to_inches(probe_w):.2f}x{grid_to_inches(probe_h):.2f}"'
-        )
-    else:
-        smallest_str = ""
+    edge_stats = [p.edge_stats() for p in best_pages]
+    med_cov = 0.0
+    min_cov = 0.0
+    if edge_stats:
+        import statistics
+
+        means = [s["mean"] for s in edge_stats]
+        med_cov = statistics.median(means)
+        min_cov = min(means)
+
+    # Note: Using a placeholder for group N since _optimize_pages doesn't know its index.
+    area_stats = [p.coverage_frac() for p in best_pages]
+    import statistics
+
+    med_area = statistics.median(area_stats) if area_stats else 0.0
+    min_area = min(area_stats) if area_stats else 0.0
 
     print(
-        f"Group complete: Spatial={s:.2f}, PagePenalty={p:.2f} "
-        f"(Total Score: {best_score:.2f}, Pages: {len(best_pages)}{smallest_str})",
+        f"Group summary: Pages={len(best_pages)}, Photos={len(all_placements)}/{len(meta_by_id)}, "
+        f"{med_area * 100:.0f}%/{min_area * 100:.0f}% median/min area covered, "
+        f"{med_cov * 100:.0f}%/{min_cov * 100:.0f}% median/min edge covered",
         file=sys.stderr,
     )
 
     return best_pages
+
+
+class CPSatPlacer:
+    def __init__(self, photos: list[Photo], cfg: Config):
+        try:
+            from ortools.sat.python import cp_model
+        except ImportError:
+            raise ImportError(
+                "CP-SAT solver requires 'ortools' to be installed. "
+                "Please run 'pip install ortools'."
+            ) from None
+
+        self.photos = photos
+        self.cfg = cfg
+        self.model = cp_model.CpModel()
+        self.page_w = cfg.page_w_grid
+        self.page_h = cfg.page_h_grid
+        self.m = cfg.off_page_margin_grid
+        self.lm = cfg.page_margin_grid
+
+        # Upper bound on pages: one photo per page
+        self.max_pages = len(photos)
+
+    def solve(self) -> list[PageLayout]:
+        from ortools.sat.python import cp_model
+
+        model = self.model
+        cfg = self.cfg
+
+        # Variables: which page is photo i on?
+        photo_page = [
+            model.NewIntVar(0, self.max_pages - 1, f"p_{i}")
+            for i in range(len(self.photos))
+        ]
+        # Coordinates on the page (including off-page margin)
+        x = [
+            model.NewIntVar(-self.m, self.page_w + self.m, f"x_{i}")
+            for i in range(len(self.photos))
+        ]
+        y = [
+            model.NewIntVar(-self.m, self.page_h + self.m, f"y_{i}")
+            for i in range(len(self.photos))
+        ]
+
+        # Page usage helpers
+        page_used = [model.NewBoolVar(f"used_{j}") for j in range(self.max_pages)]
+        for i in range(len(self.photos)):
+            # Hard constraint: The page assigned to photo i must be marked as used.
+            # This ensures the solver cannot "skip" photos by assigning them to unused pages.
+            model.AddElement(photo_page[i], page_used, 1)
+
+        # Symmetry breaking: page j can only be used if j-1 is used
+        for j in range(1, self.max_pages):
+            model.AddImplication(page_used[j], page_used[j - 1])
+
+        # Overlap and Face Constraints
+        ij_areas = {}  # (i, j) -> IntVar for area of i.outer intersecting j.inner
+
+        for i, p1 in enumerate(self.photos):
+            # 1. Live area intersection (outer must touch the live rect)
+            live_x1, live_y1 = self.lm, self.lm
+            live_x2, live_y2 = self.page_w - self.lm, self.page_h - self.lm
+
+            # Intersection check: outer.x < live.x2 AND outer.x2 > live.x1 ...
+            model.Add(x[i] < live_x2)
+            model.Add(x[i] + p1.outer_w_grid > live_x1)
+            model.Add(y[i] < live_y2)
+            model.Add(y[i] + p1.outer_h_grid > live_y1)
+
+            # 2. Visibility/cropping constraint (must intersect live_rect sufficiently)
+            inner_w = p1.inner_w_grid
+            inner_h = p1.inner_h_grid
+            overlap_allowed = cfg.overlap_max * (0.2 if p1.face_count == 0 else 1.0)
+            min_visible_area = int((1.0 - overlap_allowed) * (inner_w * inner_h))
+
+            # Inner rect start positions
+            ix_start = x[i] + cfg.margin_grid
+            iy_start = y[i] + cfg.margin_grid
+
+            # Bounds for live_rect: [lm, page_w - lm]
+            l_min_x, l_max_x = self.lm, self.page_w - self.lm
+            l_min_y, l_max_y = self.lm, self.page_h - self.lm
+
+            # To keep it efficient, ensure the inner rect is not entirely outside live_rect
+            model.Add(ix_start < l_max_x)
+            model.Add(ix_start + inner_w > l_min_x)
+            model.Add(iy_start < l_max_y)
+            model.Add(iy_start + inner_h > l_min_y)
+
+            # Intersection variables with live_rect
+            v_x_start = model.NewIntVar(l_min_x, l_max_x, f"vx_s_{i}")
+            v_x_end = model.NewIntVar(l_min_x, l_max_x, f"vx_e_{i}")
+            v_y_start = model.NewIntVar(l_min_y, l_max_y, f"vy_s_{i}")
+            v_y_end = model.NewIntVar(l_min_y, l_max_y, f"vy_e_{i}")
+
+            model.AddMaxEquality(v_x_start, [l_min_x, ix_start])
+            model.AddMinEquality(v_x_end, [l_max_x, ix_start + inner_w])
+            model.AddMaxEquality(v_y_start, [l_min_y, iy_start])
+            model.AddMinEquality(v_y_end, [l_max_y, iy_start + inner_h])
+
+            v_w = model.NewIntVar(0, inner_w, f"vw_{i}")
+            v_h = model.NewIntVar(0, inner_h, f"vh_{i}")
+            model.Add(v_w == v_x_end - v_x_start)
+            model.Add(v_h == v_y_end - v_y_start)
+
+            v_area = model.NewIntVar(0, inner_w * inner_h, f"va_{i}")
+            model.AddMultiplicationEquality(v_area, [v_w, v_h])
+            model.Add(v_area >= min_visible_area)
+
+            # 3. Face safe zones must be within physical page bounds [0, page_w/h]
+            for fr in p1.face_rects_grid:
+                # face_safe_grid is the expansion amount
+                # Absolute pos: ix_start + fr.x - safe, etc.
+                safe = cfg.face_safe_grid
+                model.Add(ix_start + fr.x - safe >= 0)
+                model.Add(ix_start + fr.x + fr.w + safe <= self.page_w)
+                model.Add(iy_start + fr.y - safe >= 0)
+                model.Add(iy_start + fr.y + fr.h + safe <= self.page_h)
+
+            for j, p2 in enumerate(self.photos):
+                if i == j:
+                    continue
+
+                same_page = model.NewBoolVar(f"same_{i}_{j}")
+                model.Add(photo_page[i] == photo_page[j]).OnlyEnforceIf(same_page)
+                model.Add(photo_page[i] != photo_page[j]).OnlyEnforceIf(same_page.Not())
+
+                # 3. Face-safe bidirectional & Z-order occlusion
+                # If i > j, i is on top of j.
+                if i > j:
+                    # i cannot overlap faces of j
+                    for fr in p2.face_rects_grid:
+                        safe_r = fr.expanded(cfg.face_safe_grid)
+                        # i.outer must not overlap j.inner + safe_r
+                        b_left = model.NewBoolVar(f"fbl_{i}_{j}")
+                        model.Add(
+                            x[i] + p1.outer_w_grid <= x[j] + cfg.margin_grid + safe_r.x
+                        ).OnlyEnforceIf([same_page, b_left])
+                        b_right = model.NewBoolVar(f"fbr_{i}_{j}")
+                        model.Add(
+                            x[i] >= x[j] + cfg.margin_grid + safe_r.x2
+                        ).OnlyEnforceIf([same_page, b_right])
+                        b_top = model.NewBoolVar(f"fbt_{i}_{j}")
+                        model.Add(
+                            y[i] + p1.outer_h_grid <= y[j] + cfg.margin_grid + safe_r.y
+                        ).OnlyEnforceIf([same_page, b_top])
+                        b_bottom = model.NewBoolVar(f"fbb_{i}_{j}")
+                        model.Add(
+                            y[i] >= y[j] + cfg.margin_grid + safe_r.y2
+                        ).OnlyEnforceIf([same_page, b_bottom])
+                        model.AddBoolOr(
+                            [b_left, b_right, b_top, b_bottom]
+                        ).OnlyEnforceIf(same_page)
+
+                    # i cannot overlap its OWN faces with j.outer (bidirectional safety)
+                    for fr in p1.face_rects_grid:
+                        safe_r = fr.expanded(cfg.face_safe_grid)
+                        b_left = model.NewBoolVar(f"ofbl_{i}_{j}")
+                        model.Add(
+                            x[j] + p2.outer_w_grid <= x[i] + cfg.margin_grid + safe_r.x
+                        ).OnlyEnforceIf([same_page, b_left])
+                        b_right = model.NewBoolVar(f"ofbr_{i}_{j}")
+                        model.Add(
+                            x[j] >= x[i] + cfg.margin_grid + safe_r.x2
+                        ).OnlyEnforceIf([same_page, b_right])
+                        b_top = model.NewBoolVar(f"ofbt_{i}_{j}")
+                        model.Add(
+                            y[j] + p2.outer_h_grid <= y[i] + cfg.margin_grid + safe_r.y
+                        ).OnlyEnforceIf([same_page, b_top])
+                        b_bottom = model.NewBoolVar(f"ofbb_{i}_{j}")
+                        model.Add(
+                            y[j] >= y[i] + cfg.margin_grid + safe_r.y2
+                        ).OnlyEnforceIf([same_page, b_bottom])
+                        model.AddBoolOr(
+                            [b_left, b_right, b_top, b_bottom]
+                        ).OnlyEnforceIf(same_page)
+
+                    # 4. Z-order overlap limits: area(i.outer intersect j.inner) <= limit
+                    # Calculate intersection of i.outer and j.inner
+                    ix2_start = x[j] + cfg.margin_grid
+                    iy2_start = y[j] + cfg.margin_grid
+
+                    ij_x_start = model.NewIntVar(
+                        -self.m, self.page_w + self.m, f"ijx_s_{i}_{j}"
+                    )
+                    ij_x_end = model.NewIntVar(
+                        -self.m, self.page_w + self.m, f"ijx_e_{i}_{j}"
+                    )
+                    ij_y_start = model.NewIntVar(
+                        -self.m, self.page_h + self.m, f"ijy_s_{i}_{j}"
+                    )
+                    ij_y_end = model.NewIntVar(
+                        -self.m, self.page_h + self.m, f"ijy_e_{i}_{j}"
+                    )
+
+                    model.AddMaxEquality(ij_x_start, [x[i], ix2_start])
+                    model.AddMinEquality(
+                        ij_x_end, [x[i] + p1.outer_w_grid, ix2_start + p2.inner_w_grid]
+                    )
+                    model.AddMaxEquality(ij_y_start, [y[i], iy2_start])
+                    model.AddMinEquality(
+                        ij_y_end, [y[i] + p1.outer_h_grid, iy2_start + p2.inner_h_grid]
+                    )
+
+                    ij_w = model.NewIntVar(0, p2.inner_w_grid, f"ijw_{i}_{j}")
+                    ij_h = model.NewIntVar(0, p2.inner_h_grid, f"ijh_{i}_{j}")
+
+                    # Logic: if start >= end, width is 0.
+                    model.Add(ij_w == 0).OnlyEnforceIf(same_page.Not())
+                    model.Add(ij_h == 0).OnlyEnforceIf(same_page.Not())
+
+                    model.AddMaxEquality(
+                        ij_w, [0, ij_x_end - ij_x_start]
+                    ).OnlyEnforceIf(same_page)
+                    model.AddMaxEquality(
+                        ij_h, [0, ij_y_end - ij_y_start]
+                    ).OnlyEnforceIf(same_page)
+
+                    ij_area = model.NewIntVar(
+                        0, p2.inner_w_grid * p2.inner_h_grid, f"ija_{i}_{j}"
+                    )
+                    model.AddMultiplicationEquality(ij_area, [ij_w, ij_h])
+                    ij_areas[(i, j)] = ij_area
+                    # Note: ij_w/ij_h are already 0 if same_page is false.
+
+        # 4. Total occlusion limit for each photo j from ALL higher-z photos i > j
+        for j, p2 in enumerate(self.photos):
+            relevant_areas = [ij_areas[(i, j)] for i in range(j + 1, len(self.photos))]
+            if not relevant_areas:
+                continue
+
+            total_occluded = model.NewIntVar(
+                0, p2.inner_w_grid * p2.inner_h_grid, f"total_occ_{j}"
+            )
+            model.Add(total_occluded == sum(relevant_areas))
+
+            overlap_limit = int(
+                cfg.overlap_max
+                * (0.2 if p2.face_count == 0 else 1.0)
+                * (p2.inner_w_grid * p2.inner_h_grid)
+            )
+            model.Add(total_occluded <= overlap_limit)
+
+        # Objectives
+        # 1. Minimize Page Count
+        total_pages = model.NewIntVar(0, self.max_pages, "total_pages")
+        model.Add(total_pages == sum(page_used))
+
+        # 2. Maximize photo count per used page to encourage density
+        photos_per_page = [
+            model.NewIntVar(0, len(self.photos), f"count_{j}")
+            for j in range(self.max_pages)
+        ]
+        for j in range(self.max_pages):
+            matches = [model.NewBoolVar(f"m_{i}_{j}") for i in range(len(self.photos))]
+            for i in range(len(self.photos)):
+                model.Add(photo_page[i] == j).OnlyEnforceIf(matches[i])
+                model.Add(photo_page[i] != j).OnlyEnforceIf(matches[i].Not())
+            model.Add(photos_per_page[j] == sum(matches))
+
+        # We maximize the sum of photos on used pages (which is just len(photos))
+        # and minimize total pages.
+        model.Minimize(total_pages)
+
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = (
+            5.0  # Faster iteration for troubleshooting
+        )
+        status = solver.Solve(model)
+
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            raise RuntimeError(
+                f"CP-SAT failed to find a valid layout (status {status})"
+            )
+
+        # Group photos by assigned page index
+        photos_by_page: dict[int, list[int]] = {}
+        for i in range(len(self.photos)):
+            p_idx = solver.Value(photo_page[i])
+            photos_by_page.setdefault(p_idx, []).append(i)
+
+        results = []
+        # Sort by page index to maintain consistent output order
+        for p_idx in sorted(photos_by_page.keys()):
+            # Reconstruct PageState incrementally in input order (z-order)
+            # This ensures occlusions are calculated correctly for lower photos
+            page_state = PageState(cfg=cfg)
+
+            # Process only photos assigned to this page, in their original list order (z-order)
+            indices = sorted(photos_by_page[p_idx])
+            for i in indices:
+                photo = self.photos[i]
+                px = solver.Value(x[i])
+                py = solver.Value(y[i])
+
+                # Use _placement_valid which checks all constraints against already placed photos
+                res = _placement_valid(photo, page_state, px, py, return_reason=True)
+                if isinstance(res, tuple):
+                    _, reason = res
+                    # Detailed debug output for reconstruction failure
+                    msg = [
+                        f"\nCP-SAT RECONSTRUCTION FAILURE on Page {p_idx}:",
+                        f"  Photo: {photo.path} (ID: {photo.id})",
+                        f"  Target Position (outer.x, outer.y): ({px}, {py})",
+                        f"  Violation: {reason}",
+                        "  Photo Details:",
+                        f"    Outer Dims: {photo.outer_w_grid}x{photo.outer_h_grid}",
+                        f"    Inner Dims: {photo.inner_w_grid}x{photo.inner_h_grid}",
+                        f"    Face Count: {photo.face_count}",
+                        f"    Face Rects (grid relative to inner): {[str(f) for f in photo.face_rects_grid]}",
+                    ]
+                    if page_state.placements:
+                        msg.append("  Existing Placements on Page:")
+                        for existing_pl in page_state.placements:
+                            msg.append(
+                                f"    - {existing_pl.path}: Outer={existing_pl.outer}, "
+                                f"Inner={existing_pl.inner}, Occluded={existing_pl.occluded_area_est}"
+                            )
+                    else:
+                        msg.append("  Existing Placements: None")
+
+                    raise RuntimeError("\n".join(msg))
+
+                add_placement_to_page(page_state, res)
+
+            # Once all placements are added, update occlusion estimates to be final
+            page_state.recalculate_occlusions()
+
+            results.append(
+                PageLayout(
+                    placements=page_state.placements,
+                    # Use conservative probe dimensions for future valid location checks
+                    probe_w_grid=min(p.outer.w for p in page_state.placements),
+                    probe_h_grid=min(p.outer.h for p in page_state.placements),
+                )
+            )
+
+        return results
 
 
 def plan_pages_for_photos(
@@ -1292,30 +1650,28 @@ def plan_pages_for_photos(
     if not photos:
         return []
 
-    rng = random.Random(seed)
-    meta_by_id = {p.id: p for p in photos}
-
-    probe_w_grid, probe_h_grid = _conservative_probe_outer_dims_from_photos(cfg, photos)
-
-    initial_pages = _init_pages_greedy(
-        photos,
-        cfg=cfg,
-        rng=rng,
-        probe_w_grid=probe_w_grid,
-        probe_h_grid=probe_h_grid,
-    )
-    optimized_pages = _optimize_pages(
-        initial_pages, meta_by_id=meta_by_id, cfg=cfg, rng=rng
-    )
-
-    return [
-        PageLayout(
-            placements=p.placements,
-            probe_w_grid=p.probe_w_grid,
-            probe_h_grid=p.probe_h_grid,
+    try:
+        placer = CPSatPlacer(photos, cfg)
+        return placer.solve()
+    except ImportError:
+        print(
+            "Warning: 'ortools' not found. Falling back to greedy layout.",
+            file=sys.stderr,
         )
-        for p in optimized_pages
-    ]
+        rng = random.Random(seed)
+        meta_by_id = {p.id: p for p in photos}
+        # Get conservative probe dimensions from the first batch
+        pw, ph = _conservative_probe_outer_dims_from_photos(cfg, photos)
+        pages = _init_pages_greedy(photos, cfg, rng, probe_w_grid=pw, probe_h_grid=ph)
+        pages = _optimize_pages(pages, meta_by_id, cfg, rng)
+        return [
+            PageLayout(
+                placements=p.placements,
+                probe_w_grid=p.probe_w_grid,
+                probe_h_grid=p.probe_h_grid,
+            )
+            for p in pages
+        ]
 
 
 def plan_group_task(
@@ -2170,6 +2526,7 @@ def main(argv: list[str]) -> int:
             "tqdm",
             "insightface",
             "onnxruntime-gpu",
+            "ortools",
         ]
         print("\n".join(reqs))
         return 0
@@ -2325,34 +2682,34 @@ def main(argv: list[str]) -> int:
             pages.extend(gl.pages)
 
         # Print final group-level stats for the combined filtered result
-        from photobook.rect import grid_to_inches
-
-        meta_by_id = {m.id: m for m in metas}
         pstates = [
             _rebuild_page_from_placements(
                 cfg, pg.placements, pg.probe_w_grid, pg.probe_h_grid
             )
             for pg in pages
         ]
-        s, p = _group_score_components(pstates, meta_by_id, cfg)
-        total_score = s - p
 
         all_placements = [pl for pg in pages for pl in pg.placements]
-        smallest_str = ""
-        if all_placements:
-            smallest_pl = min(all_placements, key=lambda pl: pl.inner_area)
-            probe_w, probe_h = _conservative_probe_outer_dims_from_placements(
-                cfg, all_placements
-            )
-            smallest_str = (
-                f', Smallest inner: {grid_to_inches(smallest_pl.inner.w):.2f}x{grid_to_inches(smallest_pl.inner.h):.2f}"'
-                f' (outer: {grid_to_inches(smallest_pl.outer.w):.2f}x{grid_to_inches(smallest_pl.outer.h):.2f}")'
-                f', Probe (min w/h): {grid_to_inches(probe_w):.2f}x{grid_to_inches(probe_h):.2f}"'
-            )
+        edge_stats = [p.edge_stats() for p in pstates]
+        med_cov = 0.0
+        min_cov = 0.0
+        if edge_stats:
+            import statistics
+
+            means = [s["mean"] for s in edge_stats]
+            med_cov = statistics.median(means)
+            min_cov = min(means)
+
+        area_stats = [p.coverage_frac() for p in pstates]
+        import statistics
+
+        med_area = statistics.median(area_stats) if area_stats else 0.0
+        min_area = min(area_stats) if area_stats else 0.0
 
         print(
-            f"Filtered result summary: Spatial={s:.2f}, PagePenalty={p:.2f} "
-            f"(Total Score: {total_score:.2f}, Pages: {len(pages)}{smallest_str})",
+            f"Filtered result summary: Pages={len(pages)}, Photos={len(all_placements)}/{len(metas)}, "
+            f"{med_area * 100:.0f}%/{min_area * 100:.0f}% median/min area covered, "
+            f"{med_cov * 100:.0f}%/{min_cov * 100:.0f}% median/min edge covered",
             file=sys.stderr,
         )
     else:
