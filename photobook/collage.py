@@ -1340,59 +1340,6 @@ class CPSatPlacer:
             for i in range(len(self.photos))
         ]
 
-        # Derived per-photo rectangle coordinates (to avoid repeating expressions).
-        outer_x2 = []
-        outer_y2 = []
-        inner_x1 = []
-        inner_y1 = []
-        inner_x2 = []
-        inner_y2 = []
-        for i, p in enumerate(self.photos):
-            ox2 = model.NewIntVar(
-                -self.m,
-                self.page_w + self.m + p.outer_w_grid,
-                f"ox2_{i}",
-            )
-            oy2 = model.NewIntVar(
-                -self.m,
-                self.page_h + self.m + p.outer_h_grid,
-                f"oy2_{i}",
-            )
-            model.Add(ox2 == x[i] + p.outer_w_grid)
-            model.Add(oy2 == y[i] + p.outer_h_grid)
-            outer_x2.append(ox2)
-            outer_y2.append(oy2)
-
-            ix1 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_w + self.m + cfg.margin_grid,
-                f"ix1_{i}",
-            )
-            iy1 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_h + self.m + cfg.margin_grid,
-                f"iy1_{i}",
-            )
-            model.Add(ix1 == x[i] + cfg.margin_grid)
-            model.Add(iy1 == y[i] + cfg.margin_grid)
-            inner_x1.append(ix1)
-            inner_y1.append(iy1)
-
-            ix2 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_w + self.m + cfg.margin_grid + p.inner_w_grid,
-                f"ix2_{i}",
-            )
-            iy2 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_h + self.m + cfg.margin_grid + p.inner_h_grid,
-                f"iy2_{i}",
-            )
-            model.Add(ix2 == ix1 + p.inner_w_grid)
-            model.Add(iy2 == iy1 + p.inner_h_grid)
-            inner_x2.append(ix2)
-            inner_y2.append(iy2)
-
         # Page usage helpers
         page_used = [model.NewBoolVar(f"used_{j}") for j in range(self.max_pages)]
         for i in range(len(self.photos)):
@@ -1404,15 +1351,10 @@ class CPSatPlacer:
         for j in range(1, self.max_pages):
             model.AddImplication(page_used[j], page_used[j - 1])
 
-        # Accumulated occlusion (by higher-z photos) per lower-z photo, per page.
-        #
-        # This must match the runtime check in _placement_valid(), which enforces:
-        #   pl.occluded_area_est + add_cov <= max_occlude
-        #
-        # i.e. a SUM of overlaps from multiple higher-z photos, not just a per-pair limit.
-        occ_terms_by_lower: list[list[object]] = [[] for _ in self.photos]
-
         # Overlap and Face Constraints
+        ij_areas = {}  # (i, j) -> IntVar for area of i.outer intersecting j.inner
+        areas_outside = []  # Index i -> area of photo i outside live rect
+
         for i, p1 in enumerate(self.photos):
             # 1. Live area intersection (outer must touch the live rect)
             live_x1, live_y1 = self.lm, self.lm
@@ -1427,82 +1369,49 @@ class CPSatPlacer:
             # 2. Visibility / Occlusion setup
             inner_w = p1.inner_w_grid
             inner_h = p1.inner_h_grid
-
-            # Visibility constraint: require minimum visible *area* of the inner rect
-            # within the live rect, without using AddMultiplicationEquality.
-            #
-            # We model visible width/height via max/min and then use a small allowed-
-            # assignments table that enforces v_w * v_h >= min_visible.
-            overlap_allowed = cfg.overlap_max * (0.2 if p1.face_count == 0 else 1.0)
             inner_area = inner_w * inner_h
-            min_visible = int((1.0 - overlap_allowed) * inner_area)
 
-            live_x1_c = model.NewConstant(live_x1)
-            live_y1_c = model.NewConstant(live_y1)
-            live_x2_c = model.NewConstant(live_x2)
-            live_y2_c = model.NewConstant(live_y2)
-            zero_c = model.NewConstant(0)
+            # Inner rect start positions
+            ix_start = x[i] + cfg.margin_grid
+            iy_start = y[i] + cfg.margin_grid
 
-            vis_x1 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_w + self.m + cfg.margin_grid,
-                f"vis_x1_{i}",
-            )
-            vis_y1 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_h + self.m + cfg.margin_grid,
-                f"vis_y1_{i}",
-            )
-            vis_x2 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_w + self.m + cfg.margin_grid + inner_w,
-                f"vis_x2_{i}",
-            )
-            vis_y2 = model.NewIntVar(
-                -self.m + cfg.margin_grid,
-                self.page_h + self.m + cfg.margin_grid + inner_h,
-                f"vis_y2_{i}",
-            )
+            # Bounds for live_rect: [lm, page_w - lm]
+            l_min_x, l_max_x = self.lm, self.page_w - self.lm
+            l_min_y, l_max_y = self.lm, self.page_h - self.lm
 
-            model.AddMaxEquality(vis_x1, [inner_x1[i], live_x1_c])
-            model.AddMaxEquality(vis_y1, [inner_y1[i], live_y1_c])
-            model.AddMinEquality(vis_x2, [inner_x2[i], live_x2_c])
-            model.AddMinEquality(vis_y2, [inner_y2[i], live_y2_c])
+            # Intersection variables with live_rect
+            v_x_start = model.NewIntVar(l_min_x, l_max_x, f"vx_s_{i}")
+            v_x_end = model.NewIntVar(l_min_x, l_max_x, f"vx_e_{i}")
+            v_y_start = model.NewIntVar(l_min_y, l_max_y, f"vy_s_{i}")
+            v_y_end = model.NewIntVar(l_min_y, l_max_y, f"vy_e_{i}")
 
-            vis_dx = model.NewIntVar(-inner_w, inner_w, f"vis_dx_{i}")
-            vis_dy = model.NewIntVar(-inner_h, inner_h, f"vis_dy_{i}")
-            model.Add(vis_dx == vis_x2 - vis_x1)
-            model.Add(vis_dy == vis_y2 - vis_y1)
+            model.AddMaxEquality(v_x_start, [l_min_x, ix_start])
+            model.AddMinEquality(v_x_end, [l_max_x, ix_start + inner_w])
+            model.AddMaxEquality(v_y_start, [l_min_y, iy_start])
+            model.AddMinEquality(v_y_end, [l_max_y, iy_start + inner_h])
 
-            v_w = model.NewIntVar(0, inner_w, f"vis_w_{i}")
-            v_h = model.NewIntVar(0, inner_h, f"vis_h_{i}")
-            model.AddMaxEquality(v_w, [vis_dx, zero_c])
-            model.AddMaxEquality(v_h, [vis_dy, zero_c])
+            v_w = model.NewIntVar(0, inner_w, f"vw_{i}")
+            v_h = model.NewIntVar(0, inner_h, f"vh_{i}")
+            model.Add(v_w == v_x_end - v_x_start)
+            model.Add(v_h == v_y_end - v_y_start)
 
-            allowed_pairs: list[tuple[int, int]] = []
-            for ww in range(inner_w + 1):
-                # Ensure ww * hh >= min_visible
-                if ww == 0:
-                    continue
-                hh_min = (min_visible + ww - 1) // ww
-                if hh_min > inner_h:
-                    continue
-                for hh in range(hh_min, inner_h + 1):
-                    allowed_pairs.append((ww, hh))
+            v_area = model.NewIntVar(0, inner_area, f"va_{i}")
+            model.AddMultiplicationEquality(v_area, [v_w, v_h])
 
-            # If min_visible <= 0, any (v_w, v_h) is fine; otherwise constrain.
-            if min_visible > 0:
-                model.AddAllowedAssignments([v_w, v_h], allowed_pairs)
+            # Invisible due to cropping (area - visible_area)
+            area_outside = model.NewIntVar(0, inner_area, f"out_area_{i}")
+            model.Add(area_outside == inner_area - v_area)
+            areas_outside.append(area_outside)
 
             # 3. Face safe zones must be within physical page bounds [0, page_w/h]
             for fr in p1.face_rects_grid:
                 # face_safe_grid is the expansion amount
-                # Absolute pos: inner_x1 + fr.x - safe, etc.
+                # Absolute pos: ix_start + fr.x - safe, etc.
                 safe = cfg.face_safe_grid
-                model.Add(inner_x1[i] + fr.x - safe >= 0)
-                model.Add(inner_x1[i] + fr.x + fr.w + safe <= self.page_w)
-                model.Add(inner_y1[i] + fr.y - safe >= 0)
-                model.Add(inner_y1[i] + fr.y + fr.h + safe <= self.page_h)
+                model.Add(ix_start + fr.x - safe >= 0)
+                model.Add(ix_start + fr.x + fr.w + safe <= self.page_w)
+                model.Add(iy_start + fr.y - safe >= 0)
+                model.Add(iy_start + fr.y + fr.h + safe <= self.page_h)
 
             for j, p2 in enumerate(self.photos):
                 if i == j:
@@ -1520,103 +1429,92 @@ class CPSatPlacer:
                         safe_r = fr.expanded(cfg.face_safe_grid)
                         # i.outer must not overlap j.inner + safe_r
                         b_left = model.NewBoolVar(f"fbl_{i}_{j}")
-                        model.Add(outer_x2[i] <= inner_x1[j] + safe_r.x).OnlyEnforceIf(
-                            [same_page, b_left]
-                        )
+                        model.Add(
+                            x[i] + p1.outer_w_grid <= x[j] + cfg.margin_grid + safe_r.x
+                        ).OnlyEnforceIf([same_page, b_left])
                         b_right = model.NewBoolVar(f"fbr_{i}_{j}")
-                        model.Add(x[i] >= inner_x1[j] + safe_r.x2).OnlyEnforceIf(
-                            [same_page, b_right]
-                        )
+                        model.Add(
+                            x[i] >= x[j] + cfg.margin_grid + safe_r.x2
+                        ).OnlyEnforceIf([same_page, b_right])
                         b_top = model.NewBoolVar(f"fbt_{i}_{j}")
-                        model.Add(outer_y2[i] <= inner_y1[j] + safe_r.y).OnlyEnforceIf(
-                            [same_page, b_top]
-                        )
+                        model.Add(
+                            y[i] + p1.outer_h_grid <= y[j] + cfg.margin_grid + safe_r.y
+                        ).OnlyEnforceIf([same_page, b_top])
                         b_bottom = model.NewBoolVar(f"fbb_{i}_{j}")
-                        model.Add(y[i] >= inner_y1[j] + safe_r.y2).OnlyEnforceIf(
-                            [same_page, b_bottom]
-                        )
+                        model.Add(
+                            y[i] >= y[j] + cfg.margin_grid + safe_r.y2
+                        ).OnlyEnforceIf([same_page, b_bottom])
                         model.AddBoolOr(
                             [b_left, b_right, b_top, b_bottom]
                         ).OnlyEnforceIf(same_page)
 
-                    # 4. Z-order overlap limits (area-based, consistent with _placement_valid):
-                    # Limit overlap area between i.outer (higher-z) and j.inner (lower-z),
-                    # without using AddMultiplicationEquality.
-                    overlap_allowed_factor = 0.2 if p2.face_count == 0 else 1.0
-                    max_occlude = int(
-                        p2.inner_w_grid
-                        * p2.inner_h_grid
-                        * cfg.overlap_max
-                        * overlap_allowed_factor
+                    # 4. Z-order overlap limits: area(i.outer intersect j.inner) <= limit
+                    # Calculate intersection of i.outer and j.inner
+                    ix2_start = x[j] + cfg.margin_grid
+                    iy2_start = y[j] + cfg.margin_grid
+
+                    ij_x_start = model.NewIntVar(
+                        -self.m, self.page_w + self.m, f"ijx_s_{i}_{j}"
+                    )
+                    ij_x_end = model.NewIntVar(
+                        -self.m, self.page_w + self.m, f"ijx_e_{i}_{j}"
+                    )
+                    ij_y_start = model.NewIntVar(
+                        -self.m, self.page_h + self.m, f"ijy_s_{i}_{j}"
+                    )
+                    ij_y_end = model.NewIntVar(
+                        -self.m, self.page_h + self.m, f"ijy_e_{i}_{j}"
                     )
 
-                    occ_x1 = model.NewIntVar(
-                        -self.m,
-                        self.page_w + self.m,
-                        f"occ_x1_{i}_{j}",
+                    model.AddMaxEquality(ij_x_start, [x[i], ix2_start])
+                    model.AddMinEquality(
+                        ij_x_end, [x[i] + p1.outer_w_grid, ix2_start + p2.inner_w_grid]
                     )
-                    occ_y1 = model.NewIntVar(
-                        -self.m,
-                        self.page_h + self.m,
-                        f"occ_y1_{i}_{j}",
-                    )
-                    occ_x2 = model.NewIntVar(
-                        -self.m,
-                        self.page_w + self.m + p1.outer_w_grid,
-                        f"occ_x2_{i}_{j}",
-                    )
-                    occ_y2 = model.NewIntVar(
-                        -self.m,
-                        self.page_h + self.m + p1.outer_h_grid,
-                        f"occ_y2_{i}_{j}",
+                    model.AddMaxEquality(ij_y_start, [y[i], iy2_start])
+                    model.AddMinEquality(
+                        ij_y_end, [y[i] + p1.outer_h_grid, iy2_start + p2.inner_h_grid]
                     )
 
-                    model.AddMaxEquality(occ_x1, [x[i], inner_x1[j]])
-                    model.AddMaxEquality(occ_y1, [y[i], inner_y1[j]])
-                    model.AddMinEquality(occ_x2, [outer_x2[i], inner_x2[j]])
-                    model.AddMinEquality(occ_y2, [outer_y2[i], inner_y2[j]])
+                    ij_w = model.NewIntVar(0, p2.inner_w_grid, f"ijw_{i}_{j}")
+                    ij_h = model.NewIntVar(0, p2.inner_h_grid, f"ijh_{i}_{j}")
 
-                    w_cap = min(p1.outer_w_grid, p2.inner_w_grid)
-                    h_cap = min(p1.outer_h_grid, p2.inner_h_grid)
+                    # Logic: if start >= end, width is 0.
+                    model.Add(ij_w == 0).OnlyEnforceIf(same_page.Not())
+                    model.Add(ij_h == 0).OnlyEnforceIf(same_page.Not())
 
-                    occ_dx = model.NewIntVar(-w_cap, w_cap, f"occ_dx_{i}_{j}")
-                    occ_dy = model.NewIntVar(-h_cap, h_cap, f"occ_dy_{i}_{j}")
-                    model.Add(occ_dx == occ_x2 - occ_x1)
-                    model.Add(occ_dy == occ_y2 - occ_y1)
+                    model.AddMaxEquality(
+                        ij_w, [0, ij_x_end - ij_x_start]
+                    ).OnlyEnforceIf(same_page)
+                    model.AddMaxEquality(
+                        ij_h, [0, ij_y_end - ij_y_start]
+                    ).OnlyEnforceIf(same_page)
 
-                    zero_c = model.NewConstant(0)
-                    occ_w = model.NewIntVar(0, w_cap, f"occ_w_{i}_{j}")
-                    occ_h = model.NewIntVar(0, h_cap, f"occ_h_{i}_{j}")
-                    model.AddMaxEquality(occ_w, [occ_dx, zero_c])
-                    model.AddMaxEquality(occ_h, [occ_dy, zero_c])
-
-                    occ_area = model.NewIntVar(
-                        0,
-                        w_cap * h_cap,
-                        f"occ_area_{i}_{j}",
+                    ij_area = model.NewIntVar(
+                        0, p2.inner_w_grid * p2.inner_h_grid, f"ija_{i}_{j}"
                     )
-                    model.AddMultiplicationEquality(occ_area, [occ_w, occ_h])
+                    model.AddMultiplicationEquality(ij_area, [ij_w, ij_h])
+                    ij_areas[(i, j)] = ij_area
+                    # Note: ij_w/ij_h are already 0 if same_page is false.
 
-                    occ_area_active = model.NewIntVar(
-                        0,
-                        w_cap * h_cap,
-                        f"occ_area_active_{i}_{j}",
-                    )
-                    model.Add(occ_area_active == occ_area).OnlyEnforceIf(same_page)
-                    model.Add(occ_area_active == 0).OnlyEnforceIf(same_page.Not())
-                    occ_terms_by_lower[j].append(occ_area_active)
-
-        # Accumulated occlusion constraint for each lower-z photo.
-        for j, p in enumerate(self.photos):
-            overlap_allowed_factor = 0.2 if p.face_count == 0 else 1.0
-            max_occlude = int(
-                p.inner_w_grid
-                * p.inner_h_grid
-                * cfg.overlap_max
-                * overlap_allowed_factor
+        # 4. Independent Visibility and Occlusion limits for each photo j
+        for j, p2 in enumerate(self.photos):
+            inner_area_const = p2.inner_w_grid * p2.inner_h_grid
+            overlap_allowed_factor = 0.2 if p2.face_count == 0 else 1.0
+            overlap_limit = int(
+                cfg.overlap_max * overlap_allowed_factor * inner_area_const
             )
-            if occ_terms_by_lower[j]:
-                model.Add(sum(occ_terms_by_lower[j]) <= max_occlude)
+
+            # Constraint 1: Visibility in live area (cropping by page boundaries)
+            model.Add(areas_outside[j] <= overlap_limit)
+
+            # Constraint 2: Occlusion by other photos (overlapping by higher-z photos)
+            relevant_occlusions = [
+                ij_areas[(i, j)] for i in range(j + 1, len(self.photos))
+            ]
+            if relevant_occlusions:
+                total_occluded = model.NewIntVar(0, inner_area_const, f"total_occ_{j}")
+                model.Add(total_occluded == sum(relevant_occlusions))
+                model.Add(total_occluded <= overlap_limit)
 
         # Objectives
         # 1. Minimize Page Count (Primary)
