@@ -6,6 +6,7 @@ context engine, agentic research, and agentic coding.
 
 Configuration:
       --autocommit    Automatically commit changes after a successful task.
+      --new-session   Create a fresh session instead of resuming the most recent. Do this once when you start using Brokk.
 
 Actions (Context Engine):
       --list-directory=<listDirectoryPath>
@@ -49,3 +50,7 @@ Use --code when you know what files to changes, --lutz when you don't.
 
 Use the Context Engine actions for low level control. --scan is particularly useful when you don't know yet
 where to start. --search is "Brokk take the wheel."
+
+# The project
+
+Test suite is currently broken. Test manually with `uv run photobook/collage.py --groups 1 /mnt/d/Pictures/Books/2000-2005/`.

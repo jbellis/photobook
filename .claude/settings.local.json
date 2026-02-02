@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(brokk:*)",
+      "Bash(uv run:*)",
+      "Bash(uv add:*)",
+      "Bash(pkill -f \"photobook/collage.py --groups 1 /mnt/d\")",
+      "Bash(git checkout:*)",
+      "Bash(ls:*)",
+      "Bash(python3:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(for:*)",
+      "Bash(do echo -n \"Group $g: \")",
+      "Bash(done)"
+    ]
+  }
+}

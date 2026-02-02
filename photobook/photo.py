@@ -6,9 +6,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-from tqdm import tqdm
+from tqdm import tqdm as _tqdm
 
 from photobook.rect import GridRect, Rect, grid_to_inches, inches_to_grid_ceil
+
+
+def tqdm(*args, **kwargs):
+    kwargs["disable"] = True
+    return _tqdm(*args, **kwargs)
 
 
 @dataclass

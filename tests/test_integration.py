@@ -24,6 +24,33 @@ from photobook.collage import (
 from conftest import make_test_photo
 
 
+def calculate_page_coverage(page: PageLayout, config: Config) -> tuple[float, int]:
+    """
+    Calculate page coverage metrics.
+
+    Returns:
+        - coverage_pct: Visible inner area as a percentage of live area (0.0 to 100.0)
+        - unused_live_area: The amount of live area not covered by any photo inner rect
+    """
+    live_rect = GridRect(
+        config.page_margin_grid,
+        config.page_margin_grid,
+        config.page_w_grid - 2 * config.page_margin_grid,
+        config.page_h_grid - 2 * config.page_margin_grid,
+    )
+
+    total_visible_inner_area = 0
+    for pl in page.placements:
+        # Area of inner rect intersecting with live rect
+        total_visible_inner_area += pl.inner.intersection_area(live_rect)
+
+    live_area_size = live_rect.area
+    coverage_pct = (total_visible_inner_area / live_area_size) * 100.0
+    unused_live_area = live_area_size - total_visible_inner_area
+
+    return coverage_pct, unused_live_area
+
+
 class TestEndToEndPipeline:
     """End-to-end tests for the complete layout pipeline."""
 
@@ -463,3 +490,33 @@ class TestPixelDimensionsPropagation:
             for pl in page.placements:
                 assert isinstance(pl.inner_w_px, int)
                 assert isinstance(pl.inner_h_px, int)
+
+
+class TestPageCoverageMetrics:
+    """Tests to measure and report page coverage metrics."""
+
+    def test_page_coverage_reporting(self, default_config: Config):
+        """Calculate and report coverage for a multi-page layout."""
+        # 1. Create 15 photos with mixed sizes
+        photos = []
+        for i in range(15):
+            if i % 2 == 0:
+                photos.append(make_test_photo(i, outer_w_grid=20, outer_h_grid=16))
+            else:
+                photos.append(make_test_photo(i, outer_w_grid=25, outer_h_grid=20))
+
+        # 2. Plan pages
+        pages = plan_pages_for_photos(photos, default_config, seed=42)
+
+        # 5. Assert that at least one page exists
+        assert len(pages) > 0
+
+        # 3. For each page (excluding the last terminal page if there are multiple pages)
+        pages_to_report = pages[:-1] if len(pages) > 1 else pages
+
+        for i, page in enumerate(pages_to_report):
+            coverage_pct, unused_units = calculate_page_coverage(page, default_config)
+            # 4. Print: 'Page X: Coverage Y.1f%, Unused Z grid units'
+            print(
+                f"Page {i}: Coverage {coverage_pct:.1f}%, Unused {unused_units} grid units"
+            )

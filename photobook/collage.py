@@ -89,7 +89,6 @@ import os
 os.environ["ORT_LOG_LEVEL"] = "3"  # 3 = ERROR, 4 = FATAL
 
 import argparse
-import concurrent.futures
 from dataclasses import dataclass, field
 import datetime as dt
 import json
@@ -98,10 +97,16 @@ import re
 import sys
 from typing import Any, Optional
 
-from tqdm import tqdm
+from tqdm import tqdm as _tqdm
 
 from photobook.photo import Photo
 from photobook.rect import GridRect, Rect, inches_to_grid
+
+
+def tqdm(*args, **kwargs):
+    kwargs["disable"] = True
+    return _tqdm(*args, **kwargs)
+
 
 # --------------------------- Geometry helpers ---------------------------
 
@@ -418,7 +423,9 @@ def add_placement_to_page(page: PageState, placement: Placement) -> None:
 
 
 class CPSatPlacer:
-    def __init__(self, photos: list[Photo], cfg: Config):
+    def __init__(
+        self, photos: list[Photo], cfg: Config, max_pages: Optional[int] = None
+    ):
         try:
             from ortools.sat.python import cp_model
         except ImportError:
@@ -435,8 +442,8 @@ class CPSatPlacer:
         self.m = cfg.off_page_margin_grid
         self.lm = cfg.page_margin_grid
 
-        # Upper bound on pages: one photo per page
-        self.max_pages = len(photos)
+        # Upper bound on pages: one photo per page if not specified
+        self.max_pages = max_pages if max_pages is not None else len(photos)
 
     def solve(self) -> list[PageLayout]:
         from ortools.sat.python import cp_model
@@ -473,6 +480,7 @@ class CPSatPlacer:
         # Overlap and Face Constraints
         ij_areas = {}  # (i, j) -> IntVar for area of i.outer intersecting j.inner
         areas_outside = []  # Index i -> area of photo i outside live rect
+        v_areas = []  # Index i -> visible area of photo i (inner ∩ live_rect)
 
         for i, p1 in enumerate(self.photos):
             # 1. Live area intersection (outer must touch the live rect)
@@ -516,6 +524,7 @@ class CPSatPlacer:
 
             v_area = model.NewIntVar(0, inner_area, f"va_{i}")
             model.AddMultiplicationEquality(v_area, [v_w, v_h])
+            v_areas.append(v_area)
 
             # Invisible due to cropping (area - visible_area)
             area_outside = model.NewIntVar(0, inner_area, f"out_area_{i}")
@@ -640,38 +649,57 @@ class CPSatPlacer:
         total_pages = model.NewIntVar(0, self.max_pages, "total_pages")
         model.Add(total_pages == sum(page_used))
 
-        # 2. Maximize Edge Coverage (Secondary)
-        # We'll use a simplified metric: distance from center
-        cx, cy = self.page_w // 2, self.page_h // 2
-        edge_coverage_score = model.NewIntVar(0, 1000000, "edge_score")
-        dist_terms = []
-        for i, p in enumerate(self.photos):
-            # Center of photo i
-            px_c = model.NewIntVar(-self.m, self.page_w + self.m, f"px_c_{i}")
-            py_c = model.NewIntVar(-self.m, self.page_h + self.m, f"py_c_{i}")
-            model.Add(px_c == x[i] + p.outer_w_grid // 2)
-            model.Add(py_c == y[i] + p.outer_h_grid // 2)
+        # 2. Maximize Coverage of Non-Terminal Pages (Secondary)
+        # Only count coverage from pages that won't be carried forward.
+        # A page is non-terminal if the next page is also used.
+        max_possible_area = sum(p.inner_w_grid * p.inner_h_grid for p in self.photos)
 
-            dx = model.NewIntVar(0, self.page_w + 2 * self.m, f"dx_{i}")
-            dy = model.NewIntVar(0, self.page_h + 2 * self.m, f"dy_{i}")
+        # Compute per-page coverage
+        page_coverages = []
+        for p_idx in range(self.max_pages):
+            page_v_areas = []
+            for i in range(len(self.photos)):
+                photo_on_page = model.NewBoolVar(f"p{i}_pg{p_idx}")
+                model.Add(photo_page[i] == p_idx).OnlyEnforceIf(photo_on_page)
+                model.Add(photo_page[i] != p_idx).OnlyEnforceIf(photo_on_page.Not())
 
-            # Abs distance from page center
-            model.AddAbsEquality(dx, px_c - cx)
-            model.AddAbsEquality(dy, py_c - cy)
+                v_on_page = model.NewIntVar(0, max_possible_area, f"v{i}_pg{p_idx}")
+                model.Add(v_on_page == v_areas[i]).OnlyEnforceIf(photo_on_page)
+                model.Add(v_on_page == 0).OnlyEnforceIf(photo_on_page.Not())
+                page_v_areas.append(v_on_page)
 
-            dist_i = model.NewIntVar(
-                0, self.page_w + self.page_h + 4 * self.m, f"dist_{i}"
-            )
-            model.Add(dist_i == dx + dy)
-            dist_terms.append(dist_i)
+            page_cov = model.NewIntVar(0, max_possible_area, f"cov_pg{p_idx}")
+            model.Add(page_cov == sum(page_v_areas))
+            page_coverages.append(page_cov)
 
-        model.Add(edge_coverage_score == sum(dist_terms))
+        # Sum coverage only from non-terminal pages
+        # A page is non-terminal if the next page is used (symmetry breaking ensures contiguous usage)
+        non_terminal_covs = []
+        for p_idx in range(self.max_pages):
+            is_non_terminal = model.NewBoolVar(f"nt_{p_idx}")
+            if p_idx < self.max_pages - 1:
+                # Non-terminal if next page is used
+                model.Add(is_non_terminal == page_used[p_idx + 1])
+            else:
+                # Last possible page is always terminal if used
+                model.Add(is_non_terminal == 0)
 
-        # Hierarchical optimization: Minimize(total_pages * 1000000 - edge_coverage_score)
-        model.Minimize(total_pages * 1000000 - edge_coverage_score)
+            nt_cov = model.NewIntVar(0, max_possible_area, f"nt_cov_{p_idx}")
+            model.Add(nt_cov == page_coverages[p_idx]).OnlyEnforceIf(is_non_terminal)
+            model.Add(nt_cov == 0).OnlyEnforceIf(is_non_terminal.Not())
+            non_terminal_covs.append(nt_cov)
+
+        coverage_score = model.NewIntVar(0, max_possible_area * self.max_pages, "cov_score")
+        model.Add(coverage_score == sum(non_terminal_covs))
+
+        # Hierarchical optimization
+        model.Minimize(total_pages * 1000000 - coverage_score)
 
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = self.cfg.max_time
+        time_limit = self.cfg.max_time
+        if len(self.photos) > 40:
+            time_limit *= 2
+        solver.parameters.max_time_in_seconds = time_limit
         status = solver.Solve(model)
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -734,6 +762,92 @@ class CPSatPlacer:
         return results
 
 
+def calculate_page_coverage(page: PageLayout, cfg: Config) -> float:
+    """Calculate visible area / live area ratio for a page."""
+    live_rect = GridRect(
+        cfg.page_margin_grid,
+        cfg.page_margin_grid,
+        cfg.page_w_grid - 2 * cfg.page_margin_grid,
+        cfg.page_h_grid - 2 * cfg.page_margin_grid,
+    )
+    live_area = live_rect.w * live_rect.h
+
+    total_visible = 0
+    for pl in page.placements:
+        visible = pl.inner.intersection_area(live_rect)
+        total_visible += visible
+
+    return total_visible / live_area if live_area > 0 else 0.0
+
+
+def improve_underfilled_pages(
+    pages: list[PageLayout], photos: list[Photo], cfg: Config
+) -> list[PageLayout]:
+    """Greedily try to pull photos from later pages into underfilled earlier pages."""
+    if len(pages) < 2:
+        return pages
+
+    photo_map = {p.id: p for p in photos}
+    current_pages = [list(p.placements) for p in pages]
+
+    # Iterate through pages looking for underfilled ones
+    for i in range(len(current_pages) - 1):
+        cov = calculate_page_coverage(PageLayout(current_pages[i]), cfg)
+        if cov >= 0.95:
+            continue
+
+        # Try to steal 1 or 2 photos from subsequent pages
+        # Collect candidates from the immediately following pages
+        candidates: list[tuple[int, int]] = []  # (page_idx, placement_idx)
+        for j in range(i + 1, len(current_pages)):
+            for k, pl in enumerate(current_pages[j]):
+                candidates.append((j, k))
+                if len(candidates) >= 5:  # Don't look too far ahead
+                    break
+            if len(candidates) >= 5:
+                break
+
+        for cand_page_idx, cand_pl_idx in candidates:
+            cand_pl = current_pages[cand_page_idx][cand_pl_idx]
+            cand_photo = photo_map[cand_pl.photo_id]
+
+            # Try to solve page i with its current photos + this candidate
+            test_photos_ids = [pl.photo_id for pl in current_pages[i]] + [cand_photo.id]
+            # Keep original z-order (list order)
+            test_photos = [photo_map[pid] for pid in sorted(test_photos_ids)]
+
+            try:
+                # Use a tighter time limit for these small local solves
+                import dataclasses
+
+                local_cfg = Config(**dataclasses.asdict(cfg))
+                local_cfg.max_time = 1.0
+                placer = CPSatPlacer(test_photos, local_cfg, max_pages=1)
+                new_layouts = placer.solve()
+
+                if new_layouts:
+                    new_page = new_layouts[0]
+                    new_cov = calculate_page_coverage(new_page, cfg)
+                    if new_cov > cov:
+                        # Improvement found!
+                        current_pages[i] = new_page.placements
+                        current_pages[cand_page_idx].pop(cand_pl_idx)
+                        cov = new_cov
+                        # If a page becomes empty, we'll filter it out later
+            except RuntimeError:
+                # Local solve failed to fit, just continue
+                pass
+
+    # Filter out any pages that were emptied and wrap back in PageLayout
+    return [PageLayout(pl) for pl in current_pages if pl]
+
+
+def field_names(obj):
+    import dataclasses
+
+    return [f.name for f in dataclasses.fields(obj)]
+
+
 def plan_pages_for_photos(
     photos: list[Photo], cfg: Config, seed: int
 ) -> list[PageLayout]:
@@ -741,7 +855,10 @@ def plan_pages_for_photos(
         return []
 
     placer = CPSatPlacer(photos, cfg)
-    return placer.solve()
+    pages = placer.solve()
+    # Disabled LNS pass due to index bugs - TODO: fix and re-enable
+    # return improve_underfilled_pages(pages, photos, cfg)
+    return pages
 
 
 def plan_group_task(
@@ -1204,8 +1321,8 @@ def render_pdf(pages: list[PageLayout], cfg: Config, out_pdf: Path) -> None:
 # --------------------------- Layout serialization (optional) ---------------------------
 
 
-def layout_to_json(pages: list[PageLayout], cfg: Config) -> dict[str, Any]:
-    from photobook.rect import grid_to_inches, GRID_INCHES
+def layout_to_json(group_layouts: list[GroupLayout], cfg: Config) -> dict[str, Any]:
+    from photobook.rect import GRID_INCHES, grid_to_inches
 
     def rect_grid(r: GridRect) -> dict[str, int]:
         """Return grid coordinates as integers."""
@@ -1225,6 +1342,16 @@ def layout_to_json(pages: list[PageLayout], cfg: Config) -> dict[str, Any]:
             "h": grid_to_inches(r.h),
         }
 
+    pages = []
+    group_boundaries = []
+    current_page_idx = -1
+
+    for group in group_layouts:
+        pages.extend(group.pages)
+        current_page_idx += len(group.pages)
+        if group.pages:
+            group_boundaries.append(current_page_idx)
+
     return {
         "grid_inches": GRID_INCHES,
         "page_w_in": cfg.page_w_in,
@@ -1237,6 +1364,7 @@ def layout_to_json(pages: list[PageLayout], cfg: Config) -> dict[str, Any]:
         "face_safe_in": cfg.face_safe_in,
         "overlap_max": cfg.overlap_max,
         "scale": cfg.scale,
+        "group_boundaries": group_boundaries,
         "pages": [
             {
                 "placements": [
@@ -1535,23 +1663,44 @@ def main(argv: list[str]) -> int:
             return 1
         print(f"Filtering to groups: {sorted(requested_indices)}", file=sys.stderr)
 
-    # Plan each group in processes
-    planned: list[Optional[GroupLayout]] = [None] * len(groups)
-    with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.processes)) as ex:
-        futs = [
-            ex.submit(plan_group_task, (i, groups[i], cfg, int(args.seed)))
-            for i in range(len(groups))
-        ]
-        for f in tqdm(
-            concurrent.futures.as_completed(futs),
-            total=len(futs),
-            desc="Plan groups",
-            unit="group",
-        ):
-            idx, gl = f.result()
-            planned[idx] = gl
+    # Plan each group sequentially to support carry-forward logic
+    group_layouts: list[GroupLayout] = []
+    carried_photos: list[Photo] = []
 
-    group_layouts = [g for g in planned if g is not None]
+    # Map photo IDs back to Photo objects for reconstruction during carry-forward
+    photo_map = {m.id: m for m in metas}
+
+    for i, group in enumerate(tqdm(groups, desc="Plan groups", unit="group")):
+        # Prepend carried-forward photos to the current group
+        current_photos = carried_photos + group
+        carried_photos = []
+
+        pages = plan_pages_for_photos(
+            current_photos, cfg, seed=int(args.seed) + i * 101
+        )
+
+        # Carry-forward logic: Always carry the terminal page forward to the next group
+        # because the max-min objective only optimizes N-1 pages.
+        is_last_group = i == len(groups) - 1
+        if pages and not is_last_group:
+            terminal_page = pages[-1]
+            if terminal_page.placements:
+                # Extract photos from the terminal page
+                removed_ids = [pl.photo_id for pl in terminal_page.placements]
+                # Carry them forward (maintaining chronological order)
+                carried_photos = [photo_map[pid] for pid in sorted(removed_ids)]
+                # Remove the terminal page from this group
+                pages = pages[:-1]
+
+        group_layouts.append(GroupLayout(pages=pages))
+
+    # If the very last group still has carried photos (should be rare/impossible
+    # based on logic but handled for safety), we must plan them.
+    if carried_photos:
+        last_pages = plan_pages_for_photos(
+            carried_photos, cfg, seed=int(args.seed) + 999
+        )
+        group_layouts.append(GroupLayout(pages=last_pages))
     if not group_layouts:
         print("No pages produced.", file=sys.stderr)
         return 1
@@ -1569,7 +1718,7 @@ def main(argv: list[str]) -> int:
     # Optional layout JSON
     if args.layout_json:
         Path(args.layout_json).write_text(
-            json.dumps(layout_to_json(pages, cfg), indent=2), "utf-8"
+            json.dumps(layout_to_json(group_layouts, cfg), indent=2), "utf-8"
         )
 
     # Render
