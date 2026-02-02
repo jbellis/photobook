@@ -253,6 +253,7 @@ class Config:
 
     # debug overlays
     debug_ascii: bool = False
+    render: bool = True
 
     # placement search (per-photo)
     candidates_per_photo: int = 220
@@ -1945,7 +1946,20 @@ def render_gpu_jpg_pages(
                 pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
             )
 
-            # Hardware-accelerated decode
+            # 1. Render White Border
+            ox = grid_to_pixels(pl.outer.x, cfg.dpi) + offset_x_px + edge_offset_x
+            oy = grid_to_pixels(pl.outer.y, cfg.dpi) + offset_y_px + edge_offset_y
+            margin_px = grid_to_pixels(cfg.margin_grid, cfg.dpi)
+            ow = iw_px + 2 * margin_px
+            oh = ih_px + 2 * margin_px
+
+            # Clip border drawing to canvas
+            box_y1, box_y2 = max(0, oy), min(Hpx, oy + oh)
+            box_x1, box_x2 = max(0, ox), min(Wpx, ox + ow)
+            if box_y2 > box_y1 and box_x2 > box_x1:
+                canvas[box_y1:box_y2, box_x1:box_x2] = 255
+
+            # 2. Render Image
             raw_bytes = Path(pl.path).read_bytes()
             img_gpu = nj.decode(raw_bytes)
             im = Image.fromarray(cp.asnumpy(img_gpu))
@@ -1953,31 +1967,17 @@ def render_gpu_jpg_pages(
             im = im.resize((iw_px, ih_px), resample=Image.Resampling.BILINEAR)
             img_resized_gpu = cp.asarray(im)
 
-            # Composite on GPU (convert grid coords to canvas coords, apply edge offset)
             ix = grid_to_pixels(pl.inner.x, cfg.dpi) + offset_x_px + edge_offset_x
             iy = grid_to_pixels(pl.inner.y, cfg.dpi) + offset_y_px + edge_offset_y
 
-            # First draw white border (outer) - also apply edge offset for consistency
-            ox = grid_to_pixels(pl.outer.x, cfg.dpi) + offset_x_px + edge_offset_x
-            oy = grid_to_pixels(pl.outer.y, cfg.dpi) + offset_y_px + edge_offset_y
-            # Use actual dimensions for outer border calculation
-            margin_px = grid_to_pixels(cfg.margin_grid, cfg.dpi)
-            ow = iw_px + 2 * margin_px
-            oh = ih_px + 2 * margin_px
-
-            canvas[oy : oy + oh, ox : ox + ow] = 255
-
-            # Paste inner image, clipping if it extends beyond canvas boundaries
             y1, y2 = max(0, iy), min(Hpx, iy + ih_px)
             x1, x2 = max(0, ix), min(Wpx, ix + iw_px)
 
             if y2 > y1 and x2 > x1:
-                # Calculate which part of the source image to use
                 src_y1 = y1 - iy
                 src_y2 = src_y1 + (y2 - y1)
                 src_x1 = x1 - ix
                 src_x2 = src_x1 + (x2 - x1)
-
                 canvas[y1:y2, x1:x2] = img_resized_gpu[src_y1:src_y2, src_x1:src_x2]
 
         # Final page margins (in canvas coords)
@@ -1987,38 +1987,39 @@ def render_gpu_jpg_pages(
             canvas[page_y0_px:page_y1_px, page_x0_px : page_x0_px + pm_px] = 255
             canvas[page_y0_px:page_y1_px, page_x1_px - pm_px : page_x1_px] = 255
 
-        # Draw face safe zones (40% transparency purple)
-        face_fill = cp.array([128, 0, 128], dtype=cp.uint8)
-        for pl in pg.placements:
-            # Use actual pixel dimensions for rendering
-            iw_px = (
-                pl.inner_w_px
-                if pl.inner_w_px > 0
-                else grid_to_pixels(pl.inner.w, cfg.dpi)
-            )
-            ih_px = (
-                pl.inner_h_px
-                if pl.inner_h_px > 0
-                else grid_to_pixels(pl.inner.h, cfg.dpi)
-            )
+        # Draw face safe zones (40% transparency purple) if debug is enabled
+        if cfg.debug_ascii:
+            face_fill = cp.array([128, 0, 128], dtype=cp.uint8)
+            for pl in pg.placements:
+                # Use actual pixel dimensions for rendering
+                iw_px = (
+                    pl.inner_w_px
+                    if pl.inner_w_px > 0
+                    else grid_to_pixels(pl.inner.w, cfg.dpi)
+                )
+                ih_px = (
+                    pl.inner_h_px
+                    if pl.inner_h_px > 0
+                    else grid_to_pixels(pl.inner.h, cfg.dpi)
+                )
 
-            # Compute edge alignment offset
-            edge_offset_x, edge_offset_y = compute_render_offset(
-                pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
-            )
+                # Compute edge alignment offset
+                edge_offset_x, edge_offset_y = compute_render_offset(
+                    pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
+                )
 
-            for fr in pl.face_safe_rects_page:
-                # Apply the same edge offset to the overlays
-                fx = grid_to_pixels(fr.x, cfg.dpi) + offset_x_px + edge_offset_x
-                fy = grid_to_pixels(fr.y, cfg.dpi) + offset_y_px + edge_offset_y
-                fw = grid_to_pixels(fr.w, cfg.dpi)
-                fh = grid_to_pixels(fr.h, cfg.dpi)
+                for fr in pl.face_safe_rects_page:
+                    # Apply the same edge offset to the overlays
+                    fx = grid_to_pixels(fr.x, cfg.dpi) + offset_x_px + edge_offset_x
+                    fy = grid_to_pixels(fr.y, cfg.dpi) + offset_y_px + edge_offset_y
+                    fw = grid_to_pixels(fr.w, cfg.dpi)
+                    fh = grid_to_pixels(fr.h, cfg.dpi)
 
-                # 40% transparency: (canvas * 0.6) + (face_fill * 0.4)
-                canvas[fy : fy + fh, fx : fx + fw] = (
-                    (canvas[fy : fy + fh, fx : fx + fw].astype(cp.uint16) * 6)
-                    + (face_fill.astype(cp.uint16) * 4)
-                ) // 10
+                    # 40% transparency: (canvas * 0.6) + (face_fill * 0.4)
+                    canvas[fy : fy + fh, fx : fx + fw] = (
+                        (canvas[fy : fy + fh, fx : fx + fw].astype(cp.uint16) * 6)
+                        + (face_fill.astype(cp.uint16) * 4)
+                    ) // 10
 
         # Hardware-accelerated JPG encode
         out_path = out_dir / f"page_{idx:04d}.jpg"
@@ -2154,35 +2155,32 @@ def render_pdf(pages: list[PageLayout], cfg: Config, out_pdf: Path) -> None:
             edge_offset_x_pt = (edge_offset_x_px / cfg.dpi) * 72.0
             edge_offset_y_pt = (edge_offset_y_px / cfg.dpi) * 72.0
 
-            # Actual inner dimensions in inches and points
             inner_w_in_actual = iw_px / cfg.dpi
             inner_h_in_actual = ih_px / cfg.dpi
             iw_pt = inner_w_in_actual * 72.0
             ih_pt = inner_h_in_actual * 72.0
 
-            # Grid-based positions in inches
             inner_x_in = grid_to_inches(pl.inner.x)
             inner_y_in = grid_to_inches(pl.inner.y)
 
-            # Outer border uses actual dimensions plus margin
+            # 1. Render White Border
             margin_in = cfg.margin_in
             outer_w_in_actual = inner_w_in_actual + 2 * margin_in
             outer_h_in_actual = inner_h_in_actual + 2 * margin_in
             outer_x_in = inner_x_in - margin_in
             outer_y_in = inner_y_in - margin_in
 
-            # Apply edge offset to positions
             ox_pt = (outer_x_in * 72.0) + edge_offset_x_pt
-            # PDF y-coordinate is from bottom, so edge_offset_y shifts differently
             oy_pt = (
                 cfg.page_h_in - (outer_y_in + outer_h_in_actual)
             ) * 72.0 - edge_offset_y_pt
             ow_pt = outer_w_in_actual * 72.0
             oh_pt = outer_h_in_actual * 72.0
+
             c.setFillColor(white)
             c.rect(ox_pt, oy_pt, ow_pt, oh_pt, stroke=0, fill=1)
 
-            # Image position with edge offset
+            # 2. Render Image
             ix_pt = (inner_x_in * 72.0) + edge_offset_x_pt
             iy_pt = (
                 cfg.page_h_in - (inner_y_in + inner_h_in_actual)
@@ -2366,8 +2364,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--debug",
         action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Print an ASCII representation of the grid (default: False)",
+    )
+    p.add_argument(
+        "--render",
+        action=argparse.BooleanOptionalAction,
         default=True,
-        help="Print an ASCII representation of the grid instead of rendering files (default: True)",
+        help="Render image files (JPG/PDF) (default: True)",
     )
     p.add_argument(
         "--skip-merge",
@@ -2449,6 +2453,7 @@ def main(argv: list[str]) -> int:
 
     # Project-specific cache based on the absolute output directory path
     cfg.debug_ascii = args.debug
+    cfg.render = args.render
 
     # Create a readable key by replacing filesystem-unfriendly chars with underscores
     abs_out = str(out_dir.resolve())
@@ -2605,6 +2610,8 @@ def main(argv: list[str]) -> int:
     # Render
     if cfg.debug_ascii:
         render_ascii_debug(pages, cfg)
+
+    if not cfg.render:
         return 0
 
     if args.format in ("jpg", "both"):
