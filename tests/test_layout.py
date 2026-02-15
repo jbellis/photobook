@@ -8,6 +8,7 @@ from photobook.photo import Photo
 from photobook.collage import (
     Config,
     PageLayout,
+    parse_args,
     plan_pages_for_photos,
 )
 
@@ -153,3 +154,21 @@ class TestPlanPagesForPhotos:
                 placed_ids.add(pl.photo_id)
 
         assert placed_ids == {0, 1, 2}
+
+
+def test_parse_args_time_flags():
+    args = parse_args(
+        ["/tmp", "--group-time", "8.5", "--page-time", "0.75"]
+    )
+    assert args.group_time == 8.5
+    assert args.page_time == 0.75
+
+    args = parse_args(["/tmp", "--grouptime", "6.0", "--pagetime", "0.25"])
+    assert args.group_time == 6.0
+    assert args.page_time == 0.25
+
+
+def test_config_time_defaults():
+    cfg = Config()
+    assert cfg.group_time == 10.0
+    assert cfg.page_time == 1.0

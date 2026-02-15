@@ -264,7 +264,8 @@ class Config:
     bleed_in: float = 0.5
     overlap_max: float = 0.40
     scale: float = 1.0
-    max_time: float = 5.0
+    group_time: float = 10.0
+    page_time: float = 1.0
 
     # debug overlays
     debug_ascii: bool = False
@@ -564,7 +565,125 @@ class CPSatPlacer:
         # Upper bound on pages: one photo per page if not specified
         self.max_pages = max_pages if max_pages is not None else len(photos)
 
-    def solve(self) -> list[PageLayout]:
+    def _build_page_edge_perimeter_score(self, model, x: list[Any], y: list[Any]) -> Any:
+        from ortools.sat.python import cp_model
+
+        page_w = self.page_w
+        page_h = self.page_h
+        m = self.cfg.margin_grid
+
+        def _overlap_length(start: Any, end: Any, span_limit: int, name: str) -> Any:
+            # Positive overlap length with [0, span_limit] clipped.
+            overlap_start = model.NewIntVar(0, span_limit, f"edge_{name}_start")
+            overlap_end = model.NewIntVar(0, span_limit, f"edge_{name}_end")
+            model.AddMaxEquality(overlap_start, [start, 0])
+            model.AddMinEquality(overlap_end, [end, span_limit])
+            raw = model.NewIntVar(-span_limit, span_limit, f"edge_{name}_raw")
+            model.Add(raw == overlap_end - overlap_start)
+            clipped = model.NewIntVar(0, span_limit, f"edge_{name}_len")
+            model.AddMaxEquality(clipped, [0, raw])
+            return clipped
+
+        edge_lengths: list[Any] = []
+        for i, photo in enumerate(self.photos):
+            inner_x0 = x[i] + m
+            inner_y0 = y[i] + m
+            inner_x1 = inner_x0 + photo.inner_w_grid
+            inner_y1 = inner_y0 + photo.inner_h_grid
+
+            # Left edge touch condition: photo crosses x = 0
+            left_starts_before = model.NewBoolVar(f"edge_left_start_{i}")
+            left_ends_after = model.NewBoolVar(f"edge_left_end_{i}")
+            touches_left = model.NewBoolVar(f"edge_left_{i}")
+            model.Add(inner_x0 <= 0).OnlyEnforceIf(left_starts_before)
+            model.Add(inner_x0 >= 1).OnlyEnforceIf(left_starts_before.Not())
+            model.Add(inner_x1 >= 1).OnlyEnforceIf(left_ends_after)
+            model.Add(inner_x1 <= 0).OnlyEnforceIf(left_ends_after.Not())
+            model.AddBoolAnd([left_starts_before, left_ends_after]).OnlyEnforceIf(
+                touches_left
+            )
+            model.AddBoolOr(
+                [left_starts_before.Not(), left_ends_after.Not()]
+            ).OnlyEnforceIf(touches_left.Not())
+
+            left_len = _overlap_length(inner_y0, inner_y1, page_h, f"left_{i}")
+            edge_left = model.NewIntVar(0, page_h, f"edge_left_len_{i}")
+            model.Add(edge_left == left_len).OnlyEnforceIf(touches_left)
+            model.Add(edge_left == 0).OnlyEnforceIf(touches_left.Not())
+            edge_lengths.append(edge_left)
+
+            # Right edge touch condition: photo crosses x = page_w
+            right_starts_before = model.NewBoolVar(f"edge_right_start_{i}")
+            right_ends_after = model.NewBoolVar(f"edge_right_end_{i}")
+            touches_right = model.NewBoolVar(f"edge_right_{i}")
+            model.Add(inner_x0 <= page_w - 1).OnlyEnforceIf(right_starts_before)
+            model.Add(inner_x0 >= page_w).OnlyEnforceIf(right_starts_before.Not())
+            model.Add(inner_x1 >= page_w).OnlyEnforceIf(right_ends_after)
+            model.Add(inner_x1 <= page_w - 1).OnlyEnforceIf(right_ends_after.Not())
+            model.AddBoolAnd([right_starts_before, right_ends_after]).OnlyEnforceIf(
+                touches_right
+            )
+            model.AddBoolOr(
+                [right_starts_before.Not(), right_ends_after.Not()]
+            ).OnlyEnforceIf(touches_right.Not())
+
+            right_len = _overlap_length(inner_y0, inner_y1, page_h, f"right_{i}")
+            edge_right = model.NewIntVar(0, page_h, f"edge_right_len_{i}")
+            model.Add(edge_right == right_len).OnlyEnforceIf(touches_right)
+            model.Add(edge_right == 0).OnlyEnforceIf(touches_right.Not())
+            edge_lengths.append(edge_right)
+
+            # Top edge touch condition: photo crosses y = 0
+            top_starts_before = model.NewBoolVar(f"edge_top_start_{i}")
+            top_ends_after = model.NewBoolVar(f"edge_top_end_{i}")
+            touches_top = model.NewBoolVar(f"edge_top_{i}")
+            model.Add(inner_y0 <= 0).OnlyEnforceIf(top_starts_before)
+            model.Add(inner_y0 >= 1).OnlyEnforceIf(top_starts_before.Not())
+            model.Add(inner_y1 >= 1).OnlyEnforceIf(top_ends_after)
+            model.Add(inner_y1 <= 0).OnlyEnforceIf(top_ends_after.Not())
+            model.AddBoolAnd([top_starts_before, top_ends_after]).OnlyEnforceIf(
+                touches_top
+            )
+            model.AddBoolOr(
+                [top_starts_before.Not(), top_ends_after.Not()]
+            ).OnlyEnforceIf(touches_top.Not())
+
+            top_len = _overlap_length(inner_x0, inner_x1, page_w, f"top_{i}")
+            edge_top = model.NewIntVar(0, page_w, f"edge_top_len_{i}")
+            model.Add(edge_top == top_len).OnlyEnforceIf(touches_top)
+            model.Add(edge_top == 0).OnlyEnforceIf(touches_top.Not())
+            edge_lengths.append(edge_top)
+
+            # Bottom edge touch condition: photo crosses y = page_h
+            bottom_starts_before = model.NewBoolVar(f"edge_bottom_start_{i}")
+            bottom_ends_after = model.NewBoolVar(f"edge_bottom_end_{i}")
+            touches_bottom = model.NewBoolVar(f"edge_bottom_{i}")
+            model.Add(inner_y0 <= page_h - 1).OnlyEnforceIf(bottom_starts_before)
+            model.Add(inner_y0 >= page_h).OnlyEnforceIf(bottom_starts_before.Not())
+            model.Add(inner_y1 >= page_h).OnlyEnforceIf(bottom_ends_after)
+            model.Add(inner_y1 <= page_h - 1).OnlyEnforceIf(bottom_ends_after.Not())
+            model.AddBoolAnd(
+                [bottom_starts_before, bottom_ends_after]
+            ).OnlyEnforceIf(touches_bottom)
+            model.AddBoolOr(
+                [bottom_starts_before.Not(), bottom_ends_after.Not()]
+            ).OnlyEnforceIf(touches_bottom.Not())
+
+            bottom_len = _overlap_length(inner_x0, inner_x1, page_w, f"bottom_{i}")
+            edge_bottom = model.NewIntVar(0, page_w, f"edge_bottom_len_{i}")
+            model.Add(edge_bottom == bottom_len).OnlyEnforceIf(touches_bottom)
+            model.Add(edge_bottom == 0).OnlyEnforceIf(touches_bottom.Not())
+            edge_lengths.append(edge_bottom)
+
+        edge_score = model.NewIntVar(
+            0,
+            2 * (self.page_w + self.page_h) * max(1, len(self.photos)),
+            "edge_perimeter_score",
+        )
+        model.Add(edge_score == sum(edge_lengths))
+        return edge_score
+
+    def solve(self, single_page: bool = False) -> list[PageLayout]:
         from ortools.sat.python import cp_model
 
         model = self.model
@@ -620,6 +739,9 @@ class CPSatPlacer:
             inner_w = p1.inner_w_grid
             inner_h = p1.inner_h_grid
             inner_area = inner_w * inner_h
+            outer_w = p1.outer_w_grid
+            outer_h = p1.outer_h_grid
+            outer_area = outer_w * outer_h
 
             # Inner rect start positions
             ix_start = x[i] + cfg.margin_grid
@@ -767,63 +889,76 @@ class CPSatPlacer:
                 model.Add(total_occluded == sum(relevant_occlusions))
                 model.Add(total_occluded <= overlap_limit)
 
-        # Objectives
-        # 1. Minimize Page Count (Primary)
-        total_pages = model.NewIntVar(0, self.max_pages, "total_pages")
-        model.Add(total_pages == sum(page_used))
+        max_possible_area = sum(p.outer_w_grid * p.outer_h_grid for p in self.photos)
 
-        # 2. Maximize Coverage of Non-Terminal Pages (Secondary)
-        # Only count coverage from pages that won't be carried forward.
-        # A page is non-terminal if the next page is also used.
-        max_possible_area = sum(p.inner_w_grid * p.inner_h_grid for p in self.photos)
+        if single_page:
+            coverage_score = model.NewIntVar(
+                0, max_possible_area, "cov_score"
+            )
+            model.Add(coverage_score == sum(v_areas))
+            edge_score = self._build_page_edge_perimeter_score(model, x, y)
+            edge_bound = 2 * (self.page_w + self.page_h) * max(1, len(self.photos))
+            model.Maximize(coverage_score * (edge_bound + 1) + edge_score)
+            time_limit = self.cfg.page_time
+        else:
+            # Objectives
+            # 1. Minimize Page Count (Primary)
+            total_pages = model.NewIntVar(0, self.max_pages, "total_pages")
+            model.Add(total_pages == sum(page_used))
 
-        # Compute per-page coverage
-        page_coverages = []
-        for p_idx in range(self.max_pages):
-            page_v_areas = []
-            for i in range(len(self.photos)):
-                photo_on_page = model.NewBoolVar(f"p{i}_pg{p_idx}")
-                model.Add(photo_page[i] == p_idx).OnlyEnforceIf(photo_on_page)
-                model.Add(photo_page[i] != p_idx).OnlyEnforceIf(photo_on_page.Not())
+            # 2. Maximize Coverage of Non-Terminal Pages (Secondary)
+            # Only count coverage from pages that won't be carried forward.
+            # A page is non-terminal if the next page is also used.
 
-                v_on_page = model.NewIntVar(0, max_possible_area, f"v{i}_pg{p_idx}")
-                model.Add(v_on_page == v_areas[i]).OnlyEnforceIf(photo_on_page)
-                model.Add(v_on_page == 0).OnlyEnforceIf(photo_on_page.Not())
-                page_v_areas.append(v_on_page)
+            # Compute per-page coverage
+            page_coverages = []
+            for p_idx in range(self.max_pages):
+                page_v_areas = []
+                for i in range(len(self.photos)):
+                    photo_on_page = model.NewBoolVar(f"p{i}_pg{p_idx}")
+                    model.Add(photo_page[i] == p_idx).OnlyEnforceIf(photo_on_page)
+                    model.Add(photo_page[i] != p_idx).OnlyEnforceIf(photo_on_page.Not())
 
-            page_cov = model.NewIntVar(0, max_possible_area, f"cov_pg{p_idx}")
-            model.Add(page_cov == sum(page_v_areas))
-            page_coverages.append(page_cov)
+                    v_on_page = model.NewIntVar(
+                        0, max_possible_area, f"v{i}_pg{p_idx}"
+                    )
+                    model.Add(v_on_page == v_areas[i]).OnlyEnforceIf(photo_on_page)
+                    model.Add(v_on_page == 0).OnlyEnforceIf(photo_on_page.Not())
+                    page_v_areas.append(v_on_page)
 
-        # Sum coverage only from non-terminal pages
-        # A page is non-terminal if the next page is used (symmetry breaking ensures contiguous usage)
-        non_terminal_covs = []
-        for p_idx in range(self.max_pages):
-            is_non_terminal = model.NewBoolVar(f"nt_{p_idx}")
-            if p_idx < self.max_pages - 1:
-                # Non-terminal if next page is used
-                model.Add(is_non_terminal == page_used[p_idx + 1])
-            else:
-                # Last possible page is always terminal if used
-                model.Add(is_non_terminal == 0)
+                page_cov = model.NewIntVar(0, max_possible_area, f"cov_pg{p_idx}")
+                model.Add(page_cov == sum(page_v_areas))
+                page_coverages.append(page_cov)
 
-            nt_cov = model.NewIntVar(0, max_possible_area, f"nt_cov_{p_idx}")
-            model.Add(nt_cov == page_coverages[p_idx]).OnlyEnforceIf(is_non_terminal)
-            model.Add(nt_cov == 0).OnlyEnforceIf(is_non_terminal.Not())
-            non_terminal_covs.append(nt_cov)
+            # Sum coverage only from non-terminal pages
+            # A page is non-terminal if the next page is used (symmetry breaking ensures contiguous usage)
+            non_terminal_covs = []
+            for p_idx in range(self.max_pages):
+                is_non_terminal = model.NewBoolVar(f"nt_{p_idx}")
+                if p_idx < self.max_pages - 1:
+                    # Non-terminal if next page is used
+                    model.Add(is_non_terminal == page_used[p_idx + 1])
+                else:
+                    # Last possible page is always terminal if used
+                    model.Add(is_non_terminal == 0)
 
-        coverage_score = model.NewIntVar(
-            0, max_possible_area * self.max_pages, "cov_score"
-        )
-        model.Add(coverage_score == sum(non_terminal_covs))
+                nt_cov = model.NewIntVar(0, max_possible_area, f"nt_cov_{p_idx}")
+                model.Add(nt_cov == page_coverages[p_idx]).OnlyEnforceIf(is_non_terminal)
+                model.Add(nt_cov == 0).OnlyEnforceIf(is_non_terminal.Not())
+                non_terminal_covs.append(nt_cov)
 
-        # Hierarchical optimization
-        model.Minimize(total_pages * 1000000 - coverage_score)
+            coverage_score = model.NewIntVar(
+                0, max_possible_area * self.max_pages, "cov_score"
+            )
+            model.Add(coverage_score == sum(non_terminal_covs))
 
+            # Hierarchical optimization
+            model.Minimize(total_pages * 1000000 - coverage_score)
+
+            time_limit = self.cfg.group_time
+            if len(self.photos) > 40:
+                time_limit *= 2
         solver = cp_model.CpSolver()
-        time_limit = self.cfg.max_time
-        if len(self.photos) > 40:
-            time_limit *= 2
         solver.parameters.max_time_in_seconds = time_limit
         status = solver.Solve(model)
 
@@ -1201,7 +1336,8 @@ def improve_underfilled_pages(
                 import dataclasses
 
                 local_cfg = Config(**dataclasses.asdict(cfg))
-                local_cfg.max_time = 1.0
+                local_cfg.group_time = 1.0
+                local_cfg.page_time = 1.0
                 placer = CPSatPlacer(test_photos, local_cfg, max_pages=1)
                 new_layouts = placer.solve()
 
@@ -1220,6 +1356,45 @@ def improve_underfilled_pages(
 
     # Filter out any pages that were emptied and wrap back in PageLayout
     return [PageLayout(pl) for pl in current_pages if pl]
+
+
+def reflow_pages_with_page_time(
+    pages: list[PageLayout],
+    photo_lookup: dict[int, Photo],
+    cfg: Config,
+) -> list[PageLayout]:
+    """Run a second pass to re-solve each page individually with page_time budget."""
+    if not pages or cfg.page_time <= 0:
+        return pages
+
+    refined: list[PageLayout] = []
+    for page in pages:
+        if not page.placements:
+            refined.append(page)
+            continue
+
+        page_photos = []
+        for pl in page.placements:
+            photo = photo_lookup.get(pl.photo_id)
+            if photo is None:
+                break
+            page_photos.append(photo)
+
+        if len(page_photos) != len(page.placements):
+            refined.append(page)
+            continue
+
+        try:
+            placer = CPSatPlacer(page_photos, cfg, max_pages=1)
+            solved_pages = placer.solve(single_page=True)
+            if solved_pages:
+                refined.append(solved_pages[0])
+            else:
+                refined.append(page)
+        except RuntimeError:
+            refined.append(page)
+
+    return refined
 
 
 def field_names(obj):
@@ -1788,10 +1963,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Target number of photos per planning group (default: 30)",
     )
     p.add_argument(
-        "--max-time",
+        "--group-time",
+        "--grouptime",
         type=float,
         default=10.0,
         help="Max time in seconds for the solver per group (default: 10.0)",
+    )
+    p.add_argument(
+        "--page-time",
+        "--pagetime",
+        type=float,
+        default=1.0,
+        help="Max time in seconds for the second per-page solve pass (default: 1.0)",
     )
     p.add_argument(
         "--groups",
@@ -1901,7 +2084,8 @@ def main(argv: list[str]) -> int:
         scale=float(args.scale),
         margin_in=float(args.margin),
         page_margin_in=float(args.page_margin),
-        max_time=float(args.max_time),
+        group_time=float(args.group_time),
+        page_time=float(args.page_time),
     )
 
     # Validate grid alignment for dimensions and margins
@@ -2090,6 +2274,7 @@ def main(argv: list[str]) -> int:
             seed=int(args.seed) + i * 101,
             pinned_photo_ids=pinned_photo_ids,
         )
+        pages = reflow_pages_with_page_time(pages, photo_map, cfg)
 
         # Carry-forward logic: Always carry the terminal page forward to the next group
         # because the max-min objective only optimizes N-1 pages.
@@ -2120,6 +2305,7 @@ def main(argv: list[str]) -> int:
             seed=int(args.seed) + 999,
             pinned_photo_ids={p.id for p in carried_photos},
         )
+        last_pages = reflow_pages_with_page_time(last_pages, photo_map, cfg)
         group_layouts.append(GroupLayout(pages=last_pages))
     if not group_layouts:
         print("No pages produced.", file=sys.stderr)
