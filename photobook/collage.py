@@ -144,7 +144,7 @@ def _ensure_cuda_library_path() -> None:
     os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(merged))
 
 
-def _face_providers(ctx_id: int) -> list[Any]:
+def _face_providers(gpu_id: int) -> list[Any]:
     import onnxruntime as ort
 
     if "CUDAExecutionProvider" not in ort.get_available_providers():
@@ -155,18 +155,7 @@ def _face_providers(ctx_id: int) -> list[Any]:
         )
         return ["CPUExecutionProvider"]
 
-    return [("CUDAExecutionProvider", {"device_id": ctx_id}), "CPUExecutionProvider"]
-
-
-def _log_face_provider_status(app: Any) -> None:
-    providers = getattr(app.det_model.session, "_providers", [])
-    if "CUDAExecutionProvider" in providers:
-        print("Face detection initialized with CUDAExecutionProvider.", file=sys.stderr)
-    else:
-        print(
-            "Face detection did not initialize on CUDAExecutionProvider; running on CPU only.",
-            file=sys.stderr,
-        )
+    return [("CUDAExecutionProvider", {"device_id": gpu_id}), "CPUExecutionProvider"]
 
 
 def _parse_gpu_cdl(gpus: str) -> list[int]:
@@ -1871,9 +1860,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Face detection backend (default: insightface)",
     )
     p.add_argument(
-        "--ctx-id", type=int, default=0, help="InsightFace ctx_id (GPU id), default 0"
-    )
-    p.add_argument(
         "--gpus",
         type=str,
         default=None,
@@ -2004,15 +1990,6 @@ def main(argv: list[str]) -> int:
 
     # Face detection (and also determine oriented sizes)
     if args.faces == "insightface":
-        import nvjpeg
-        import logging
-        import io
-        from contextlib import redirect_stdout, redirect_stderr
-
-        # Suppress InsightFace and ONNX Runtime initialization logs
-        logging.getLogger("insightface").setLevel(logging.ERROR)
-        logging.getLogger("onnxruntime").setLevel(logging.ERROR)
-
         records = cv_cache.setdefault("records", {})
         cached = 0
         uncached_jobs: list[tuple[int, str]] = []
@@ -2036,7 +2013,14 @@ def main(argv: list[str]) -> int:
             if cached:
                 pbar.update(cached)
 
-            if uncached_jobs and args.gpus:
+            if uncached_jobs:
+                if not args.gpus:
+                    print(
+                        "Error: Face detection requires --gpus for uncached files. "
+                        "Provide a GPU list like --gpus 0 or --gpus 0,0,1.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 try:
                     gpu_ids = _parse_gpu_cdl(args.gpus)
                 except ValueError as e:
@@ -2074,37 +2058,6 @@ def main(argv: list[str]) -> int:
                                 "faces": [list(bb) for bb in bbs],
                             }
                             pbar.update(1)
-            elif uncached_jobs:
-                # Redirect stdout/stderr during initialization to suppress C++ level prints
-                _ensure_cuda_library_path()
-                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                    from insightface.app import FaceAnalysis
-
-                    providers = _face_providers(int(args.ctx_id))
-                    if any(
-                        p == "CUDAExecutionProvider"
-                        or (isinstance(p, tuple) and p[0] == "CUDAExecutionProvider")
-                        for p in providers
-                    ):
-                        print(
-                            "Face detection: CUDAExecutionProvider enabled",
-                            file=sys.stderr,
-                        )
-                    else:
-                        print("Face detection: CPUExecutionProvider only", file=sys.stderr)
-
-                    app = FaceAnalysis(providers=providers)
-
-                _log_face_provider_status(app)
-                nj = nvjpeg.NvJpeg()
-                app.prepare(
-                    ctx_id=int(args.ctx_id),
-                    det_thresh=det_thresh,
-                    det_size=(det_size_valid, det_size_valid),
-                )
-                for idx, _ in uncached_jobs:
-                    metas[idx].detect_faces(app, nj, records, cv_mtime)
-                    pbar.update(1)
     else:
         from PIL import Image, ImageOps
 
@@ -2192,6 +2145,11 @@ def main(argv: list[str]) -> int:
                 pages = pages[:-1]
 
         group_layouts.append(GroupLayout(pages=pages))
+        print(
+            f"Group {i + 1}/{len(groups)} complete: "
+            f"{len(current_photos)} photos -> {len(pages)} page(s)",
+            file=sys.stderr,
+        )
 
     # If the very last group still has carried photos (should be rare/impossible
     # based on logic but handled for safety), we must plan them.
