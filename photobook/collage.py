@@ -47,7 +47,7 @@ Key behaviors (as requested):
   - Reordering within a day is allowed as a packing heuristic.
 - Parallelization:
   - EXIF metadata reading is multithreaded.
-  - Layout planning is multiprocessing by day-groups of --groupsize days.
+  - Layout planning is multiprocessing by planning groups (target size controlled by --groupsize).
   - Merging groups is done in parallel hierarchically, reflowing boundary pages
     (last 2 of left + first 2 of right).
 
@@ -234,7 +234,10 @@ def natural_sort_key(s: str) -> list[Any]:
 
 def _sort_photos(photos: list[Photo]) -> list[Photo]:
     """Consistent sort key: chronological with filename tiebreak."""
-    return sorted(photos, key=lambda m: (m.capture_dt, natural_sort_key(str(m.path))))
+    return sorted(
+        photos,
+        key=lambda m: (m.capture_dt, natural_sort_key(Path(m.path).name)),
+    )
 
 
 # --------------------------- Data model ---------------------------
@@ -1081,63 +1084,65 @@ def find_optimal_insertion(
     pages: list[PageLayout],
     photo_map: dict[int, Photo],
 ) -> int:
-    """Find page index that minimizes chronological disorder.
+    """Find page index that best balances sort-order buckets around the hero.
 
     For each candidate position pos in 0..len(pages):
-    - Count photos on pages [0..pos) with capture_dt > hero.capture_dt -> after_before
-    - Count photos on pages [pos..end] with capture_dt < hero.capture_dt -> before_after
-    - Cost = after_before + before_after
+    - Build hero sort key: (capture_dt, natural_sort_key(filename))
+    - Count photos on pages [0..pos) that sort before hero
+    - Count photos on pages [pos..end] that sort after hero
+    - Cost = abs(before - after)
 
     Returns position with minimum cost.
     """
     if not pages:
         return 0
 
-    hero_dt = hero.capture_dt
+    hero_key = (hero.capture_dt, natural_sort_key(Path(hero.path).name))
 
-    # Precompute: for each page, count of photos with dt > hero_dt and dt < hero_dt
-    page_after_hero: list[int] = []  # photos on page with dt > hero_dt
-    page_before_hero: list[int] = []  # photos on page with dt < hero_dt
+    # Precompute: for each page, count of photos that sort before/after the hero key
+    page_before_hero: list[int] = []  # photos on page with sort key < hero_key
+    page_after_hero: list[int] = []  # photos on page with sort key > hero_key
 
     for pg in pages:
-        after_count = 0
         before_count = 0
+        after_count = 0
         for pl in pg.placements:
             p = photo_map.get(pl.photo_id)
             if p is None:
                 continue
-            if p.capture_dt > hero_dt:
-                after_count += 1
-            elif p.capture_dt < hero_dt:
+            p_key = (p.capture_dt, natural_sort_key(Path(p.path).name))
+            if p_key < hero_key:
                 before_count += 1
-        page_after_hero.append(after_count)
+            elif p_key > hero_key:
+                after_count += 1
         page_before_hero.append(before_count)
+        page_after_hero.append(after_count)
 
     # Precompute cumulative sums for efficient range queries
-    # after_before[pos] = sum of photos with dt > hero_dt on pages [0..pos)
-    # before_after[pos] = sum of photos with dt < hero_dt on pages [pos..end]
+    # before[pos] = sum of photos that sort before hero_key on pages [0..pos)
+    # after[pos] = sum of photos that sort after hero_key on pages [pos..end)
     n = len(pages)
 
-    # Cumulative sum of after_count from start
-    cum_after = [0] * (n + 1)
+    # Prefix sum of photos that should be before hero.
+    cum_before = [0] * (n + 1)
     for i in range(n):
-        cum_after[i + 1] = cum_after[i] + page_after_hero[i]
+        cum_before[i + 1] = cum_before[i] + page_before_hero[i]
 
-    # Cumulative sum of before_count from end (suffix sum)
-    cum_before_suffix = [0] * (n + 1)
+    # Suffix sum of photos that should be after hero.
+    cum_after_suffix = [0] * (n + 1)
     for i in range(n - 1, -1, -1):
-        cum_before_suffix[i] = cum_before_suffix[i + 1] + page_before_hero[i]
+        cum_after_suffix[i] = cum_after_suffix[i + 1] + page_after_hero[i]
 
     # Find position with minimum cost
     best_pos = 0
     best_cost = float("inf")
 
     for pos in range(n + 1):
-        # after_before: photos on pages [0..pos) with dt > hero_dt
-        after_before = cum_after[pos]
-        # before_after: photos on pages [pos..n) with dt < hero_dt
-        before_after = cum_before_suffix[pos]
-        cost = after_before + before_after
+        # left = photos on [0..pos) that should be before hero
+        left_before = cum_before[pos]
+        # right = photos on [pos..n) that should be after hero
+        right_after = cum_after_suffix[pos]
+        cost = abs(left_before - right_after)
 
         if cost < best_cost:
             best_cost = cost
@@ -1236,77 +1241,20 @@ def plan_group_task(
 
 
 def build_day_groups(metas: list[Photo], target_group_size: int) -> list[list[Photo]]:
-    """Chunk photos into groups targeting target_group_size photos, keeping days atomic.
+    """Split photos into even chunks, sorted by capture date then filename."""
+    if target_group_size <= 0:
+        raise ValueError("target_group_size must be > 0")
+    if not metas:
+        return []
 
-    1. If a single day contains > 2x groupsize, split it into chunks of 2x groupsize
-       sorted naturally by filename.
-    2. If the last group has < 1/2 groupsize, merge it into the previous group.
-    """
-    # Group by day first
     metas_sorted = _sort_photos(metas)
-    day_buckets: list[list[Photo]] = []
-    cur_day: Optional[dt.date] = None
-    cur_list: list[Photo] = []
-    for m in metas_sorted:
-        if cur_day is None or m.day != cur_day:
-            if cur_list:
-                day_buckets.append(cur_list)
-            cur_day = m.day
-            cur_list = [m]
-        else:
-            cur_list.append(m)
-    if cur_list:
-        day_buckets.append(cur_list)
+    total = len(metas_sorted)
+    n_groups = (total + target_group_size - 1) // target_group_size
+    group_size = (total + n_groups - 1) // n_groups
 
-    # Explode days that are too large (> 2x groupsize)
-    processed_buckets: list[list[Photo]] = []
-    split_limit = 2 * target_group_size
-    for bucket in day_buckets:
-        if len(bucket) > split_limit:
-            # Sort by tiebreak (capture_dt then path)
-            bucket = _sort_photos(bucket)
-            for i in range(0, len(bucket), split_limit):
-                processed_buckets.append(bucket[i : i + split_limit])
-        else:
-            processed_buckets.append(bucket)
-
-    groups: list[list[Photo]] = []
-    current_group: list[Photo] = []
-
-    for bucket in processed_buckets:
-        current_group.extend(bucket)
-        # Close the group only once we hit or exceed the target minimum
-        if len(current_group) >= target_group_size:
-            groups.append(current_group)
-            current_group = []
-
-    if current_group:
-        # If there's a remainder and it's too small (under half minimum),
-        # merge it into the previous group if one exists.
-        if groups and len(current_group) < (target_group_size // 2):
-            groups[-1].extend(current_group)
-        else:
-            groups.append(current_group)
-
-    # Final pass: Split any group > 2x target into balanced chunks
-    final_groups: list[list[Photo]] = []
-    for g in groups:
-        if len(g) > 2 * target_group_size:
-            # Calculate how many chunks we need to get close to target_group_size
-            n_chunks = max(2, int(round(len(g) / target_group_size)))
-            chunk_size = len(g) // n_chunks
-            remainder = len(g) % n_chunks
-
-            idx = 0
-            for i in range(n_chunks):
-                # Distribute remainder across first few chunks
-                size = chunk_size + (1 if i < remainder else 0)
-                final_groups.append(g[idx : idx + size])
-                idx += size
-        else:
-            final_groups.append(g)
-
-    groups = final_groups
+    groups = [
+        metas_sorted[i : i + group_size] for i in range(0, total, group_size)
+    ]
 
     # Print summary of groups
     for i, g in enumerate(groups):
@@ -1823,7 +1771,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--groupsize",
         type=int,
         default=30,
-        help="Target number of photos per planning group; days are kept together (default: 30)",
+        help="Target number of photos per planning group (default: 30)",
     )
     p.add_argument(
         "--max-time",
@@ -2072,8 +2020,22 @@ def main(argv: list[str]) -> int:
     for m in metas:
         m.populate_sizes(cfg)
 
-    # Build day groups
-    groups = build_day_groups(metas, target_group_size=int(args.groupsize))
+    # Keep processing order deterministic before grouping/hero extraction.
+    metas = _sort_photos(metas)
+
+    # Extract hero photos (5+ faces with sufficient resolution for large display)
+    hero_threshold_in = 8.0  # same as 3+ face threshold
+    heroes: list[Photo] = []
+    regular_metas_set = []
+
+    for m in metas:
+        short_px = min(m.w_px, m.h_px)
+        if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
+            heroes.append(m)
+        else:
+            regular_metas_set.append(m)
+
+    groups = build_day_groups(regular_metas_set, target_group_size=int(args.groupsize))
 
     # Optional group filtering
     if args.groups:
@@ -2087,34 +2049,14 @@ def main(argv: list[str]) -> int:
             return 1
         print(f"Filtering to groups: {sorted(requested_indices)}", file=sys.stderr)
 
-    # Extract hero photos (5+ faces with sufficient resolution for large display)
-    # This must happen AFTER group filtering so we only get heroes from filtered groups.
-    hero_threshold_in = 8.0  # same as 3+ face threshold
-    heroes: list[Photo] = []
-
-    # Flatten the filtered groups to extract heroes and rebuild groups without them
-    filtered_metas = [p for g in groups for p in g]
-    regular_metas_set = []
-
-    for m in filtered_metas:
-        short_px = min(m.w_px, m.h_px)
-        if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
-            heroes.append(m)
-        else:
-            regular_metas_set.append(m)
-
     if heroes:
         print(
-            f"Hero photos extracted from filtered groups: {len(heroes)} (will get dedicated pages)",
+            f"Hero photos extracted from sorted photos: {len(heroes)} (will get dedicated pages)",
             file=sys.stderr,
-        )
-        # Re-build groups from the remaining regular photos to ensure groups don't contain heroes
-        groups = build_day_groups(
-            regular_metas_set, target_group_size=int(args.groupsize)
         )
 
     # Map photo IDs back to Photo objects for reconstruction during carry-forward
-    # Using filtered_metas ensures we have all photos (including heroes) available for mapping
+    # Keep regular photos plus heroes available for mapping during carry-forward.
     metas = regular_metas_set
     group_layouts: list[GroupLayout] = []
     carried_photos: list[Photo] = []
