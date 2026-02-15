@@ -723,6 +723,32 @@ class CPSatPlacer:
         ij_areas = {}  # (i, j) -> IntVar for area of i.outer intersecting j.inner
         areas_outside = []  # Index i -> area of photo i outside live rect
         v_areas = []  # Index i -> visible area used for solver objective (outer ∩ live_rect)
+        photo_contact_lengths: list[Any] = []
+        photo_contact_bounds: list[int] = []
+
+        def _axis_overlap_len(
+            start_a: Any,
+            end_a: Any,
+            start_b: Any,
+            end_b: Any,
+            span_limit: int,
+            name: str,
+        ) -> Any:
+            coord_min = -self.m - span_limit
+            coord_max = max(self.page_w, self.page_h) + self.m + span_limit
+            overlap_start = model.NewIntVar(coord_min, coord_max, f"ov_{name}_start")
+            overlap_end = model.NewIntVar(coord_min, coord_max, f"ov_{name}_end")
+            model.AddMaxEquality(overlap_start, [start_a, start_b])
+            model.AddMinEquality(overlap_end, [end_a, end_b])
+
+            raw_min = coord_min - coord_max
+            raw_max = coord_max - coord_min
+            raw = model.NewIntVar(raw_min, raw_max, f"ov_{name}_raw")
+            model.Add(raw == overlap_end - overlap_start)
+
+            overlap = model.NewIntVar(0, span_limit, f"ov_{name}_len")
+            model.AddMaxEquality(overlap, [0, raw])
+            return overlap
 
         for i, p1 in enumerate(self.photos):
             # 1. Live area intersection (outer must touch the live rect)
@@ -746,6 +772,8 @@ class CPSatPlacer:
             # Inner rect start positions
             ix_start = x[i] + cfg.margin_grid
             iy_start = y[i] + cfg.margin_grid
+            ix_end = ix_start + inner_w
+            iy_end = iy_start + inner_h
 
             # Bounds for live_rect: [lm, page_w - lm]
             l_min_x, l_max_x = self.lm, self.page_w - self.lm
@@ -816,6 +844,113 @@ class CPSatPlacer:
                 # 3. Face-safe zones & Z-order occlusion
                 # If i > j, i is on top of j.
                 if i > j:
+                    # 3b. Measure adjacency between i inner edges and j outer edges.
+                    jx_start = x[j]
+                    jy_start = y[j]
+                    jx_end = jx_start + p2.outer_w_grid
+                    jy_end = jy_start + p2.outer_h_grid
+                    y_overlap_span = max(p1.inner_h_grid, p2.outer_h_grid)
+                    x_overlap_span = max(p1.inner_w_grid, p2.outer_w_grid)
+
+                    i_l_j_r = model.NewBoolVar(f"i_l_j_r_{i}_{j}")
+                    model.Add(ix_start == jx_end).OnlyEnforceIf(i_l_j_r)
+                    model.Add(ix_start != jx_end).OnlyEnforceIf(i_l_j_r.Not())
+                    model.AddImplication(i_l_j_r, same_page)
+                    i_l_j_r_active = model.NewBoolVar(f"i_l_j_r_active_{i}_{j}")
+                    model.AddBoolAnd([i_l_j_r, same_page]).OnlyEnforceIf(i_l_j_r_active)
+                    model.AddBoolOr([i_l_j_r.Not(), same_page.Not()]).OnlyEnforceIf(
+                        i_l_j_r_active.Not()
+                    )
+                    overlap_l = _axis_overlap_len(
+                        iy_start,
+                        iy_end,
+                        jy_start,
+                        jy_end,
+                        y_overlap_span,
+                        f"i_l_j_r_{i}_{j}",
+                    )
+                    i_l_j_r_len = model.NewIntVar(
+                        0, y_overlap_span, f"i_l_j_r_len_{i}_{j}"
+                    )
+                    model.Add(i_l_j_r_len == overlap_l).OnlyEnforceIf(i_l_j_r_active)
+                    model.Add(i_l_j_r_len == 0).OnlyEnforceIf(i_l_j_r_active.Not())
+
+                    i_r_j_l = model.NewBoolVar(f"i_r_j_l_{i}_{j}")
+                    model.Add(ix_end == jx_start).OnlyEnforceIf(i_r_j_l)
+                    model.Add(ix_end != jx_start).OnlyEnforceIf(i_r_j_l.Not())
+                    model.AddImplication(i_r_j_l, same_page)
+                    i_r_j_l_active = model.NewBoolVar(f"i_r_j_l_active_{i}_{j}")
+                    model.AddBoolAnd([i_r_j_l, same_page]).OnlyEnforceIf(i_r_j_l_active)
+                    model.AddBoolOr([i_r_j_l.Not(), same_page.Not()]).OnlyEnforceIf(
+                        i_r_j_l_active.Not()
+                    )
+                    overlap_r = _axis_overlap_len(
+                        iy_start,
+                        iy_end,
+                        jy_start,
+                        jy_end,
+                        y_overlap_span,
+                        f"i_r_j_l_{i}_{j}",
+                    )
+                    i_r_j_l_len = model.NewIntVar(
+                        0, y_overlap_span, f"i_r_j_l_len_{i}_{j}"
+                    )
+                    model.Add(i_r_j_l_len == overlap_r).OnlyEnforceIf(i_r_j_l_active)
+                    model.Add(i_r_j_l_len == 0).OnlyEnforceIf(i_r_j_l_active.Not())
+
+                    i_t_j_b = model.NewBoolVar(f"i_t_j_b_{i}_{j}")
+                    model.Add(iy_start == jy_end).OnlyEnforceIf(i_t_j_b)
+                    model.Add(iy_start != jy_end).OnlyEnforceIf(i_t_j_b.Not())
+                    model.AddImplication(i_t_j_b, same_page)
+                    i_t_j_b_active = model.NewBoolVar(f"i_t_j_b_active_{i}_{j}")
+                    model.AddBoolAnd([i_t_j_b, same_page]).OnlyEnforceIf(i_t_j_b_active)
+                    model.AddBoolOr([i_t_j_b.Not(), same_page.Not()]).OnlyEnforceIf(
+                        i_t_j_b_active.Not()
+                    )
+                    overlap_t = _axis_overlap_len(
+                        ix_start,
+                        ix_end,
+                        jx_start,
+                        jx_end,
+                        x_overlap_span,
+                        f"i_t_j_b_{i}_{j}",
+                    )
+                    i_t_j_b_len = model.NewIntVar(
+                        0, x_overlap_span, f"i_t_j_b_len_{i}_{j}"
+                    )
+                    model.Add(i_t_j_b_len == overlap_t).OnlyEnforceIf(i_t_j_b_active)
+                    model.Add(i_t_j_b_len == 0).OnlyEnforceIf(i_t_j_b_active.Not())
+
+                    i_b_j_t = model.NewBoolVar(f"i_b_j_t_{i}_{j}")
+                    model.Add(iy_end == jy_start).OnlyEnforceIf(i_b_j_t)
+                    model.Add(iy_end != jy_start).OnlyEnforceIf(i_b_j_t.Not())
+                    model.AddImplication(i_b_j_t, same_page)
+                    i_b_j_t_active = model.NewBoolVar(f"i_b_j_t_active_{i}_{j}")
+                    model.AddBoolAnd([i_b_j_t, same_page]).OnlyEnforceIf(i_b_j_t_active)
+                    model.AddBoolOr([i_b_j_t.Not(), same_page.Not()]).OnlyEnforceIf(
+                        i_b_j_t_active.Not()
+                    )
+                    overlap_b = _axis_overlap_len(
+                        ix_start,
+                        ix_end,
+                        jx_start,
+                        jx_end,
+                        x_overlap_span,
+                        f"i_b_j_t_{i}_{j}",
+                    )
+                    i_b_j_t_len = model.NewIntVar(
+                        0, x_overlap_span, f"i_b_j_t_len_{i}_{j}"
+                    )
+                    model.Add(i_b_j_t_len == overlap_b).OnlyEnforceIf(i_b_j_t_active)
+                    model.Add(i_b_j_t_len == 0).OnlyEnforceIf(i_b_j_t_active.Not())
+
+                    photo_contact_lengths.extend(
+                        [i_l_j_r_len, i_r_j_l_len, i_t_j_b_len, i_b_j_t_len]
+                    )
+                    photo_contact_bounds.extend(
+                        [y_overlap_span, y_overlap_span, x_overlap_span, x_overlap_span]
+                    )
+
                     # i (higher-z) cannot overlap faces of j (lower-z)
                     for fr in p2.face_rects_grid:
                         safe_r = fr.expanded(cfg.face_safe_grid)
@@ -916,8 +1051,11 @@ class CPSatPlacer:
             )
             model.Add(coverage_score == sum(v_areas))
             edge_score = self._build_page_edge_perimeter_score(model, x, y)
-            edge_bound = 2 * (self.page_w + self.page_h) * max(1, len(self.photos))
-            model.Maximize(coverage_score * (edge_bound + 1) + edge_score)
+            pair_contact_bound = sum(photo_contact_bounds)
+            contact_bound = 2 * (self.page_w + self.page_h) * len(self.photos) + pair_contact_bound
+            contact_score = model.NewIntVar(0, contact_bound, "contact_score")
+            model.Add(contact_score == edge_score + sum(photo_contact_lengths))
+            model.Maximize(coverage_score * 1000 + contact_score)
             time_limit = self.cfg.page_time
         else:
             # Objectives
@@ -970,9 +1108,14 @@ class CPSatPlacer:
                 0, max_possible_area * self.max_pages, "cov_score"
             )
             model.Add(coverage_score == sum(non_terminal_covs))
+            edge_score = self._build_page_edge_perimeter_score(model, x, y)
+            pair_contact_bound = sum(photo_contact_bounds)
+            contact_bound = 2 * (self.page_w + self.page_h) * len(self.photos) + pair_contact_bound
+            contact_score = model.NewIntVar(0, contact_bound, "contact_score")
+            model.Add(contact_score == edge_score + sum(photo_contact_lengths))
 
             # Hierarchical optimization
-            model.Minimize(total_pages * 1000000 - coverage_score)
+            model.Minimize(total_pages * 1000000 - coverage_score * 1000 - contact_score)
 
             time_limit = self.cfg.group_time
             if len(self.photos) > 40:
@@ -1456,20 +1599,61 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
 
 
 def _embiggen_photos_to_reverse(
-    photos: list[Photo], cfg: Config, covered_ratio: float
+    photos: list[Photo],
+    cfg: Config,
+    covered_ratio: float,
+    debug: bool = False,
+    page_no: int = 0,
 ) -> tuple[list[Photo], bool]:
     if covered_ratio <= 0.0 or covered_ratio >= 1.0:
         return photos, False
 
     reverse_scale = 1.0 / covered_ratio
+    dpi_limited: list[str] = []
+    max_scale_requested = reverse_scale
+
+    if debug:
+        uncovered_ratio = clamp(1.0 - covered_ratio, 0.0, 1.0)
+        live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
+            cfg.page_h_in - 2 * cfg.page_margin_in
+        )
+        uncovered_area = uncovered_ratio * live_area
+        print(
+            f"Page {page_no}: "
+            "reflow reverse target: "
+            f"uncovered_ratio={uncovered_ratio:.3f} "
+            f"({uncovered_area:.2f} sq in), "
+            f"scale_factor={reverse_scale:.3f}"
+        )
+
     embiggened: list[Photo] = []
     did_change = False
     for photo in photos:
         max_allowed = _max_scale_to_keep_300_dpi(photo, cfg)
         scale_factor = min(reverse_scale, max_allowed)
         embiggened.append(_scaled_page_photo(photo, cfg, scale_factor))
+        reason = "coverage"
+        if max_allowed < max_scale_requested:
+            reason = "dpi-cap"
+            if debug and scale_factor > 1.0:
+                dpi_limited.append(
+                    f"{photo.id} ({Path(photo.path).name})"
+                )
+
+        if debug and scale_factor != 1.0:
+            print(
+                f"Page {page_no}: "
+                f"      photo {photo.id}: requested={max_scale_requested:.3f}, "
+                f"cap={max_allowed:.3f}, applied={scale_factor:.3f}, {reason}"
+            )
         if scale_factor > 1.0:
             did_change = True
+
+    if debug:
+        if dpi_limited:
+            print(f"Page {page_no}: DPI-limited photos: " + ", ".join(dpi_limited))
+        else:
+            print(f"Page {page_no}: No photos were capped by DPI limit")
 
     return embiggened, did_change
 
@@ -1494,7 +1678,7 @@ def reflow_pages_with_page_time(
 
     target_pages = pages if reflow_terminal else pages[:-1]
     refined: list[PageLayout] = []
-    for page in target_pages:
+    for page_num, page in enumerate(target_pages, start=1):
         if not page.placements:
             refined.append(page)
             continue
@@ -1522,8 +1706,24 @@ def reflow_pages_with_page_time(
             refined.append(first_layout)
             continue
 
+        if cfg.debug_ascii:
+            uncovered_ratio = clamp(1.0 - first_cover, 0.0, 1.0)
+            live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
+                cfg.page_h_in - 2 * cfg.page_margin_in
+            )
+            print(
+                f"Reflow page {page_num}: photos={len(page_photos)}, "
+                f"coverage={first_cover:.3f}, "
+                f"uncovered={uncovered_ratio:.3f} "
+                f"({uncovered_ratio * live_area:.2f}/{live_area:.2f} sq in)"
+            )
+
         second_photos, did_scale = _embiggen_photos_to_reverse(
-            page_photos, cfg, first_cover
+            page_photos,
+            cfg,
+            first_cover,
+            debug=cfg.debug_ascii,
+            page_no=page_num,
         )
         if not did_scale:
             refined.append(first_layout)
@@ -2272,11 +2472,13 @@ def main(argv: list[str]) -> int:
             regular_metas_set.append(m)
 
     groups = build_day_groups(regular_metas_set, target_group_size=int(args.groupsize))
+    insert_hero_pages = True
 
     # Optional group filtering
     if args.groups:
         requested_indices = {int(x.strip()) for x in args.groups.split(",")}
         groups = [g for i, g in enumerate(groups) if i in requested_indices]
+        insert_hero_pages = False
         if not groups:
             print(
                 f"Error: No groups matched the filter: {args.groups}",
@@ -2375,7 +2577,7 @@ def main(argv: list[str]) -> int:
         pages.extend(gl.pages)
 
     # Insert hero pages at optimal chronological positions
-    if heroes:
+    if heroes and insert_hero_pages:
         # Build photo lookup for date comparison (includes both regular and hero photos)
         all_photo_map = {p.id: p for p in regular_metas_set + heroes}
 
@@ -2393,7 +2595,7 @@ def main(argv: list[str]) -> int:
         )
 
     all_placements = [pl for pg in pages for pl in pg.placements]
-    total_photos = len(regular_metas_set) + len(heroes)
+    total_photos = len(regular_metas_set) + (len(heroes) if insert_hero_pages else 0)
     print(
         f"Layout summary: Pages={len(pages)}, Photos={len(all_placements)}/{total_photos}",
         file=sys.stderr,
@@ -2414,7 +2616,7 @@ def main(argv: list[str]) -> int:
 
     if args.format in ("jpg", "both"):
         jpg_dir = out_dir / "quick_jpg"
-        if not (progressive_jpg and not heroes):
+        if not (progressive_jpg and not insert_hero_pages):
             render_gpu_jpg_pages(pages, cfg, jpg_dir)
 
     if args.format in ("pdf", "both"):
