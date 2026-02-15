@@ -722,7 +722,7 @@ class CPSatPlacer:
         # Overlap and Face Constraints
         ij_areas = {}  # (i, j) -> IntVar for area of i.outer intersecting j.inner
         areas_outside = []  # Index i -> area of photo i outside live rect
-        v_areas = []  # Index i -> visible area of photo i (inner ∩ live_rect)
+        v_areas = []  # Index i -> visible area used for solver objective (outer ∩ live_rect)
 
         for i, p1 in enumerate(self.photos):
             # 1. Live area intersection (outer must touch the live rect)
@@ -769,7 +769,26 @@ class CPSatPlacer:
 
             v_area = model.NewIntVar(0, inner_area, f"va_{i}")
             model.AddMultiplicationEquality(v_area, [v_w, v_h])
-            v_areas.append(v_area)
+
+            # Coverage objective: visible outer rect (including photo margin) in live area.
+            o_v_x_start = model.NewIntVar(l_min_x, l_max_x, f"ovx_s_{i}")
+            o_v_x_end = model.NewIntVar(l_min_x, l_max_x, f"ovx_e_{i}")
+            o_v_y_start = model.NewIntVar(l_min_y, l_max_y, f"ovy_s_{i}")
+            o_v_y_end = model.NewIntVar(l_min_y, l_max_y, f"ovy_e_{i}")
+
+            model.AddMaxEquality(o_v_x_start, [l_min_x, x[i]])
+            model.AddMinEquality(o_v_x_end, [l_max_x, x[i] + outer_w])
+            model.AddMaxEquality(o_v_y_start, [l_min_y, y[i]])
+            model.AddMinEquality(o_v_y_end, [l_max_y, y[i] + outer_h])
+
+            o_v_w = model.NewIntVar(0, outer_w, f"ovw_{i}")
+            o_v_h = model.NewIntVar(0, outer_h, f"ovh_{i}")
+            model.Add(o_v_w == o_v_x_end - o_v_x_start)
+            model.Add(o_v_h == o_v_y_end - o_v_y_start)
+
+            o_v_area = model.NewIntVar(0, outer_area, f"ova_{i}")
+            model.AddMultiplicationEquality(o_v_area, [o_v_w, o_v_h])
+            v_areas.append(o_v_area)
 
             # Invisible due to cropping (area - visible_area)
             area_outside = model.NewIntVar(0, inner_area, f"out_area_{i}")
