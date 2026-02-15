@@ -1909,11 +1909,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Render image files (JPG/PDF) (default: True)",
     )
     p.add_argument(
-        "--skip-merge",
-        action="store_true",
-        help="Skip hierarchical merging/reflowing of group boundaries",
-    )
-    p.add_argument(
         "--layout-json", type=str, default=None, help="Write layout JSON to this path"
     )
 
