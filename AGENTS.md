@@ -1,3 +1,21 @@
+# Running the program
+
+```
+uv run photobook/collage.py --groups 1 --debug /mnt/d/Pictures/Books/2000-2005/
+```
+
+You'll get ascii output that you can inspect to see how the page renders went.
+
+Always run with single groups or small numbers unless directed otherwise since each takes a long time to process.
+
+
+# Testing
+
+The test suite is currently broken. Test manually by running the program.
+
+
+# Style
+
 1. Don't litter the code with defensive max(0, foo) or max(1e-9, foo), assert or validate the condition once where
    it's created and then leave it alone.
 2. NEVER EVER CATCH AN EXCEPTION THAT YOU DON'T HAVE AN IMMEDIATE AND SPECIFIC REMEDIATION FOR, let it crash

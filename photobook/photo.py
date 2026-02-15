@@ -91,7 +91,7 @@ class Photo:
 
         def _one(idx_path: tuple[int, Path]) -> Photo:
             idx, p = idx_path
-            path_str = str(p)
+            path_str = str(p.resolve())
             st = p.stat()
 
             rec = records.get(path_str)
@@ -133,7 +133,8 @@ class Photo:
         p = Path(self.path)
         st = p.stat()
 
-        rec = records.get(self.path)
+        cache_key = str(Path(self.path).resolve())
+        rec = records.get(cache_key)
         if rec and st.st_mtime <= cache_mtime and "faces" in rec:
             self.w_px = int(rec.get("w", 0))
             self.h_px = int(rec.get("h", 0))
@@ -169,7 +170,7 @@ class Photo:
             )
 
         self.face_boxes_px = bbs
-        records[self.path] = {
+        records[cache_key] = {
             "w": self.w_px,
             "h": self.h_px,
             "faces": [list(bb) for bb in bbs],
