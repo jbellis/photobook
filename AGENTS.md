@@ -11,7 +11,9 @@ Always run with single groups or small numbers unless directed otherwise since e
 
 # Testing
 
-The test suite is currently broken. Test manually by running the program.
+```
+uv run python -m pytest
+```
 
 
 # Style
