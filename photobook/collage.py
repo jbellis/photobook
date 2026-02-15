@@ -1236,24 +1236,77 @@ def plan_group_task(
 
 
 def build_day_groups(metas: list[Photo], target_group_size: int) -> list[list[Photo]]:
-    """Chunk photos into balanced groups using chronological sorting.
+    """Chunk photos into groups targeting target_group_size photos, keeping days atomic.
 
-    1) Sort by capture date and filename (natural sort).
-    2) Compute n_groups = ceil(total / target_group_size).
-    3) Compute balanced groupsize = ceil(total / n_groups) and split sequentially.
+    1. If a single day contains > 2x groupsize, split it into chunks of 2x groupsize
+       sorted naturally by filename.
+    2. If the last group has < 1/2 groupsize, merge it into the previous group.
     """
-    # Sort by capture date and filename.
+    # Group by day first
     metas_sorted = _sort_photos(metas)
-    total = len(metas_sorted)
-    if total == 0:
-        return []
-    safe_target = max(1, target_group_size)
-    n_groups = (total + safe_target - 1) // safe_target
-    groupsize = (total + n_groups - 1) // n_groups
+    day_buckets: list[list[Photo]] = []
+    cur_day: Optional[dt.date] = None
+    cur_list: list[Photo] = []
+    for m in metas_sorted:
+        if cur_day is None or m.day != cur_day:
+            if cur_list:
+                day_buckets.append(cur_list)
+            cur_day = m.day
+            cur_list = [m]
+        else:
+            cur_list.append(m)
+    if cur_list:
+        day_buckets.append(cur_list)
 
-    groups: list[list[Photo]] = [
-        metas_sorted[i : i + groupsize] for i in range(0, total, groupsize)
-    ]
+    # Explode days that are too large (> 2x groupsize)
+    processed_buckets: list[list[Photo]] = []
+    split_limit = 2 * target_group_size
+    for bucket in day_buckets:
+        if len(bucket) > split_limit:
+            # Sort by tiebreak (capture_dt then path)
+            bucket = _sort_photos(bucket)
+            for i in range(0, len(bucket), split_limit):
+                processed_buckets.append(bucket[i : i + split_limit])
+        else:
+            processed_buckets.append(bucket)
+
+    groups: list[list[Photo]] = []
+    current_group: list[Photo] = []
+
+    for bucket in processed_buckets:
+        current_group.extend(bucket)
+        # Close the group only once we hit or exceed the target minimum
+        if len(current_group) >= target_group_size:
+            groups.append(current_group)
+            current_group = []
+
+    if current_group:
+        # If there's a remainder and it's too small (under half minimum),
+        # merge it into the previous group if one exists.
+        if groups and len(current_group) < (target_group_size // 2):
+            groups[-1].extend(current_group)
+        else:
+            groups.append(current_group)
+
+    # Final pass: Split any group > 2x target into balanced chunks
+    final_groups: list[list[Photo]] = []
+    for g in groups:
+        if len(g) > 2 * target_group_size:
+            # Calculate how many chunks we need to get close to target_group_size
+            n_chunks = max(2, int(round(len(g) / target_group_size)))
+            chunk_size = len(g) // n_chunks
+            remainder = len(g) % n_chunks
+
+            idx = 0
+            for i in range(n_chunks):
+                # Distribute remainder across first few chunks
+                size = chunk_size + (1 if i < remainder else 0)
+                final_groups.append(g[idx : idx + size])
+                idx += size
+        else:
+            final_groups.append(g)
+
+    groups = final_groups
 
     # Print summary of groups
     for i, g in enumerate(groups):
@@ -2034,9 +2087,35 @@ def main(argv: list[str]) -> int:
             return 1
         print(f"Filtering to groups: {sorted(requested_indices)}", file=sys.stderr)
 
-    metas = [p for g in groups for p in g]
+    # Extract hero photos (5+ faces with sufficient resolution for large display)
+    # This must happen AFTER group filtering so we only get heroes from filtered groups.
+    hero_threshold_in = 8.0  # same as 3+ face threshold
+    heroes: list[Photo] = []
+
+    # Flatten the filtered groups to extract heroes and rebuild groups without them
+    filtered_metas = [p for g in groups for p in g]
+    regular_metas_set = []
+
+    for m in filtered_metas:
+        short_px = min(m.w_px, m.h_px)
+        if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
+            heroes.append(m)
+        else:
+            regular_metas_set.append(m)
+
+    if heroes:
+        print(
+            f"Hero photos extracted from filtered groups: {len(heroes)} (will get dedicated pages)",
+            file=sys.stderr,
+        )
+        # Re-build groups from the remaining regular photos to ensure groups don't contain heroes
+        groups = build_day_groups(
+            regular_metas_set, target_group_size=int(args.groupsize)
+        )
 
     # Map photo IDs back to Photo objects for reconstruction during carry-forward
+    # Using filtered_metas ensures we have all photos (including heroes) available for mapping
+    metas = regular_metas_set
     group_layouts: list[GroupLayout] = []
     carried_photos: list[Photo] = []
 
@@ -2087,8 +2166,26 @@ def main(argv: list[str]) -> int:
     for gl in group_layouts:
         pages.extend(gl.pages)
 
+    # Insert hero pages at optimal chronological positions
+    if heroes:
+        # Build photo lookup for date comparison (includes both regular and hero photos)
+        all_photo_map = {p.id: p for p in regular_metas_set + heroes}
+
+        # Create hero pages and sort by capture_dt (process in reverse to preserve indices)
+        hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
+        hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
+
+        for hero_photo, hero_page in hero_pages:
+            pos = find_optimal_insertion(hero_photo, pages, all_photo_map)
+            pages.insert(pos, hero_page)
+
+        print(
+            f"Inserted {len(heroes)} hero pages at optimal positions",
+            file=sys.stderr,
+        )
+
     all_placements = [pl for pg in pages for pl in pg.placements]
-    total_photos = len(metas)
+    total_photos = len(regular_metas_set) + len(heroes)
     print(
         f"Layout summary: Pages={len(pages)}, Photos={len(all_placements)}/{total_photos}",
         file=sys.stderr,
