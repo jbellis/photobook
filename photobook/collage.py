@@ -538,7 +538,11 @@ def add_placement_to_page(page: PageState, placement: Placement) -> None:
 
 class CPSatPlacer:
     def __init__(
-        self, photos: list[Photo], cfg: Config, max_pages: Optional[int] = None
+        self,
+        photos: list[Photo],
+        cfg: Config,
+        max_pages: Optional[int] = None,
+        pinned_photo_ids: Optional[set[int]] = None,
     ):
         try:
             from ortools.sat.python import cp_model
@@ -555,6 +559,7 @@ class CPSatPlacer:
         self.page_h = cfg.page_h_grid
         self.m = cfg.off_page_margin_grid
         self.lm = cfg.page_margin_grid
+        self.pinned_photo_ids = pinned_photo_ids or set()
 
         # Upper bound on pages: one photo per page if not specified
         self.max_pages = max_pages if max_pages is not None else len(photos)
@@ -570,6 +575,10 @@ class CPSatPlacer:
             model.NewIntVar(0, self.max_pages - 1, f"p_{i}")
             for i in range(len(self.photos))
         ]
+        for i, p in enumerate(self.photos):
+            if p.id in self.pinned_photo_ids:
+                model.Add(photo_page[i] == 0)
+
         # Coordinates on the page (including off-page margin)
         x = [
             model.NewIntVar(-self.m, self.page_w + self.m, f"x_{i}")
@@ -1220,12 +1229,15 @@ def field_names(obj):
 
 
 def plan_pages_for_photos(
-    photos: list[Photo], cfg: Config, seed: int
+    photos: list[Photo],
+    cfg: Config,
+    seed: int,
+    pinned_photo_ids: Optional[set[int]] = None,
 ) -> list[PageLayout]:
     if not photos:
         return []
 
-    placer = CPSatPlacer(photos, cfg)
+    placer = CPSatPlacer(photos, cfg, pinned_photo_ids=pinned_photo_ids)
     pages = placer.solve()
     # Disabled LNS pass due to index bugs - TODO: fix and re-enable
     # return improve_underfilled_pages(pages, photos, cfg)
@@ -1233,10 +1245,12 @@ def plan_pages_for_photos(
 
 
 def plan_group_task(
-    args: tuple[int, list[Photo], Config, int],
+    args: tuple[int, list[Photo], Config, int, Optional[set[int]]],
 ) -> tuple[int, GroupLayout]:
-    group_idx, photos, cfg, seed = args
-    pages = plan_pages_for_photos(photos, cfg, seed=seed + group_idx * 101)
+    group_idx, photos, cfg, seed, pinned_photo_ids = args
+    pages = plan_pages_for_photos(
+        photos, cfg, seed=seed + group_idx * 101, pinned_photo_ids=pinned_photo_ids
+    )
     return group_idx, GroupLayout(pages=pages)
 
 
@@ -2067,10 +2081,14 @@ def main(argv: list[str]) -> int:
     for i, group in enumerate(tqdm(groups, desc="Plan groups", unit="group")):
         # Prepend carried-forward photos to the current group
         current_photos = carried_photos + group
+        pinned_photo_ids = {p.id for p in carried_photos}
         carried_photos = []
 
         pages = plan_pages_for_photos(
-            current_photos, cfg, seed=int(args.seed) + i * 101
+            current_photos,
+            cfg,
+            seed=int(args.seed) + i * 101,
+            pinned_photo_ids=pinned_photo_ids,
         )
 
         # Carry-forward logic: Always carry the terminal page forward to the next group
@@ -2097,7 +2115,10 @@ def main(argv: list[str]) -> int:
     # based on logic but handled for safety), we must plan them.
     if carried_photos:
         last_pages = plan_pages_for_photos(
-            carried_photos, cfg, seed=int(args.seed) + 999
+            carried_photos,
+            cfg,
+            seed=int(args.seed) + 999,
+            pinned_photo_ids={p.id for p in carried_photos},
         )
         group_layouts.append(GroupLayout(pages=last_pages))
     if not group_layouts:
