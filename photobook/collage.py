@@ -90,7 +90,7 @@ os.environ["ORT_LOG_LEVEL"] = "3"  # 3 = ERROR, 4 = FATAL
 
 import argparse
 import concurrent.futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import datetime as dt
 import hashlib
 import json
@@ -103,7 +103,7 @@ from typing import Any, Optional
 from tqdm import tqdm as _tqdm
 
 from photobook.photo import Photo
-from photobook.rect import GridRect, Rect, inches_to_grid
+from photobook.rect import GridRect, Rect, inches_to_grid, inches_to_grid_ceil
 
 
 def tqdm(*args, **kwargs):
@@ -1041,7 +1041,9 @@ class CPSatPlacer:
         return results
 
 
-def calculate_page_coverage(page: PageLayout, cfg: Config) -> float:
+def calculate_page_coverage(
+    page: PageLayout, cfg: Config, use_outer: bool = False
+) -> float:
     """Calculate visible area / live area ratio for a page."""
     live_rect = GridRect(
         cfg.page_margin_grid,
@@ -1053,7 +1055,7 @@ def calculate_page_coverage(page: PageLayout, cfg: Config) -> float:
 
     total_visible = 0
     for pl in page.placements:
-        visible = pl.inner.intersection_area(live_rect)
+        visible = pl.outer.intersection_area(live_rect) if use_outer else pl.inner.intersection_area(live_rect)
         total_visible += visible
 
     return total_visible / live_area if live_area > 0 else 0.0
@@ -1377,17 +1379,122 @@ def improve_underfilled_pages(
     return [PageLayout(pl) for pl in current_pages if pl]
 
 
+def _max_scale_to_keep_300_dpi(photo: Photo, cfg: Config) -> float:
+    if cfg.dpi <= 0 or photo.inner_w_px <= 0 or photo.inner_h_px <= 0:
+        return 1.0
+    if photo.w_px <= 0 or photo.h_px <= 0:
+        return 1.0
+
+    width_scale = photo.w_px * cfg.dpi / (photo.inner_w_px * 300.0)
+    height_scale = photo.h_px * cfg.dpi / (photo.inner_h_px * 300.0)
+    return min(width_scale, height_scale)
+
+
+def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
+    if scale_factor <= 1.0:
+        return photo
+
+    scaled = replace(photo)
+    scaled.inner_w_px = max(1, int(round(photo.inner_w_px * scale_factor)))
+    scaled.inner_h_px = max(1, int(round(photo.inner_h_px * scale_factor)))
+
+    inner_w_in = scaled.inner_w_px / cfg.dpi
+    inner_h_in = scaled.inner_h_px / cfg.dpi
+
+    # Keep within page-safe bounds (same as populate_sizes).
+    max_inner_w = cfg.page_w_in + 2 * cfg.bleed_in - 2 * cfg.margin_in
+    max_inner_h = cfg.page_h_in + 2 * cfg.bleed_in - 2 * cfg.margin_in
+    grid_safe_w = cfg.page_w_in - 0.001
+    grid_safe_h = cfg.page_h_in - 0.001
+    scale_back = min(
+        1.0,
+        max_inner_w / inner_w_in if inner_w_in > 0 else 1.0,
+        max_inner_h / inner_h_in if inner_h_in > 0 else 1.0,
+        grid_safe_w / inner_w_in if inner_w_in > 0 else 1.0,
+        grid_safe_h / inner_h_in if inner_h_in > 0 else 1.0,
+    )
+    if scale_back < 1.0:
+        inner_w_in *= scale_back
+        inner_h_in *= scale_back
+        scaled.inner_w_px = int(round(inner_w_in * cfg.dpi))
+        scaled.inner_h_px = int(round(inner_h_in * cfg.dpi))
+
+    face_rects_in_temp = scaled._faces_for_inner_px(
+        scaled.inner_w_px, scaled.inner_h_px, cfg.dpi
+    )
+
+    # Keep faces within safety envelope after scaling.
+    if face_rects_in_temp:
+        min_x = min(fr.x for fr in face_rects_in_temp)
+        min_y = min(fr.y for fr in face_rects_in_temp)
+        max_x2 = max(fr.x2 for fr in face_rects_in_temp)
+        max_y2 = max(fr.y2 for fr in face_rects_in_temp)
+        span_w = max_x2 - min_x
+        span_h = max_y2 - min_y
+
+        avail_w = cfg.page_w_in - 2 * cfg.face_safe_in
+        avail_h = cfg.page_h_in - 2 * cfg.face_safe_in
+        scale_face = min(
+            1.0,
+            avail_w / span_w if span_w > 0 else 1.0,
+            avail_h / span_h if span_h > 0 else 1.0,
+        )
+        if scale_face < 1.0:
+            scaled.inner_w_px = int(round(scaled.inner_w_px * scale_face))
+            scaled.inner_h_px = int(round(scaled.inner_h_px * scale_face))
+            face_rects_in_temp = scaled._faces_for_inner_px(
+                scaled.inner_w_px, scaled.inner_h_px, cfg.dpi
+            )
+
+    scaled.inner_w_grid = inches_to_grid_ceil(scaled.inner_w_px / cfg.dpi)
+    scaled.inner_h_grid = inches_to_grid_ceil(scaled.inner_h_px / cfg.dpi)
+    scaled.outer_w_grid = scaled.inner_w_grid + 2 * cfg.margin_grid
+    scaled.outer_h_grid = scaled.inner_h_grid + 2 * cfg.margin_grid
+    scaled.face_rects_grid = scaled._faces_to_grid(face_rects_in_temp)
+
+    return scaled
+
+
+def _embiggen_photos_to_reverse(
+    photos: list[Photo], cfg: Config, covered_ratio: float
+) -> tuple[list[Photo], bool]:
+    if covered_ratio <= 0.0 or covered_ratio >= 1.0:
+        return photos, False
+
+    reverse_scale = 1.0 / covered_ratio
+    embiggened: list[Photo] = []
+    did_change = False
+    for photo in photos:
+        max_allowed = _max_scale_to_keep_300_dpi(photo, cfg)
+        scale_factor = min(reverse_scale, max_allowed)
+        embiggened.append(_scaled_page_photo(photo, cfg, scale_factor))
+        if scale_factor > 1.0:
+            did_change = True
+
+    return embiggened, did_change
+
+
+def _solve_single_page_with_budget(photos: list[Photo], cfg: Config) -> list[PageLayout]:
+    try:
+        placer = CPSatPlacer(photos, cfg, max_pages=1)
+        return placer.solve(single_page=True)
+    except RuntimeError:
+        return []
+
+
 def reflow_pages_with_page_time(
     pages: list[PageLayout],
     photo_lookup: dict[int, Photo],
     cfg: Config,
+    reflow_terminal: bool = True,
 ) -> list[PageLayout]:
     """Run a second pass to re-solve each page individually with page_time budget."""
     if not pages or cfg.page_time <= 0:
         return pages
 
+    target_pages = pages if reflow_terminal else pages[:-1]
     refined: list[PageLayout] = []
-    for page in pages:
+    for page in target_pages:
         if not page.placements:
             refined.append(page)
             continue
@@ -1403,15 +1510,38 @@ def reflow_pages_with_page_time(
             refined.append(page)
             continue
 
-        try:
-            placer = CPSatPlacer(page_photos, cfg, max_pages=1)
-            solved_pages = placer.solve(single_page=True)
-            if solved_pages:
-                refined.append(solved_pages[0])
-            else:
-                refined.append(page)
-        except RuntimeError:
+        first_pass = _solve_single_page_with_budget(page_photos, cfg)
+        if not first_pass:
             refined.append(page)
+            continue
+
+        first_layout = first_pass[0]
+        first_cover = calculate_page_coverage(first_layout, cfg, use_outer=True)
+
+        if first_cover >= 1.0:
+            refined.append(first_layout)
+            continue
+
+        second_photos, did_scale = _embiggen_photos_to_reverse(
+            page_photos, cfg, first_cover
+        )
+        if not did_scale:
+            refined.append(first_layout)
+            continue
+
+        second_pass = _solve_single_page_with_budget(second_photos, cfg)
+        if not second_pass:
+            refined.append(first_layout)
+            continue
+
+        second_layout = second_pass[0]
+        if calculate_page_coverage(second_layout, cfg, use_outer=True) > first_cover:
+            refined.append(second_layout)
+        else:
+            refined.append(first_layout)
+
+    if not reflow_terminal and pages:
+        refined.append(pages[-1])
 
     return refined
 
@@ -1529,148 +1659,142 @@ def compute_render_offset(
     return (offset_x_px, offset_y_px)
 
 
-def render_gpu_jpg_pages(
-    pages: list[PageLayout],
-    cfg: Config,
-    out_dir: Path,
-) -> None:
-    """Render pages using pynvjpeg for hardware acceleration and CuPy for compositing."""
-    import cupy as cp
-    import nvjpeg
+def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
     from PIL import Image, ImageOps
 
     from photobook.rect import grid_to_pixels
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    nj = nvjpeg.NvJpeg()
-
-    canvas_w_in = cfg.page_w_in
-    canvas_h_in = cfg.page_h_in
-    offset_x_in = 0.0
-    offset_y_in = 0.0
-
-    Wpx = int(round(canvas_w_in * cfg.dpi))
-    Hpx = int(round(canvas_h_in * cfg.dpi))
-    offset_x_px = int(round(offset_x_in * cfg.dpi))
-    offset_y_px = int(round(offset_y_in * cfg.dpi))
+    Wpx = int(round(cfg.page_w_in * cfg.dpi))
+    Hpx = int(round(cfg.page_h_in * cfg.dpi))
     pm_px = int(round(cfg.page_margin_in * cfg.dpi))
 
-    # Physical page bounds in canvas coords (pixels)
-    page_x0_px = offset_x_px
-    page_y0_px = offset_y_px
-    page_x1_px = page_x0_px + int(round(cfg.page_w_in * cfg.dpi))
-    page_y1_px = page_y0_px + int(round(cfg.page_h_in * cfg.dpi))
+    canvas = cp.full((Hpx, Wpx, 3), 255, dtype=cp.uint8)
 
-    for idx, pg in enumerate(tqdm(pages, desc="Render: GPU JPG", unit="page")):
-        # Initialize canvas on GPU (H, W, C)
-        canvas = cp.full((Hpx, Wpx, 3), 255, dtype=cp.uint8)
+    for pl in pg.placements:
+        iw_px = pl.inner_w_px if pl.inner_w_px > 0 else grid_to_pixels(pl.inner.w, cfg.dpi)
+        ih_px = pl.inner_h_px if pl.inner_h_px > 0 else grid_to_pixels(pl.inner.h, cfg.dpi)
 
+        edge_offset_x, edge_offset_y = compute_render_offset(
+            pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
+        )
+
+        ox = grid_to_pixels(pl.outer.x, cfg.dpi) + edge_offset_x
+        oy = grid_to_pixels(pl.outer.y, cfg.dpi) + edge_offset_y
+        margin_px = grid_to_pixels(cfg.margin_grid, cfg.dpi)
+        ow = iw_px + 2 * margin_px
+        oh = ih_px + 2 * margin_px
+
+        box_y1, box_y2 = max(0, oy), min(Hpx, oy + oh)
+        box_x1, box_x2 = max(0, ox), min(Wpx, ox + ow)
+        if box_y2 > box_y1 and box_x2 > box_x1:
+            canvas[box_y1:box_y2, box_x1:box_x2] = 255
+
+        raw_bytes = Path(pl.path).read_bytes()
+        img_gpu = nj.decode(raw_bytes)
+        im = Image.fromarray(cp.asnumpy(img_gpu))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+
+        if pl.crop_w > 0 and pl.crop_h > 0:
+            im = im.crop((pl.crop_x, pl.crop_y, pl.crop_x + pl.crop_w, pl.crop_y + pl.crop_h))
+
+        im = im.resize((iw_px, ih_px), resample=Image.Resampling.BILINEAR)
+        img_resized_gpu = cp.asarray(im)
+
+        ix = grid_to_pixels(pl.inner.x, cfg.dpi) + edge_offset_x
+        iy = grid_to_pixels(pl.inner.y, cfg.dpi) + edge_offset_y
+
+        y1, y2 = max(0, iy), min(Hpx, iy + ih_px)
+        x1, x2 = max(0, ix), min(Wpx, ix + iw_px)
+        if y2 > y1 and x2 > x1:
+            src_y1 = y1 - iy
+            src_y2 = src_y1 + (y2 - y1)
+            src_x1 = x1 - ix
+            src_x2 = src_x1 + (x2 - x1)
+            canvas[y1:y2, x1:x2] = img_resized_gpu[src_y1:src_y2, src_x1:src_x2]
+
+    if pm_px > 0:
+        canvas[:pm_px, :] = 255
+        canvas[Hpx - pm_px :, :] = 255
+        canvas[:, :pm_px] = 255
+        canvas[:, Wpx - pm_px :] = 255
+
+    if cfg.debug_ascii:
+        face_fill = cp.array([128, 0, 128], dtype=cp.uint8)
         for pl in pg.placements:
-            # Use actual pixel dimensions for rendering (may be smaller than grid-based)
-            iw_px = (
-                pl.inner_w_px
-                if pl.inner_w_px > 0
-                else grid_to_pixels(pl.inner.w, cfg.dpi)
-            )
-            ih_px = (
-                pl.inner_h_px
-                if pl.inner_h_px > 0
-                else grid_to_pixels(pl.inner.h, cfg.dpi)
-            )
-
-            # Compute edge alignment offset
+            iw_px = pl.inner_w_px if pl.inner_w_px > 0 else grid_to_pixels(pl.inner.w, cfg.dpi)
+            ih_px = pl.inner_h_px if pl.inner_h_px > 0 else grid_to_pixels(pl.inner.h, cfg.dpi)
             edge_offset_x, edge_offset_y = compute_render_offset(
                 pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
             )
+            for fr in pl.face_safe_rects_page:
+                fx = grid_to_pixels(fr.x, cfg.dpi) + edge_offset_x
+                fy = grid_to_pixels(fr.y, cfg.dpi) + edge_offset_y
+                fw = grid_to_pixels(fr.w, cfg.dpi)
+                fh = grid_to_pixels(fr.h, cfg.dpi)
+                canvas[fy : fy + fh, fx : fx + fw] = (
+                    (canvas[fy : fy + fh, fx : fx + fw].astype(cp.uint16) * 6)
+                    + (face_fill.astype(cp.uint16) * 4)
+                ) // 10
 
-            # 1. Render White Border
-            ox = grid_to_pixels(pl.outer.x, cfg.dpi) + offset_x_px + edge_offset_x
-            oy = grid_to_pixels(pl.outer.y, cfg.dpi) + offset_y_px + edge_offset_y
-            margin_px = grid_to_pixels(cfg.margin_grid, cfg.dpi)
-            ow = iw_px + 2 * margin_px
-            oh = ih_px + 2 * margin_px
+    return canvas
 
-            # Clip border drawing to canvas
-            box_y1, box_y2 = max(0, oy), min(Hpx, oy + oh)
-            box_x1, box_x2 = max(0, ox), min(Wpx, ox + ow)
-            if box_y2 > box_y1 and box_x2 > box_x1:
-                canvas[box_y1:box_y2, box_x1:box_x2] = 255
 
-            # 2. Render Image
-            raw_bytes = Path(pl.path).read_bytes()
-            img_gpu = nj.decode(raw_bytes)
-            im = Image.fromarray(cp.asnumpy(img_gpu))
-            im = ImageOps.exif_transpose(im).convert("RGB")
+def render_pages_gpu(
+    pages: list[PageLayout],
+    cfg: Config,
+    out_jpg_dir: Optional[Path] = None,
+    out_pdf: Optional[Path] = None,
+    start_index: int = 0,
+) -> None:
+    import cupy as cp
+    import nvjpeg
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas as rl_canvas
 
-            # Apply crop if specified (hero photos)
-            if pl.crop_w > 0 and pl.crop_h > 0:
-                im = im.crop(
-                    (pl.crop_x, pl.crop_y, pl.crop_x + pl.crop_w, pl.crop_y + pl.crop_h)
-                )
+    if out_jpg_dir is None and out_pdf is None:
+        return
 
-            im = im.resize((iw_px, ih_px), resample=Image.Resampling.BILINEAR)
-            img_resized_gpu = cp.asarray(im)
+    if out_jpg_dir is not None:
+        out_jpg_dir.mkdir(parents=True, exist_ok=True)
+    if out_pdf is not None:
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
 
-            ix = grid_to_pixels(pl.inner.x, cfg.dpi) + offset_x_px + edge_offset_x
-            iy = grid_to_pixels(pl.inner.y, cfg.dpi) + offset_y_px + edge_offset_y
+    nj = nvjpeg.NvJpeg()
 
-            y1, y2 = max(0, iy), min(Hpx, iy + ih_px)
-            x1, x2 = max(0, ix), min(Wpx, ix + iw_px)
+    pdf_canvas = None
+    Wpt = cfg.page_w_in * 72.0
+    Hpt = cfg.page_h_in * 72.0
+    if out_pdf is not None:
+        pdf_canvas = rl_canvas.Canvas(str(out_pdf), pagesize=(Wpt, Hpt))
 
-            if y2 > y1 and x2 > x1:
-                src_y1 = y1 - iy
-                src_y2 = src_y1 + (y2 - y1)
-                src_x1 = x1 - ix
-                src_x2 = src_x1 + (x2 - x1)
-                canvas[y1:y2, x1:x2] = img_resized_gpu[src_y1:src_y2, src_x1:src_x2]
-
-        # Final page margins (in canvas coords)
-        if pm_px > 0:
-            canvas[page_y0_px : page_y0_px + pm_px, page_x0_px:page_x1_px] = 255
-            canvas[page_y1_px - pm_px : page_y1_px, page_x0_px:page_x1_px] = 255
-            canvas[page_y0_px:page_y1_px, page_x0_px : page_x0_px + pm_px] = 255
-            canvas[page_y0_px:page_y1_px, page_x1_px - pm_px : page_x1_px] = 255
-
-        # Draw face safe zones (40% transparency purple) if debug is enabled
-        if cfg.debug_ascii:
-            face_fill = cp.array([128, 0, 128], dtype=cp.uint8)
-            for pl in pg.placements:
-                # Use actual pixel dimensions for rendering
-                iw_px = (
-                    pl.inner_w_px
-                    if pl.inner_w_px > 0
-                    else grid_to_pixels(pl.inner.w, cfg.dpi)
-                )
-                ih_px = (
-                    pl.inner_h_px
-                    if pl.inner_h_px > 0
-                    else grid_to_pixels(pl.inner.h, cfg.dpi)
-                )
-
-                # Compute edge alignment offset
-                edge_offset_x, edge_offset_y = compute_render_offset(
-                    pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
-                )
-
-                for fr in pl.face_safe_rects_page:
-                    # Apply the same edge offset to the overlays
-                    fx = grid_to_pixels(fr.x, cfg.dpi) + offset_x_px + edge_offset_x
-                    fy = grid_to_pixels(fr.y, cfg.dpi) + offset_y_px + edge_offset_y
-                    fw = grid_to_pixels(fr.w, cfg.dpi)
-                    fh = grid_to_pixels(fr.h, cfg.dpi)
-
-                    # 40% transparency: (canvas * 0.6) + (face_fill * 0.4)
-                    canvas[fy : fy + fh, fx : fx + fw] = (
-                        (canvas[fy : fy + fh, fx : fx + fw].astype(cp.uint16) * 6)
-                        + (face_fill.astype(cp.uint16) * 4)
-                    ) // 10
-
-        # Hardware-accelerated JPG encode
-        out_path = out_dir / f"page_{idx:04d}.jpg"
+    for idx, pg in enumerate(tqdm(pages, desc="Render: GPU", unit="page")):
+        page_idx = start_index + idx
+        canvas = _composite_page_gpu(pg, cfg, nj, cp)
         page_np = cp.asnumpy(canvas)
-        jpg_encoded = nj.encode(page_np)
-        with open(out_path, "wb") as f:
-            f.write(jpg_encoded)
+
+        if out_jpg_dir is not None:
+            out_path = out_jpg_dir / f"page_{page_idx:04d}.jpg"
+            jpg_encoded = nj.encode(page_np)
+            with open(out_path, "wb") as f:
+                f.write(jpg_encoded)
+
+        if pdf_canvas is not None:
+            page_im = Image.fromarray(page_np)
+            pdf_canvas.drawImage(ImageReader(page_im), 0, 0, width=Wpt, height=Hpt, mask="auto")
+            pdf_canvas.showPage()
+
+    if pdf_canvas is not None:
+        pdf_canvas.save()
+
+
+def render_gpu_jpg_pages(
+    pages: list[PageLayout],
+    cfg: Config,
+    out_dir: Path,
+    start_index: int = 0,
+) -> None:
+    render_pages_gpu(pages, cfg, out_jpg_dir=out_dir, start_index=start_index)
 
 
 def render_ascii_debug(pages: list[PageLayout], cfg: Config) -> None:
@@ -1752,112 +1876,7 @@ def render_ascii_debug(pages: list[PageLayout], cfg: Config) -> None:
 
 
 def render_pdf(pages: list[PageLayout], cfg: Config, out_pdf: Path) -> None:
-    from reportlab.pdfgen import canvas as rl_canvas
-    from reportlab.lib.utils import ImageReader
-    from reportlab.lib.colors import white
-    from PIL import Image, ImageOps
-
-    from photobook.rect import grid_to_inches, grid_to_pixels
-
-    out_pdf.parent.mkdir(parents=True, exist_ok=True)
-
-    Wpt = cfg.page_w_in * 72.0
-    Hpt = cfg.page_h_in * 72.0
-    pm_pt = cfg.page_margin_in * 72.0
-
-    c = rl_canvas.Canvas(str(out_pdf), pagesize=(Wpt, Hpt))
-
-    def _load_resized(
-        path: str,
-        w: int,
-        h: int,
-        crop_x: int = 0,
-        crop_y: int = 0,
-        crop_w: int = 0,
-        crop_h: int = 0,
-    ) -> Image.Image:
-        with Image.open(path) as im0:
-            im = ImageOps.exif_transpose(im0).convert("RGB")
-            # Apply crop if specified (hero photos)
-            if crop_w > 0 and crop_h > 0:
-                im = im.crop((crop_x, crop_y, crop_x + crop_w, crop_y + crop_h))
-            if im.size != (w, h):
-                im = im.resize((w, h), resample=Image.Resampling.LANCZOS)
-            return im
-
-    for pg in tqdm(pages, desc="Render: PDF", unit="page"):
-        # White page background
-        c.setFillColor(white)
-        c.rect(0, 0, Wpt, Hpt, stroke=0, fill=1)
-
-        for pl in pg.placements:
-            # Use actual pixel dimensions for rendering
-            iw_px = (
-                pl.inner_w_px
-                if pl.inner_w_px > 0
-                else grid_to_pixels(pl.inner.w, cfg.dpi)
-            )
-            ih_px = (
-                pl.inner_h_px
-                if pl.inner_h_px > 0
-                else grid_to_pixels(pl.inner.h, cfg.dpi)
-            )
-
-            # Compute edge alignment offset (in pixels, then convert to points)
-            edge_offset_x_px, edge_offset_y_px = compute_render_offset(
-                pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
-            )
-            edge_offset_x_pt = (edge_offset_x_px / cfg.dpi) * 72.0
-            edge_offset_y_pt = (edge_offset_y_px / cfg.dpi) * 72.0
-
-            inner_w_in_actual = iw_px / cfg.dpi
-            inner_h_in_actual = ih_px / cfg.dpi
-            iw_pt = inner_w_in_actual * 72.0
-            ih_pt = inner_h_in_actual * 72.0
-
-            inner_x_in = grid_to_inches(pl.inner.x)
-            inner_y_in = grid_to_inches(pl.inner.y)
-
-            # 1. Render White Border
-            margin_in = cfg.margin_in
-            outer_w_in_actual = inner_w_in_actual + 2 * margin_in
-            outer_h_in_actual = inner_h_in_actual + 2 * margin_in
-            outer_x_in = inner_x_in - margin_in
-            outer_y_in = inner_y_in - margin_in
-
-            ox_pt = (outer_x_in * 72.0) + edge_offset_x_pt
-            oy_pt = (
-                cfg.page_h_in - (outer_y_in + outer_h_in_actual)
-            ) * 72.0 - edge_offset_y_pt
-            ow_pt = outer_w_in_actual * 72.0
-            oh_pt = outer_h_in_actual * 72.0
-
-            c.setFillColor(white)
-            c.rect(ox_pt, oy_pt, ow_pt, oh_pt, stroke=0, fill=1)
-
-            # 2. Render Image
-            ix_pt = (inner_x_in * 72.0) + edge_offset_x_pt
-            iy_pt = (
-                cfg.page_h_in - (inner_y_in + inner_h_in_actual)
-            ) * 72.0 - edge_offset_y_pt
-
-            im = _load_resized(
-                pl.path, iw_px, ih_px, pl.crop_x, pl.crop_y, pl.crop_w, pl.crop_h
-            )
-            c.drawImage(
-                ImageReader(im), ix_pt, iy_pt, width=iw_pt, height=ih_pt, mask="auto"
-            )
-
-        if pm_pt > 0:
-            c.setFillColor(white)
-            c.rect(0, 0, Wpt, pm_pt, stroke=0, fill=1)
-            c.rect(0, Hpt - pm_pt, Wpt, pm_pt, stroke=0, fill=1)
-            c.rect(0, 0, pm_pt, Hpt, stroke=0, fill=1)
-            c.rect(Wpt - pm_pt, 0, pm_pt, Hpt, stroke=0, fill=1)
-
-        c.showPage()
-
-    c.save()
+    render_pages_gpu(pages, cfg, out_pdf=out_pdf)
 
 
 # --------------------------- Layout serialization (optional) ---------------------------
@@ -2277,6 +2296,9 @@ def main(argv: list[str]) -> int:
     metas = regular_metas_set
     group_layouts: list[GroupLayout] = []
     carried_photos: list[Photo] = []
+    progressive_jpg = cfg.render and args.format == "jpg"
+    progressive_jpg_next_index = 0
+    progressive_jpg_dir = out_dir / "quick_jpg"
 
     # Map photo IDs back to Photo objects for reconstruction during carry-forward
     photo_map = {m.id: m for m in metas}
@@ -2293,11 +2315,13 @@ def main(argv: list[str]) -> int:
             seed=int(args.seed) + i * 101,
             pinned_photo_ids=pinned_photo_ids,
         )
-        pages = reflow_pages_with_page_time(pages, photo_map, cfg)
+        is_last_group = i == len(groups) - 1
+        pages = reflow_pages_with_page_time(
+            pages, photo_map, cfg, reflow_terminal=not is_last_group
+        )
 
         # Carry-forward logic: Always carry the terminal page forward to the next group
         # because the max-min objective only optimizes N-1 pages.
-        is_last_group = i == len(groups) - 1
         if pages and not is_last_group:
             terminal_page = pages[-1]
             if terminal_page.placements:
@@ -2314,6 +2338,14 @@ def main(argv: list[str]) -> int:
             f"{len(current_photos)} photos -> {len(pages)} page(s)",
             file=sys.stderr,
         )
+        if progressive_jpg and pages:
+            render_gpu_jpg_pages(
+                pages,
+                cfg,
+                progressive_jpg_dir,
+                start_index=progressive_jpg_next_index,
+            )
+            progressive_jpg_next_index += len(pages)
 
     # If the very last group still has carried photos (should be rare/impossible
     # based on logic but handled for safety), we must plan them.
@@ -2326,6 +2358,14 @@ def main(argv: list[str]) -> int:
         )
         last_pages = reflow_pages_with_page_time(last_pages, photo_map, cfg)
         group_layouts.append(GroupLayout(pages=last_pages))
+        if progressive_jpg and last_pages:
+            render_gpu_jpg_pages(
+                last_pages,
+                cfg,
+                progressive_jpg_dir,
+                start_index=progressive_jpg_next_index,
+            )
+            progressive_jpg_next_index += len(last_pages)
     if not group_layouts:
         print("No pages produced.", file=sys.stderr)
         return 1
@@ -2374,7 +2414,8 @@ def main(argv: list[str]) -> int:
 
     if args.format in ("jpg", "both"):
         jpg_dir = out_dir / "quick_jpg"
-        render_gpu_jpg_pages(pages, cfg, jpg_dir)
+        if not (progressive_jpg and not heroes):
+            render_gpu_jpg_pages(pages, cfg, jpg_dir)
 
     if args.format in ("pdf", "both"):
         pdf_path = out_dir / "photobook.pdf"
