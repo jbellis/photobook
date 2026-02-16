@@ -1133,12 +1133,78 @@ class CPSatPlacer:
                 model.Add(total_occluded <= overlap_limit)
 
         max_possible_area = sum(p.outer_w_grid * p.outer_h_grid for p in self.photos)
+        max_occlusion_area = max_possible_area * max(1, len(self.photos) - 1)
+        total_ij_occlusion = model.NewIntVar(0, max_occlusion_area, "total_ij_occlusion")
+        if ij_areas:
+            model.Add(total_ij_occlusion == sum(ij_areas.values()))
+        else:
+            model.Add(total_ij_occlusion == 0)
 
         if single_page:
-            coverage_score = model.NewIntVar(
-                0, max_possible_area, "cov_score"
-            )
-            model.Add(coverage_score == sum(v_areas))
+            # Exact union of outer rectangles in live area for single-page optimization.
+            live_x1, live_y1 = self.lm, self.lm
+            live_x2, live_y2 = self.page_w - self.lm, self.page_h - self.lm
+            live_w = live_x2 - live_x1
+            live_h = live_y2 - live_y1
+            live_area = live_w * live_h
+
+            cell_covered_vars: list[Any] = []
+            if self.photos:
+                for cell_y in range(live_y1, live_y2):
+                    for cell_x in range(live_x1, live_x2):
+                        per_photo_cover: list[Any] = []
+                        for i, p in enumerate(self.photos):
+                            in_x_start = model.NewBoolVar(
+                                f"cell_{cell_x}_{cell_y}_p{i}_x_start"
+                            )
+                            in_x_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_x_end")
+                            in_y_start = model.NewBoolVar(
+                                f"cell_{cell_x}_{cell_y}_p{i}_y_start"
+                            )
+                            in_y_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_end")
+
+                            model.Add(x[i] <= cell_x).OnlyEnforceIf(in_x_start)
+                            model.Add(x[i] > cell_x).OnlyEnforceIf(in_x_start.Not())
+                            model.Add(x[i] + p.outer_w_grid > cell_x).OnlyEnforceIf(in_x_end)
+                            model.Add(x[i] + p.outer_w_grid <= cell_x).OnlyEnforceIf(
+                                in_x_end.Not()
+                            )
+
+                            model.Add(y[i] <= cell_y).OnlyEnforceIf(in_y_start)
+                            model.Add(y[i] > cell_y).OnlyEnforceIf(in_y_start.Not())
+                            model.Add(y[i] + p.outer_h_grid > cell_y).OnlyEnforceIf(in_y_end)
+                            model.Add(y[i] + p.outer_h_grid <= cell_y).OnlyEnforceIf(
+                                in_y_end.Not()
+                            )
+
+                            covers_cell = model.NewBoolVar(
+                                f"cell_{cell_x}_{cell_y}_p{i}_cover"
+                            )
+                            model.AddBoolAnd([in_x_start, in_x_end, in_y_start, in_y_end]).OnlyEnforceIf(
+                                covers_cell
+                            )
+                            model.AddBoolOr(
+                                [
+                                    in_x_start.Not(),
+                                    in_x_end.Not(),
+                                    in_y_start.Not(),
+                                    in_y_end.Not(),
+                                ]
+                            ).OnlyEnforceIf(covers_cell.Not())
+                            per_photo_cover.append(covers_cell)
+
+                        covered = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_covered")
+                        model.AddBoolOr(per_photo_cover).OnlyEnforceIf(covered)
+                        model.AddBoolAnd([p.Not() for p in per_photo_cover]).OnlyEnforceIf(
+                            covered.Not()
+                        )
+                        cell_covered_vars.append(covered)
+
+            coverage_score = model.NewIntVar(0, live_area, "cov_score")
+            if cell_covered_vars:
+                model.Add(coverage_score == sum(cell_covered_vars))
+            else:
+                model.Add(coverage_score == 0)
             edge_score = self._build_page_edge_perimeter_score(model, x, y)
             pair_contact_bound = sum(photo_contact_bounds)
             contact_bound = 2 * (self.page_w + self.page_h) * len(self.photos) + pair_contact_bound
@@ -1194,9 +1260,9 @@ class CPSatPlacer:
                 non_terminal_covs.append(nt_cov)
 
             coverage_score = model.NewIntVar(
-                0, max_possible_area * self.max_pages, "cov_score"
+                -max_occlusion_area, max_possible_area * self.max_pages, "cov_score"
             )
-            model.Add(coverage_score == sum(non_terminal_covs))
+            model.Add(coverage_score == sum(non_terminal_covs) - total_ij_occlusion)
             edge_score = self._build_page_edge_perimeter_score(model, x, y)
             pair_contact_bound = sum(photo_contact_bounds)
             contact_bound = 2 * (self.page_w + self.page_h) * len(self.photos) + pair_contact_bound
