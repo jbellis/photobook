@@ -5,14 +5,18 @@ import pytest
 import photobook.collage as collage
 
 
-from photobook.rect import GridRect
+from photobook.rect import GridRect, grid_to_pixels
 from photobook.photo import Photo
 from photobook.collage import (
     Config,
     calculate_page_coverage,
     _covered_grid_cells_for_page,
+    _embiggen_photos_to_reverse,
     Placement,
     PageLayout,
+    _quantize_scale_to_grid_units,
+    _reflow_scale_factor,
+    _scaled_page_photo,
     parse_args,
     reflow_pages_with_page_time,
     plan_pages_for_photos,
@@ -505,3 +509,51 @@ class TestCoverageAndReflow:
         assert solve_calls["count"] == 2
         assert embiggen_calls["count"] == 1
         assert len(result_pages) == 1
+
+    def test_reflow_scale_factor_uses_overlap_waste(self):
+        cfg = Config()
+        covered_ratio = 0.60
+        target = _reflow_scale_factor(covered_ratio, cfg.overlap_max)
+        expected = (1.0 + (1.0 - covered_ratio) / (covered_ratio * (1.0 - cfg.overlap_max))) ** 0.5
+        assert target == pytest.approx(expected)
+
+        assert _reflow_scale_factor(0.0, cfg.overlap_max) == 1.0
+        assert _reflow_scale_factor(1.0, cfg.overlap_max) == 1.0
+        assert _reflow_scale_factor(covered_ratio, 1.0) == 1.0
+
+    def test_quantize_scale_to_grid_units_snaps_to_nearest_lower_aligned_scale(self, default_config: Config):
+        photo = make_test_photo(
+            photo_id=1,
+            outer_w_grid=6,  # 4 grid units => 300 px
+            outer_h_grid=6,  # 4 grid units => 300 px
+        )
+        snapped = _quantize_scale_to_grid_units(photo, default_config, 1.30)
+        assert snapped < 1.30
+        assert snapped == pytest.approx(1.25)
+
+        grid_px = grid_to_pixels(1, default_config.dpi)
+        scaled_w = int(round(photo.inner_w_px * snapped))
+        scaled_h = int(round(photo.inner_h_px * snapped))
+        assert scaled_w % grid_px == 0
+        assert scaled_h % grid_px == 0
+
+    def test_embiggen_photos_to_reverse_applies_quantized_reflow_scale(self, default_config: Config):
+        cfg = default_config
+        photo = make_test_photo(
+            photo_id=1,
+            outer_w_grid=6,
+            outer_h_grid=6,
+        )
+        scaled_photos, changed = _embiggen_photos_to_reverse(
+            [photo], cfg, covered_ratio=0.60
+        )
+
+        assert changed is True
+        assert len(scaled_photos) == 1
+        scaled = scaled_photos[0]
+        raw_target = _reflow_scale_factor(0.60, cfg.overlap_max)
+        snapped = _quantize_scale_to_grid_units(photo, cfg, raw_target)
+        assert scaled.inner_w_px == int(round(photo.inner_w_px * snapped))
+        assert scaled.inner_h_px == int(round(photo.inner_h_px * snapped))
+        assert scaled.inner_w_px % grid_to_pixels(1, cfg.dpi) == 0
+        assert scaled.inner_h_px % grid_to_pixels(1, cfg.dpi) == 0

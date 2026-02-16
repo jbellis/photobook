@@ -18,6 +18,8 @@ uv run python -m pytest
 
 Always test the specific changes just made, and if there is likely to be a larger blast radius, test the entire project.
 
+Do not pause for confirmation, always run the tests using your best judgement of which (targeted or full) is more appropriate.
+
 
 # Style
 

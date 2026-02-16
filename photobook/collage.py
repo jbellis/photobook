@@ -90,6 +90,7 @@ os.environ["ORT_LOG_LEVEL"] = "3"  # 3 = ERROR, 4 = FATAL
 
 import argparse
 import concurrent.futures
+import math
 from dataclasses import dataclass, field, replace
 import datetime as dt
 import hashlib
@@ -1741,6 +1742,21 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
                 scaled.inner_w_px, scaled.inner_h_px, cfg.dpi
             )
 
+    target_scale = min(
+        scaled.inner_w_px / float(photo.inner_w_px),
+        scaled.inner_h_px / float(photo.inner_h_px),
+    )
+    if target_scale > 1.0:
+        snapped_scale = _quantize_scale_to_grid_units(photo, cfg, target_scale)
+        if snapped_scale < target_scale:
+            scaled.inner_w_px = max(1, int(round(photo.inner_w_px * snapped_scale)))
+            scaled.inner_h_px = int(round(photo.inner_h_px * snapped_scale))
+            if scaled.inner_h_px <= 0:
+                scaled.inner_h_px = 1
+            face_rects_in_temp = scaled._faces_for_inner_px(
+                scaled.inner_w_px, scaled.inner_h_px, cfg.dpi
+            )
+
     scaled.inner_w_grid = inches_to_grid_ceil(scaled.inner_w_px / cfg.dpi)
     scaled.inner_h_grid = inches_to_grid_ceil(scaled.inner_h_px / cfg.dpi)
     scaled.outer_w_grid = scaled.inner_w_grid + 2 * cfg.margin_grid
@@ -1748,6 +1764,71 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
     scaled.face_rects_grid = scaled._faces_to_grid(face_rects_in_temp)
 
     return scaled
+
+
+def _reflow_scale_factor(
+    covered_ratio: float, overlap_waste: float
+) -> float:
+    """Scale factor needed to recover the missing coverage area.
+
+    Uses:
+        scale = sqrt(1 + missing / (covered * (1 - overlap_waste))).
+
+    If coverage is not in a valid open interval or overlap_waste blocks all
+    recoverable area, returns 1.0 (no scaling).
+    """
+    if covered_ratio <= 0.0 or covered_ratio >= 1.0:
+        return 1.0
+    usable_area = 1.0 - overlap_waste
+    if usable_area <= 0.0:
+        return 1.0
+
+    return math.sqrt(1.0 + (1.0 - covered_ratio) / (covered_ratio * usable_area))
+
+
+def _quantize_scale_to_grid_units(
+    photo: Photo, cfg: Config, target_scale: float
+) -> float:
+    """Snap a uniform scale factor down to a nearby grid-aligned value.
+
+    Search a small window of candidate grid sizes around the target and pick the
+    largest uniform scale that does not exceed the target. This preserves the
+    intent of a coverage-based scale while reducing discretization waste from
+    pixel-to-grid conversions.
+    """
+    if target_scale <= 1.0:
+        return target_scale
+    if photo.inner_w_px <= 0 or photo.inner_h_px <= 0:
+        return target_scale
+    grid_px = grid_to_pixels(1, cfg.dpi)
+    if grid_px <= 0:
+        return target_scale
+
+    target_grid_w = photo.inner_w_px * target_scale / grid_px
+    target_grid_h = photo.inner_h_px * target_scale / grid_px
+    base_grid_w = max(1, int(round(target_grid_w)))
+    base_grid_h = max(1, int(round(target_grid_h)))
+
+    snapped = target_scale
+    did_snap = False
+    for gw in range(base_grid_w - 2, base_grid_w + 3):
+        if gw <= 0:
+            continue
+        s_w = gw * grid_px / float(photo.inner_w_px)
+        for gh in range(base_grid_h - 2, base_grid_h + 3):
+            if gh <= 0:
+                continue
+            s_h = gh * grid_px / float(photo.inner_h_px)
+            candidate = min(s_w, s_h)
+            if candidate <= 1.0 or candidate > target_scale:
+                continue
+            if (not did_snap) or candidate > snapped:
+                snapped = candidate
+                did_snap = True
+
+    if not did_snap:
+        return target_scale
+    return snapped
 
 
 def _embiggen_photos_to_reverse(
@@ -1760,9 +1841,12 @@ def _embiggen_photos_to_reverse(
     if covered_ratio <= 0.0 or covered_ratio >= 1.0:
         return photos, False
 
-    reverse_scale = (1.0 / covered_ratio) ** 2
+    reverse_scale = _reflow_scale_factor(covered_ratio, cfg.overlap_max)
     dpi_limited: list[str] = []
     max_scale_requested = reverse_scale
+    scaled_count = 0
+    capped_count = 0
+    total_count = len(photos)
 
     if debug:
         uncovered_ratio = clamp(1.0 - covered_ratio, 0.0, 1.0)
@@ -1787,6 +1871,7 @@ def _embiggen_photos_to_reverse(
         reason = "coverage"
         if max_allowed < max_scale_requested:
             reason = "dpi-cap"
+            capped_count += 1
             if debug and scale_factor > 1.0:
                 dpi_limited.append(
                     f"{photo.id} ({Path(photo.path).name})"
@@ -1799,9 +1884,26 @@ def _embiggen_photos_to_reverse(
                 f"cap={max_allowed:.3f}, applied={scale_factor:.3f}, {reason}"
             )
         if scale_factor > 1.0:
+            scaled_count += 1
             did_change = True
 
     if debug:
+        if not did_change:
+            if capped_count >= total_count:
+                print(
+                    f"Page {page_no}: Reflow request {max_scale_requested:.3f} "
+                    "did not grow any photo (all capped to <=1.000 by DPI/page constraints)"
+                )
+            else:
+                print(
+                    f"Page {page_no}: Reflow request {max_scale_requested:.3f} "
+                    f"grew {scaled_count}/{total_count} photos"
+                )
+        else:
+            print(
+                f"Page {page_no}: Reflow request {max_scale_requested:.3f} "
+                f"grew {scaled_count}/{total_count} photos"
+            )
         if dpi_limited:
             print(f"Page {page_no}: DPI-limited photos: " + ", ".join(dpi_limited))
         else:
@@ -1846,6 +1948,7 @@ def reflow_pages_with_page_time(
             refined.append(page)
             continue
 
+        incoming_cover = calculate_page_coverage(page, cfg)
         first_pass = _solve_single_page_with_budget(page_photos, cfg)
         if not first_pass:
             refined.append(page)
@@ -1854,21 +1957,25 @@ def reflow_pages_with_page_time(
         first_layout = first_pass[0]
         first_cover = calculate_page_coverage(first_layout, cfg)
 
-        if first_cover >= 1.0:
-            refined.append(first_layout)
-            continue
-
         if cfg.debug_ascii:
             uncovered_ratio = clamp(1.0 - first_cover, 0.0, 1.0)
             live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
                 cfg.page_h_in - 2 * cfg.page_margin_in
             )
+            uncovered_sq = uncovered_ratio * live_area
+            inc_uncovered_sq = (1.0 - incoming_cover) * live_area
             print(
-                f"Reflow page {page_num}: photos={len(page_photos)}, "
-                f"coverage={first_cover:.3f}, "
-                f"uncovered={uncovered_ratio:.3f} "
-                f"({uncovered_ratio * live_area:.2f}/{live_area:.2f} sq in)"
+                f"Reflow page {page_num}: "
+                f"iter0_incoming_coverage={incoming_cover:.3f}, "
+                f"iter1_local_solve={first_cover:.3f} "
+                f"(Δ{first_cover - incoming_cover:+.3f} / {live_area * (first_cover - incoming_cover):.2f} sq in), "
+                f"iter1_uncovered={uncovered_ratio:.3f} ({uncovered_sq:.2f}/{live_area:.2f} sq in), "
+                f"iter0_uncovered={1.0 - incoming_cover:.3f} ({inc_uncovered_sq:.2f}/{live_area:.2f} sq in)"
             )
+
+        if first_cover >= 1.0:
+            refined.append(first_layout)
+            continue
 
         second_photos, did_scale = _embiggen_photos_to_reverse(
             page_photos,
@@ -1877,19 +1984,47 @@ def reflow_pages_with_page_time(
             debug=cfg.debug_ascii,
             page_no=page_num,
         )
-        if not did_scale:
+        if cfg.debug_ascii and not did_scale:
+            print(
+                f"Reflow page {page_num}: iter2_not_run: no effective requested scale (>1.0) from reverse step"
+            )
             refined.append(first_layout)
             continue
 
+        if cfg.debug_ascii:
+            any_size_changed = any(
+                sp.inner_w_px != p.inner_w_px or sp.inner_h_px != p.inner_h_px
+                for p, sp in zip(page_photos, second_photos)
+            )
+            if not any_size_changed:
+                print(
+                    f"Reflow page {page_num}: iter2_not_run: no pixel-size growth after reverse+grid quantization"
+                )
+                refined.append(first_layout)
+                continue
+
         second_pass = _solve_single_page_with_budget(second_photos, cfg)
         if not second_pass:
+            if cfg.debug_ascii:
+                print(f"Reflow page {page_num}: iter2_not_run: second SAT solve failed")
             refined.append(first_layout)
             continue
 
         second_layout = second_pass[0]
-        if calculate_page_coverage(second_layout, cfg) > first_cover:
+        second_cover = calculate_page_coverage(second_layout, cfg)
+        if cfg.debug_ascii:
+            second_delta = second_cover - first_cover
+            print(
+                f"Reflow page {page_num}: iter2_solve={second_cover:.3f} "
+                f"(Δ{second_delta:+.3f} / {second_delta * live_area:+.2f} sq in)"
+            )
+        if second_cover > first_cover:
             refined.append(second_layout)
         else:
+            if cfg.debug_ascii:
+                print(
+                    f"Reflow page {page_num}: iter2_rejected: no coverage improvement (iter2_iter1={second_cover - first_cover:+.3f})"
+                )
             refined.append(first_layout)
 
     if not reflow_terminal and pages:
