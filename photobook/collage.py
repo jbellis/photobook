@@ -1188,6 +1188,7 @@ def calculate_page_coverage(
     page: PageLayout, cfg: Config, use_outer: bool = False
 ) -> float:
     """Calculate visible area / live area ratio for a page."""
+
     live_rect = GridRect(
         cfg.page_margin_grid,
         cfg.page_margin_grid,
@@ -1196,10 +1197,47 @@ def calculate_page_coverage(
     )
     live_area = live_rect.w * live_rect.h
 
-    total_visible = 0
+    visible_rects: list[GridRect] = []
     for pl in page.placements:
-        visible = pl.outer.intersection_area(live_rect) if use_outer else pl.inner.intersection_area(live_rect)
-        total_visible += visible
+        candidate = pl.outer if use_outer else pl.inner
+        visible = candidate.intersection(live_rect)
+        if visible is not None:
+            visible_rects.append(visible)
+
+    if not visible_rects:
+        return 0.0
+
+    x_stops = sorted({x for r in visible_rects for x in (r.x, r.x2)})
+    if len(x_stops) < 2:
+        return 0.0
+
+    total_visible = 0
+    for i in range(len(x_stops) - 1):
+        x_left = x_stops[i]
+        x_right = x_stops[i + 1]
+        if x_left == x_right:
+            continue
+
+        y_segments: list[tuple[int, int]] = []
+        for r in visible_rects:
+            if r.x <= x_left < r.x2:
+                y_segments.append((r.y, r.y2))
+
+        if not y_segments:
+            continue
+
+        y_segments.sort()
+        merged_start, merged_end = y_segments[0]
+        y_covered = 0
+        for y_start, y_end in y_segments[1:]:
+            if y_start <= merged_end:
+                merged_end = max(merged_end, y_end)
+            else:
+                y_covered += merged_end - merged_start
+                merged_start = y_start
+                merged_end = y_end
+        y_covered += merged_end - merged_start
+        total_visible += (x_right - x_left) * y_covered
 
     return total_visible / live_area if live_area > 0 else 0.0
 
@@ -1608,7 +1646,7 @@ def _embiggen_photos_to_reverse(
     if covered_ratio <= 0.0 or covered_ratio >= 1.0:
         return photos, False
 
-    reverse_scale = 1.0 / covered_ratio
+    reverse_scale = (1.0 / covered_ratio) ** 2
     dpi_limited: list[str] = []
     max_scale_requested = reverse_scale
 

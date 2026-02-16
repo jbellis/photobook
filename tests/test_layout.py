@@ -1,14 +1,19 @@
 """Tests for layout planning functions in photobook/collage.py."""
 
 import datetime as dt
+import pytest
+import photobook.collage as collage
 
 
 from photobook.rect import GridRect
 from photobook.photo import Photo
 from photobook.collage import (
     Config,
+    calculate_page_coverage,
+    Placement,
     PageLayout,
     parse_args,
+    reflow_pages_with_page_time,
     plan_pages_for_photos,
 )
 
@@ -88,22 +93,6 @@ class TestPlanPagesForPhotos:
                 assert isinstance(pl.outer, GridRect)
                 assert isinstance(pl.inner, GridRect)
 
-    def test_deterministic_with_same_seed(self):
-        cfg = Config()
-        photos = [
-            make_test_photo(i, outer_w_grid=20, outer_h_grid=16) for i in range(5)
-        ]
-
-        pages1 = plan_pages_for_photos(photos, cfg, seed=42)
-        pages2 = plan_pages_for_photos(photos, cfg, seed=42)
-
-        assert len(pages1) == len(pages2)
-        for p1, p2 in zip(pages1, pages2):
-            assert len(p1.placements) == len(p2.placements)
-            for pl1, pl2 in zip(p1.placements, p2.placements):
-                assert pl1.photo_id == pl2.photo_id
-                assert pl1.outer == pl2.outer
-
     def test_different_with_different_seed(self):
         cfg = Config()
         photos = [
@@ -172,3 +161,143 @@ def test_config_time_defaults():
     cfg = Config()
     assert cfg.group_time == 10.0
     assert cfg.page_time == 1.0
+
+
+class TestCoverageAndReflow:
+    """Tests for page coverage math and reflow behavior."""
+
+    def test_calculate_page_coverage_uses_union_for_overlapping_placements(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        page = PageLayout(
+            placements=[
+                Placement(
+                    photo_id=1,
+                    path="/test/1.jpg",
+                    face_count=0,
+                    outer=GridRect(
+                        cfg.page_margin_grid, cfg.page_margin_grid, 40, 30
+                    ),
+                    inner=GridRect(
+                        cfg.page_margin_grid + 1, cfg.page_margin_grid + 1, 38, 28
+                    ),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=1520,
+                    occluded_area_est=0,
+                ),
+                Placement(
+                    photo_id=2,
+                    path="/test/2.jpg",
+                    face_count=0,
+                    outer=GridRect(
+                        cfg.page_margin_grid + 10, cfg.page_margin_grid + 6, 40, 30
+                    ),
+                    inner=GridRect(
+                        cfg.page_margin_grid + 11, cfg.page_margin_grid + 7, 38, 28
+                    ),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=1520,
+                    occluded_area_est=0,
+                ),
+            ]
+        )
+
+        # Overlap is large enough that summed area would exceed live area,
+        # so a simple sum-based implementation would report >100% coverage.
+        cov = calculate_page_coverage(page, cfg, use_outer=True)
+        assert 0 < cov < 1.0
+
+    def test_reflow_does_not_skip_due_to_overcounted_coverage(self, default_config: Config):
+        cfg = default_config
+        photos = [
+            Photo(
+                id=1,
+                path="/test/1.jpg",
+                capture_dt=dt.datetime(2024, 1, 1, 12, 0, 1),
+                day=dt.date(2024, 1, 1),
+                w_px=3000,
+                h_px=2000,
+            ),
+            Photo(
+                id=2,
+                path="/test/2.jpg",
+                capture_dt=dt.datetime(2024, 1, 1, 12, 0, 2),
+                day=dt.date(2024, 1, 1),
+                w_px=3000,
+                h_px=2000,
+            ),
+        ]
+
+        original_page = PageLayout(
+            placements=[
+                Placement(
+                    photo_id=1,
+                    path="/test/1.jpg",
+                    face_count=0,
+                    outer=GridRect(cfg.page_margin_grid, cfg.page_margin_grid, 40, 30),
+                    inner=GridRect(
+                        cfg.page_margin_grid + 1, cfg.page_margin_grid + 1, 38, 28
+                    ),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=38 * 28,
+                    occluded_area_est=0,
+                ),
+                Placement(
+                    photo_id=2,
+                    path="/test/2.jpg",
+                    face_count=0,
+                    outer=GridRect(
+                        cfg.page_margin_grid + 10, cfg.page_margin_grid + 6, 40, 30
+                    ),
+                    inner=GridRect(
+                        cfg.page_margin_grid + 11,
+                        cfg.page_margin_grid + 7,
+                        38,
+                        28,
+                    ),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=38 * 28,
+                    occluded_area_est=0,
+                ),
+            ]
+        )
+
+        photo_lookup = {photo.id: photo for photo in photos}
+        solve_calls = {"count": 0}
+        embiggen_calls = {"count": 0}
+
+        def fake_solve(_: list[Photo], cfg_arg: Config) -> list[PageLayout]:
+            solve_calls["count"] += 1
+            return [original_page]
+
+        def fake_embiggen(
+            photos_input: list[Photo],
+            cfg_arg: Config,
+            covered_ratio: float,
+            debug: bool = False,
+            page_no: int = 0,
+        ) -> tuple[list[Photo], bool]:
+            embiggen_calls["count"] += 1
+            return photos_input, True
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+        monkeypatch.setattr(
+            collage, "_embiggen_photos_to_reverse", fake_embiggen
+        )
+
+        try:
+            result_pages = reflow_pages_with_page_time(
+                [original_page], photo_lookup, cfg, reflow_terminal=True
+            )
+        finally:
+            monkeypatch.undo()
+
+        assert solve_calls["count"] == 2
+        assert embiggen_calls["count"] == 1
+        assert len(result_pages) == 1

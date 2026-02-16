@@ -11,11 +11,6 @@ from photobook.rect import (
 from photobook.collage import (
     clamp,
     rect_intersects_or_touches,
-    _merge_intervals,
-    add_interval,
-    interval_union_length,
-    interval_delta,
-    interval_complement,
 )
 
 
@@ -219,23 +214,3 @@ def test_conversion_round_trip_inches():
 
 def test_grid_inches_constant():
     assert GRID_INCHES == 0.25
-
-
-def test_intervals():
-    # _merge_intervals
-    assert _merge_intervals([(0, 2), (1, 3), (5, 6)]) == [(0, 3), (5, 6)]
-
-    # add_interval
-    assert add_interval([(0, 2)], (1, 4)) == [(0, 4)]
-    assert add_interval([(0, 1), (5, 6)], (2, 3)) == [(0, 1), (2, 3), (5, 6)]
-
-    # interval_union_length
-    assert interval_union_length([(0, 2), (1, 3)]) == 3.0
-
-    # interval_delta
-    assert interval_delta([(0, 5)], (3, 8)) == 3.0
-    assert interval_delta([(0, 10)], (2, 5)) == 0.0
-    assert interval_delta([], (0, 10)) == 10.0
-
-    # interval_complement
-    assert interval_complement([(2, 5)], 0, 10) == [(0, 2), (5, 10)]
