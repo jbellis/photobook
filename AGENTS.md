@@ -11,9 +11,12 @@ Always run with single groups or small numbers unless directed otherwise since e
 
 # Testing
 
+Always run tests:
 ```
 uv run python -m pytest
 ```
+
+Always test the specific changes just made, and if there is likely to be a larger blast radius, test the entire project.
 
 
 # Style

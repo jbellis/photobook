@@ -276,6 +276,29 @@ class TestPlacementValid:
         assert len(pl.face_rects_page) == 1
         assert len(pl.face_safe_rects_page) == 1
 
+    def test_placement_can_touch_top_of_live_area_with_face(self):
+        cfg = Config()
+        page = PageState(cfg=cfg)
+        face = GridRect(5, 5, 4, 4)
+        photo = make_test_photo(
+            outer_w_grid=20, outer_h_grid=16, face_count=1, face_rects_grid=[face]
+        )
+
+        pl = _placement_valid(photo, page, cfg.page_margin_grid, -cfg.margin_grid)
+
+        assert pl is not None
+        assert pl.outer.y == -cfg.margin_grid
+        assert pl.inner.y == 0
+
+    def test_faceless_photo_rejects_excessive_top_crop(self):
+        cfg = Config()
+        page = PageState(cfg=cfg)
+        photo = make_test_photo(outer_w_grid=20, outer_h_grid=16)
+
+        pl = _placement_valid(photo, page, cfg.page_margin_grid, -cfg.margin_grid)
+
+        assert pl is None
+
     def test_placement_cannot_cover_existing_face_safe(self):
         cfg = Config()
         page = PageState(cfg=cfg)

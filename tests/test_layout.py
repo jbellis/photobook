@@ -10,12 +10,27 @@ from photobook.photo import Photo
 from photobook.collage import (
     Config,
     calculate_page_coverage,
+    _covered_grid_cells_for_page,
     Placement,
     PageLayout,
     parse_args,
     reflow_pages_with_page_time,
     plan_pages_for_photos,
 )
+
+
+def _coverage_ratio_for_single_placement(placement: Placement, cfg: Config) -> float:
+    live = GridRect(
+        cfg.page_margin_grid,
+        cfg.page_margin_grid,
+        cfg.page_w_grid - 2 * cfg.page_margin_grid,
+        cfg.page_h_grid - 2 * cfg.page_margin_grid,
+    )
+    page = PageLayout([placement])
+    live_area = live.w * live.h
+    if not live_area:
+        return 0.0
+    return len(_covered_grid_cells_for_page(page, cfg)) / live_area
 
 
 def make_test_photo(
@@ -44,10 +59,48 @@ def make_test_photo(
     photo.outer_h_grid = outer_h_grid
     photo.face_count = face_count
     photo.face_rects_grid = face_rects_grid or []
-    # Set pixel dimensions (grid_to_pixels: 1 grid = 75px at 300 DPI)
-    photo.inner_w_px = photo.inner_w_grid * 75  # 0.25 * 300
+    # Set pixel dimensions from 300 DPI, 1 grid unit = 75px (0.25" at 300 DPI)
+    photo.inner_w_px = photo.inner_w_grid * 75
     photo.inner_h_px = photo.inner_h_grid * 75
     return photo
+
+
+def test_render_ascii_debug_header_includes_coverage(default_config: Config, capsys: pytest.CaptureFixture[str]):
+    cfg = default_config
+    photo = make_test_photo(1, outer_w_grid=20, outer_h_grid=16)
+    page_with_photo = PageLayout(
+        [
+            Placement(
+                photo_id=photo.id,
+                path=photo.path,
+                face_count=0,
+                outer=GridRect(
+                    cfg.page_margin_grid, cfg.page_margin_grid, photo.outer_w_grid, photo.outer_h_grid
+                ),
+                inner=GridRect(
+                    cfg.page_margin_grid + 1,
+                    cfg.page_margin_grid + 1,
+                    photo.inner_w_grid,
+                    photo.inner_h_grid,
+                ),
+                face_rects_page=[],
+                face_safe_rects_page=[],
+                inner_area=photo.inner_w_grid * photo.inner_h_grid,
+                occluded_area_est=0,
+            )
+        ]
+    )
+    page_empty = PageLayout([])
+
+    expected_with_photo = f"{calculate_page_coverage(page_with_photo, cfg):.3f}"
+    expected_empty = f"{calculate_page_coverage(page_empty, cfg):.3f}"
+
+    collage.render_ascii_debug([page_with_photo, page_empty], cfg)
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("--- PAGE")]
+
+    assert len(lines) == 2
+    assert f"--- PAGE 0000 --- coverage={expected_with_photo}" in lines[0]
+    assert f"--- PAGE 0001 --- coverage={expected_empty}" in lines[1]
 
 
 class TestPlanPagesForPhotos:
@@ -207,8 +260,159 @@ class TestCoverageAndReflow:
 
         # Overlap is large enough that summed area would exceed live area,
         # so a simple sum-based implementation would report >100% coverage.
-        cov = calculate_page_coverage(page, cfg, use_outer=True)
+        cov = calculate_page_coverage(page, cfg)
         assert 0 < cov < 1.0
+
+    def test_calculate_page_coverage_matches_grid_inner_area_for_interior_photo(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        inner_w_grid = 18
+        inner_h_grid = 14
+        pl = Placement(
+            photo_id=1,
+            path="/test/1.jpg",
+            face_count=0,
+            outer=GridRect(
+                cfg.page_margin_grid + 10, cfg.page_margin_grid + 10, 20, 16
+            ),
+            inner=GridRect(
+                cfg.page_margin_grid + 11,
+                cfg.page_margin_grid + 11,
+                inner_w_grid,
+                inner_h_grid,
+            ),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=inner_w_grid * inner_h_grid,
+            occluded_area_est=0,
+        )
+
+        page = PageLayout([pl])
+        expected = _coverage_ratio_for_single_placement(pl, cfg)
+        assert calculate_page_coverage(page, cfg) == pytest.approx(expected)
+
+    def test_calculate_page_coverage_counts_visible_border_cells_near_right_page_edge(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        pl = Placement(
+            photo_id=1,
+            path="/test/1.jpg",
+            face_count=0,
+            outer=GridRect(36, 10, 20, 16),
+            inner=GridRect(37, 11, 18, 14),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=252,
+            occluded_area_est=0,
+            inner_w_px=1300,
+            inner_h_px=1050,
+        )
+
+        page = PageLayout([pl])
+        expected = _coverage_ratio_for_single_placement(pl, cfg)
+        assert calculate_page_coverage(page, cfg) == pytest.approx(expected)
+
+    def test_calculate_page_coverage_counts_visible_border_cells_near_bottom_page_edge(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        pl = Placement(
+            photo_id=1,
+            path="/test/1.jpg",
+            face_count=0,
+            outer=GridRect(10, 28, 20, 16),
+            inner=GridRect(11, 29, 18, 14),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=252,
+            occluded_area_est=0,
+            inner_w_px=1350,
+            inner_h_px=1000,
+        )
+
+        page = PageLayout([pl])
+        expected = _coverage_ratio_for_single_placement(pl, cfg)
+        assert calculate_page_coverage(page, cfg) == pytest.approx(expected)
+
+    def test_calculate_page_coverage_includes_border_cells_when_photo_touches_page_edge(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        pl = Placement(
+            photo_id=1,
+            path="/test/1.jpg",
+            face_count=0,
+            outer=GridRect(cfg.page_margin_grid, cfg.page_margin_grid, 20, 16),
+            inner=GridRect(
+                cfg.page_margin_grid + 1,
+                cfg.page_margin_grid + 1,
+                18,
+                14,
+            ),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=252,
+            occluded_area_est=0,
+        )
+
+        page = PageLayout([pl])
+        coverage = calculate_page_coverage(page, cfg)
+        live_area = (
+            (cfg.page_w_grid - 2 * cfg.page_margin_grid)
+            * (cfg.page_h_grid - 2 * cfg.page_margin_grid)
+        )
+        edge_expected = _coverage_ratio_for_single_placement(pl, cfg)
+        inner_expected = (pl.inner.w * pl.inner.h) / live_area
+
+        assert coverage == pytest.approx(edge_expected)
+        assert coverage > inner_expected
+
+    def test_calculate_page_coverage_excludes_border_cells_touching_other_photos_margins(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        page = PageLayout(
+            placements=[
+                Placement(
+                    photo_id=1,
+                    path="/test/1.jpg",
+                    face_count=0,
+                    outer=GridRect(10, 10, 20, 16),
+                    inner=GridRect(11, 11, 18, 14),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=252,
+                    occluded_area_est=0,
+                ),
+                Placement(
+                    photo_id=2,
+                    path="/test/2.jpg",
+                    face_count=0,
+                    outer=GridRect(30, 10, 20, 16),
+                    inner=GridRect(31, 11, 18, 14),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=252,
+                    occluded_area_est=0,
+                ),
+            ]
+        )
+
+        live_area = (
+            (cfg.page_w_grid - 2 * cfg.page_margin_grid)
+            * (cfg.page_h_grid - 2 * cfg.page_margin_grid)
+        )
+        coverage = calculate_page_coverage(page, cfg)
+
+        covered_by_inner = 2 * (18 * 14)
+        covered_by_margin = 2 * (20 * 16 - 18 * 14 - 16)
+        expected = (covered_by_inner + covered_by_margin) / live_area
+        full_outer_area_ratio = (2 * 20 * 16) / live_area
+
+        assert coverage == pytest.approx(expected)
+        assert coverage < full_outer_area_ratio
 
     def test_reflow_does_not_skip_due_to_overcounted_coverage(self, default_config: Config):
         cfg = default_config

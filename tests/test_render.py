@@ -78,6 +78,41 @@ class TestComputeRenderOffset:
         assert offset_x == 50  # 1350 - 1300
         assert offset_y == 0
 
+    def test_right_boundary_fractional_offset_for_half_grid(self):
+        """Right boundary should preserve a half-grid offset when actual width is 0.5 grid short."""
+        cfg = Config()
+        one_grid_px = grid_to_pixels(1, cfg.dpi)
+        actual_inner_w_px = grid_to_pixels(11, cfg.dpi) - 0.5 * one_grid_px
+
+        # Outer is at the right boundary; 11-grid-unit inner snaps to 10.5 units actual
+        pl = Placement(
+            photo_id=2,
+            path="/test/photo.jpg",
+            face_count=0,
+            outer=GridRect(43, 10, 13, 16),  # x2=56 (page right boundary)
+            inner=GridRect(44, 11, 11, 14),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=154,
+            occluded_area_est=0,
+            inner_w_px=actual_inner_w_px,
+            inner_h_px=1050,
+        )
+
+        offset_x, offset_y = compute_render_offset(
+            pl,
+            actual_inner_w_px=actual_inner_w_px,
+            actual_inner_h_px=1050,
+            page_w_grid=cfg.page_w_grid,
+            page_h_grid=cfg.page_h_grid,
+            dpi=cfg.dpi,
+        )
+
+        expected_offset_x = 0.5 * one_grid_px
+        assert offset_x == expected_offset_x
+        assert offset_x / one_grid_px == 0.5
+        assert offset_y == 0
+
     def test_bottom_boundary_returns_positive_y_offset(self):
         """Photo at bottom boundary should have positive y offset."""
         cfg = Config()
@@ -112,6 +147,40 @@ class TestComputeRenderOffset:
         assert offset_x == 0
         assert offset_y == expected_offset_y
         assert offset_y == 50  # 1050 - 1000
+
+    def test_bottom_boundary_fractional_offset_for_half_grid(self):
+        """Bottom boundary should preserve a half-grid offset when actual height is 0.5 grid short."""
+        cfg = Config()
+        one_grid_px = grid_to_pixels(1, cfg.dpi)
+        actual_inner_h_px = grid_to_pixels(11, cfg.dpi) - 0.5 * one_grid_px
+
+        pl = Placement(
+            photo_id=3,
+            path="/test/photo.jpg",
+            face_count=0,
+            outer=GridRect(10, 32, 16, 12),  # y2=44 (page bottom boundary)
+            inner=GridRect(11, 33, 18, 11),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=198,
+            occluded_area_est=0,
+            inner_w_px=1350,
+            inner_h_px=actual_inner_h_px,
+        )
+
+        offset_x, offset_y = compute_render_offset(
+            pl,
+            actual_inner_w_px=1350,
+            actual_inner_h_px=actual_inner_h_px,
+            page_w_grid=cfg.page_w_grid,
+            page_h_grid=cfg.page_h_grid,
+            dpi=cfg.dpi,
+        )
+
+        expected_offset_y = 0.5 * one_grid_px
+        assert offset_x == 0
+        assert offset_y == expected_offset_y
+        assert offset_y / one_grid_px == 0.5
 
     def test_corner_boundary_returns_both_offsets(self):
         """Photo at bottom-right corner should have both offsets."""

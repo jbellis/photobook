@@ -103,7 +103,13 @@ from typing import Any, Optional
 from tqdm import tqdm as _tqdm
 
 from photobook.photo import Photo
-from photobook.rect import GridRect, Rect, inches_to_grid, inches_to_grid_ceil
+from photobook.rect import (
+    GridRect,
+    Rect,
+    grid_to_pixels,
+    inches_to_grid,
+    inches_to_grid_ceil,
+)
 
 
 def tqdm(*args, **kwargs):
@@ -223,6 +229,89 @@ def _detect_faces_worker(
 
 def rect_intersects_or_touches(a: Rect, b: Rect) -> bool:
     return not (a.x2 < b.x or b.x2 < a.x or a.y2 < b.y or b.y2 < a.y)
+
+
+def _iter_rect_cells(rect: GridRect) -> set[tuple[int, int]]:
+    """Return all grid cells covered by a rectangle."""
+    return {
+        (x, y)
+        for y in range(rect.y, rect.y2)
+        for x in range(rect.x, rect.x2)
+    }
+
+
+def _covered_grid_cells_for_page(page: PageLayout, cfg: Config) -> set[tuple[int, int]]:
+    """Return covered grid cells in live area under the single area definition."""
+
+    live_rect = GridRect(
+        cfg.page_margin_grid,
+        cfg.page_margin_grid,
+        cfg.page_w_grid - 2 * cfg.page_margin_grid,
+        cfg.page_h_grid - 2 * cfg.page_margin_grid,
+    )
+
+    inner_cells: set[tuple[int, int]] = set()
+    for pl in page.placements:
+        inner = pl.inner.intersection(live_rect)
+        if inner is not None:
+            inner_cells.update(_iter_rect_cells(inner))
+
+    margin_by_photo: dict[int, set[tuple[int, int]]] = {}
+    for pl in page.placements:
+        outer = pl.outer.intersection(live_rect)
+        if outer is None:
+            continue
+
+        inner = pl.inner.intersection(live_rect)
+        margin_cells = _iter_rect_cells(outer)
+        if inner is not None:
+            margin_cells.difference_update(_iter_rect_cells(inner))
+        margin_by_photo[pl.photo_id] = margin_cells
+
+    margin_owner: dict[tuple[int, int], int] = {}
+    for photo_id, cells in margin_by_photo.items():
+        for cell in cells:
+            margin_owner[cell] = photo_id
+
+    visible_margin: set[tuple[int, int]] = set()
+    for photo_id, margin_cells in margin_by_photo.items():
+        for x, y in margin_cells:
+            if (
+                x == live_rect.x
+                or x == live_rect.x2 - 1
+                or y == live_rect.y
+                or y == live_rect.y2 - 1
+            ):
+                continue
+
+            touches_inner = any(
+                (x + dx, y + dy) in inner_cells
+                for dx, dy in (
+                    (1, 0),
+                    (-1, 0),
+                    (0, 1),
+                    (0, -1),
+                    (1, 1),
+                    (1, -1),
+                    (-1, 1),
+                    (-1, -1),
+                )
+            )
+            if not touches_inner:
+                continue
+
+            touches_other_margin = any(
+                margin_owner.get((x + dx, y + dy), photo_id) != photo_id
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            )
+            if touches_other_margin:
+                continue
+
+            visible_margin.add((x, y))
+
+    covered_cells = set(inner_cells)
+    covered_cells.update(visible_margin)
+    return covered_cells
 
 
 def natural_sort_key(s: str) -> list[Any]:
@@ -1185,10 +1274,9 @@ class CPSatPlacer:
 
 
 def calculate_page_coverage(
-    page: PageLayout, cfg: Config, use_outer: bool = False
+    page: PageLayout, cfg: Config
 ) -> float:
     """Calculate visible area / live area ratio for a page."""
-
     live_rect = GridRect(
         cfg.page_margin_grid,
         cfg.page_margin_grid,
@@ -1196,50 +1284,10 @@ def calculate_page_coverage(
         cfg.page_h_grid - 2 * cfg.page_margin_grid,
     )
     live_area = live_rect.w * live_rect.h
-
-    visible_rects: list[GridRect] = []
-    for pl in page.placements:
-        candidate = pl.outer if use_outer else pl.inner
-        visible = candidate.intersection(live_rect)
-        if visible is not None:
-            visible_rects.append(visible)
-
-    if not visible_rects:
+    if live_area <= 0:
         return 0.0
 
-    x_stops = sorted({x for r in visible_rects for x in (r.x, r.x2)})
-    if len(x_stops) < 2:
-        return 0.0
-
-    total_visible = 0
-    for i in range(len(x_stops) - 1):
-        x_left = x_stops[i]
-        x_right = x_stops[i + 1]
-        if x_left == x_right:
-            continue
-
-        y_segments: list[tuple[int, int]] = []
-        for r in visible_rects:
-            if r.x <= x_left < r.x2:
-                y_segments.append((r.y, r.y2))
-
-        if not y_segments:
-            continue
-
-        y_segments.sort()
-        merged_start, merged_end = y_segments[0]
-        y_covered = 0
-        for y_start, y_end in y_segments[1:]:
-            if y_start <= merged_end:
-                merged_end = max(merged_end, y_end)
-            else:
-                y_covered += merged_end - merged_start
-                merged_start = y_start
-                merged_end = y_end
-        y_covered += merged_end - merged_start
-        total_visible += (x_right - x_left) * y_covered
-
-    return total_visible / live_area if live_area > 0 else 0.0
+    return len(_covered_grid_cells_for_page(page, cfg)) / live_area
 
 
 def create_hero_page(photo: Photo, cfg: Config) -> PageLayout:
@@ -1738,7 +1786,7 @@ def reflow_pages_with_page_time(
             continue
 
         first_layout = first_pass[0]
-        first_cover = calculate_page_coverage(first_layout, cfg, use_outer=True)
+        first_cover = calculate_page_coverage(first_layout, cfg)
 
         if first_cover >= 1.0:
             refined.append(first_layout)
@@ -1773,7 +1821,7 @@ def reflow_pages_with_page_time(
             continue
 
         second_layout = second_pass[0]
-        if calculate_page_coverage(second_layout, cfg, use_outer=True) > first_cover:
+        if calculate_page_coverage(second_layout, cfg) > first_cover:
             refined.append(second_layout)
         else:
             refined.append(first_layout)
@@ -1849,12 +1897,12 @@ def build_day_groups(metas: list[Photo], target_group_size: int) -> list[list[Ph
 
 def compute_render_offset(
     placement: Placement,
-    actual_inner_w_px: int,
-    actual_inner_h_px: int,
+    actual_inner_w_px: float,
+    actual_inner_h_px: float,
     page_w_grid: int,
     page_h_grid: int,
     dpi: int,
-) -> tuple[int, int]:
+) -> tuple[float, float]:
     """Compute pixel offset to align photo edges at page boundaries.
 
     When a photo's grid-snapped bounding box is at the page boundary (right or bottom),
@@ -1873,6 +1921,8 @@ def compute_render_offset(
     Returns:
         (offset_x_px, offset_y_px): Pixel offsets to add to the render position.
         Positive values shift the photo right/down to align with page edges.
+        Offsets may be fractional when the actual image is not an integer number
+        of grid units.
     """
     from photobook.rect import grid_to_pixels
 
@@ -1918,12 +1968,14 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
 
         ox = grid_to_pixels(pl.outer.x, cfg.dpi) + edge_offset_x
         oy = grid_to_pixels(pl.outer.y, cfg.dpi) + edge_offset_y
+        ox_px = int(ox + 0.5)
+        oy_px = int(oy + 0.5)
         margin_px = grid_to_pixels(cfg.margin_grid, cfg.dpi)
         ow = iw_px + 2 * margin_px
         oh = ih_px + 2 * margin_px
 
-        box_y1, box_y2 = max(0, oy), min(Hpx, oy + oh)
-        box_x1, box_x2 = max(0, ox), min(Wpx, ox + ow)
+        box_y1, box_y2 = max(0, oy_px), min(Hpx, oy_px + oh)
+        box_x1, box_x2 = max(0, ox_px), min(Wpx, ox_px + ow)
         if box_y2 > box_y1 and box_x2 > box_x1:
             canvas[box_y1:box_y2, box_x1:box_x2] = 255
 
@@ -1940,13 +1992,15 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
 
         ix = grid_to_pixels(pl.inner.x, cfg.dpi) + edge_offset_x
         iy = grid_to_pixels(pl.inner.y, cfg.dpi) + edge_offset_y
+        ix_px = int(ix + 0.5)
+        iy_px = int(iy + 0.5)
 
-        y1, y2 = max(0, iy), min(Hpx, iy + ih_px)
-        x1, x2 = max(0, ix), min(Wpx, ix + iw_px)
+        y1, y2 = max(0, iy_px), min(Hpx, iy_px + ih_px)
+        x1, x2 = max(0, ix_px), min(Wpx, ix_px + iw_px)
         if y2 > y1 and x2 > x1:
-            src_y1 = y1 - iy
+            src_y1 = y1 - iy_px
             src_y2 = src_y1 + (y2 - y1)
-            src_x1 = x1 - ix
+            src_x1 = x1 - ix_px
             src_x2 = src_x1 + (x2 - x1)
             canvas[y1:y2, x1:x2] = img_resized_gpu[src_y1:src_y2, src_x1:src_x2]
 
@@ -1969,8 +2023,10 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
                 fy = grid_to_pixels(fr.y, cfg.dpi) + edge_offset_y
                 fw = grid_to_pixels(fr.w, cfg.dpi)
                 fh = grid_to_pixels(fr.h, cfg.dpi)
-                canvas[fy : fy + fh, fx : fx + fw] = (
-                    (canvas[fy : fy + fh, fx : fx + fw].astype(cp.uint16) * 6)
+                fx_px = int(fx + 0.5)
+                fy_px = int(fy + 0.5)
+                canvas[fy_px : fy_px + fh, fx_px : fx_px + fw] = (
+                    (canvas[fy_px : fy_px + fh, fx_px : fx_px + fw].astype(cp.uint16) * 6)
                     + (face_fill.astype(cp.uint16) * 4)
                 ) // 10
 
@@ -2038,7 +2094,8 @@ def render_gpu_jpg_pages(
 def render_ascii_debug(pages: list[PageLayout], cfg: Config) -> None:
     """Print an ASCII representation of each page's grid."""
     for idx, pg in enumerate(pages):
-        print(f"\n--- PAGE {idx:04d} ---")
+        page_coverage = calculate_page_coverage(pg, cfg)
+        print(f"\n--- PAGE {idx:04d} --- coverage={page_coverage:.3f}")
         m = cfg.off_page_margin_grid
         W, H = cfg.page_w_grid, cfg.page_h_grid
         pm = cfg.page_margin_grid
