@@ -1,6 +1,8 @@
 """Tests for layout planning functions in photobook/collage.py."""
 
 import datetime as dt
+from pathlib import Path
+
 import pytest
 import photobook.collage as collage
 
@@ -18,6 +20,10 @@ from photobook.collage import (
     _reflow_scale_factor,
     _scaled_page_photo,
     parse_args,
+    pages_from_json,
+    pages_to_json,
+    _resume_path_from_args,
+    load_pages_from_json,
     reflow_pages_with_page_time,
     plan_pages_for_photos,
 )
@@ -212,6 +218,75 @@ def test_parse_args_time_flags():
     args = parse_args(["/tmp", "--grouptime", "6.0", "--pagetime", "0.25"])
     assert args.group_time == 6.0
     assert args.page_time == 0.25
+
+
+def test_parse_args_resume_default_path_mode():
+    args = parse_args(["/tmp", "--resume"])
+    assert args.resume == ""
+
+
+def test_parse_args_resume_explicit_path():
+    args = parse_args(["/tmp", "--resume", "saved.json"])
+    assert args.resume == "saved.json"
+
+
+def test_resume_path_resolution_uses_out_dir_when_no_value():
+    out_dir = Path("/tmp/book")
+    assert _resume_path_from_args("", out_dir) == out_dir / "placements.json"
+    assert _resume_path_from_args(None, out_dir) is None
+    assert _resume_path_from_args("x.json", out_dir) == Path("x.json")
+
+
+def test_layout_json_roundtrip_reconstructs_placement_fields():
+    cfg = Config()
+    original = PageLayout(
+        placements=[
+            Placement(
+                photo_id=42,
+                path="/test/42.jpg",
+                face_count=2,
+                outer=GridRect(10, 8, 22, 18),
+                inner=GridRect(11, 9, 20, 16),
+                face_rects_page=[GridRect(14, 12, 3, 3)],
+                face_safe_rects_page=[GridRect(12, 10, 7, 7)],
+                inner_area=320,
+                occluded_area_est=17,
+                inner_w_px=1495,
+                inner_h_px=1200,
+                crop_x=15,
+                crop_y=30,
+                crop_w=1400,
+                crop_h=1120,
+            )
+        ]
+    )
+    data = pages_to_json([original], cfg)
+    rebuilt_pages = pages_from_json(data)
+    rebuilt = rebuilt_pages[0].placements[0]
+
+    assert rebuilt.photo_id == 42
+    assert rebuilt.path == "/test/42.jpg"
+    assert rebuilt.face_count == 2
+    assert rebuilt.outer == GridRect(10, 8, 22, 18)
+    assert rebuilt.inner == GridRect(11, 9, 20, 16)
+    assert rebuilt.face_rects_page == [GridRect(14, 12, 3, 3)]
+    assert rebuilt.face_safe_rects_page == [GridRect(12, 10, 7, 7)]
+    assert rebuilt.inner_area == 320
+    assert rebuilt.occluded_area_est == 17
+    assert rebuilt.inner_w_px == 1495
+    assert rebuilt.inner_h_px == 1200
+    assert rebuilt.crop_x == 15
+    assert rebuilt.crop_y == 30
+    assert rebuilt.crop_w == 1400
+    assert rebuilt.crop_h == 1120
+
+
+def test_resume_invalid_json_raises(tmp_path: Path):
+    cfg = Config()
+    p = tmp_path / "bad.json"
+    p.write_text("{not-json", "utf-8")
+    with pytest.raises(ValueError):
+        load_pages_from_json(p, cfg)
 
 
 def test_config_time_defaults():
@@ -489,6 +564,7 @@ class TestCoverageAndReflow:
             covered_ratio: float,
             debug: bool = False,
             page_no: int = 0,
+            reverse_scale: float | None = None,
         ) -> tuple[list[Photo], bool]:
             embiggen_calls["count"] += 1
             return photos_input, True

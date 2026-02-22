@@ -1837,11 +1837,20 @@ def _embiggen_photos_to_reverse(
     covered_ratio: float,
     debug: bool = False,
     page_no: int = 0,
+    reverse_scale: float | None = None,
 ) -> tuple[list[Photo], bool]:
     if covered_ratio <= 0.0 or covered_ratio >= 1.0:
         return photos, False
 
-    reverse_scale = _reflow_scale_factor(covered_ratio, cfg.overlap_max)
+    if reverse_scale is None:
+        reverse_scale = _reflow_scale_factor(covered_ratio, cfg.overlap_max)
+    if reverse_scale <= 1.0:
+        if debug:
+            print(
+                f"Page {page_no}: Reflow request {reverse_scale:.3f} "
+                "does not require growth"
+            )
+        return photos, False
     dpi_limited: list[str] = []
     max_scale_requested = reverse_scale
     scaled_count = 0
@@ -1867,7 +1876,8 @@ def _embiggen_photos_to_reverse(
     for photo in photos:
         max_allowed = _max_scale_to_keep_300_dpi(photo, cfg)
         scale_factor = min(reverse_scale, max_allowed)
-        embiggened.append(_scaled_page_photo(photo, cfg, scale_factor))
+        scaled = _scaled_page_photo(photo, cfg, scale_factor)
+        embiggened.append(scaled)
         reason = "coverage"
         if max_allowed < max_scale_requested:
             reason = "dpi-cap"
@@ -1877,13 +1887,18 @@ def _embiggen_photos_to_reverse(
                     f"{photo.id} ({Path(photo.path).name})"
                 )
 
-        if debug and scale_factor != 1.0:
+        changed = (
+            scaled.inner_w_px != photo.inner_w_px
+            or scaled.inner_h_px != photo.inner_h_px
+        )
+
+        if debug and (scale_factor != 1.0 or changed):
             print(
                 f"Page {page_no}: "
                 f"      photo {photo.id}: requested={max_scale_requested:.3f}, "
                 f"cap={max_allowed:.3f}, applied={scale_factor:.3f}, {reason}"
             )
-        if scale_factor > 1.0:
+        if changed:
             scaled_count += 1
             did_change = True
 
@@ -1924,7 +1939,7 @@ def reflow_pages_with_page_time(
     pages: list[PageLayout],
     photo_lookup: dict[int, Photo],
     cfg: Config,
-    reflow_terminal: bool = True,
+    reflow_terminal: bool,
 ) -> list[PageLayout]:
     """Run a second pass to re-solve each page individually with page_time budget."""
     if not pages or cfg.page_time <= 0:
@@ -1977,55 +1992,71 @@ def reflow_pages_with_page_time(
             refined.append(first_layout)
             continue
 
-        second_photos, did_scale = _embiggen_photos_to_reverse(
-            page_photos,
-            cfg,
-            first_cover,
-            debug=cfg.debug_ascii,
-            page_no=page_num,
-        )
-        if cfg.debug_ascii and not did_scale:
-            print(
-                f"Reflow page {page_num}: iter2_not_run: no effective requested scale (>1.0) from reverse step"
-            )
-            refined.append(first_layout)
-            continue
-
+        reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
+        fixed_cover_for_reflow = first_cover
         if cfg.debug_ascii:
-            any_size_changed = any(
-                sp.inner_w_px != p.inner_w_px or sp.inner_h_px != p.inner_h_px
-                for p, sp in zip(page_photos, second_photos)
-            )
-            if not any_size_changed:
-                print(
-                    f"Reflow page {page_num}: iter2_not_run: no pixel-size growth after reverse+grid quantization"
-                )
-                refined.append(first_layout)
-                continue
-
-        second_pass = _solve_single_page_with_budget(second_photos, cfg)
-        if not second_pass:
-            if cfg.debug_ascii:
-                print(f"Reflow page {page_num}: iter2_not_run: second SAT solve failed")
-            refined.append(first_layout)
-            continue
-
-        second_layout = second_pass[0]
-        second_cover = calculate_page_coverage(second_layout, cfg)
-        if cfg.debug_ascii:
-            second_delta = second_cover - first_cover
             print(
-                f"Reflow page {page_num}: iter2_solve={second_cover:.3f} "
-                f"(Δ{second_delta:+.3f} / {second_delta * live_area:+.2f} sq in)"
+                f"Page {page_num}: reflow_iter loop start: "
+                f"fixed reverse_scale={reverse_scale:.3f}, "
+                f"start_coverage={first_cover:.3f}"
             )
-        if second_cover > first_cover:
-            refined.append(second_layout)
-        else:
+
+        best_cover = first_cover
+        best_layout = first_layout
+        best_photos = page_photos
+        iteration = 0
+
+        while True:
+            iteration += 1
             if cfg.debug_ascii:
                 print(
-                    f"Reflow page {page_num}: iter2_rejected: no coverage improvement (iter2_iter1={second_cover - first_cover:+.3f})"
+                    f"Page {page_num}: iter {iteration}: incoming_coverage={best_cover:.3f}"
                 )
-            refined.append(first_layout)
+
+            second_photos, did_scale = _embiggen_photos_to_reverse(
+                best_photos,
+                cfg,
+                fixed_cover_for_reflow,
+                debug=cfg.debug_ascii,
+                page_no=page_num,
+                reverse_scale=reverse_scale,
+            )
+            if not did_scale:
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: iter {iteration}: stopping (no effective reverse scale)"
+                    )
+                break
+
+            second_pass = _solve_single_page_with_budget(second_photos, cfg)
+            if not second_pass:
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: iter {iteration}: stopping (SAT solve failed)"
+                    )
+                break
+
+            second_layout = second_pass[0]
+            second_cover = calculate_page_coverage(second_layout, cfg)
+            if cfg.debug_ascii:
+                second_delta = second_cover - best_cover
+                print(
+                    f"Page {page_num}: iter {iteration}: solve={second_cover:.3f} "
+                    f"(Δ{second_delta:+.3f} / {second_delta * live_area:+.2f} sq in)"
+                )
+
+            if second_cover <= best_cover:
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: iter {iteration}: stopping (no improvement)"
+                    )
+                break
+
+            best_cover = second_cover
+            best_layout = second_layout
+            best_photos = second_photos
+
+        refined.append(best_layout)
 
     if not reflow_terminal and pages:
         refined.append(pages[-1])
@@ -2379,26 +2410,6 @@ def render_pdf(pages: list[PageLayout], cfg: Config, out_pdf: Path) -> None:
 
 
 def layout_to_json(group_layouts: list[GroupLayout], cfg: Config) -> dict[str, Any]:
-    from photobook.rect import GRID_INCHES, grid_to_inches
-
-    def rect_grid(r: GridRect) -> dict[str, int]:
-        """Return grid coordinates as integers."""
-        return {
-            "x": r.x,
-            "y": r.y,
-            "w": r.w,
-            "h": r.h,
-        }
-
-    def rect_inches(r: GridRect) -> dict[str, float]:
-        """Return coordinates converted to inches."""
-        return {
-            "x": grid_to_inches(r.x),
-            "y": grid_to_inches(r.y),
-            "w": grid_to_inches(r.w),
-            "h": grid_to_inches(r.h),
-        }
-
     pages = []
     group_boundaries = []
     current_page_idx = -1
@@ -2409,6 +2420,35 @@ def layout_to_json(group_layouts: list[GroupLayout], cfg: Config) -> dict[str, A
         if group.pages:
             group_boundaries.append(current_page_idx)
 
+    return pages_to_json(pages, cfg, group_boundaries=group_boundaries)
+
+
+def pages_to_json(
+    pages: list[PageLayout],
+    cfg: Config,
+    group_boundaries: Optional[list[int]] = None,
+) -> dict[str, Any]:
+    from photobook.rect import GRID_INCHES, grid_to_inches
+
+    def rect_grid(r: GridRect) -> dict[str, int]:
+        return {
+            "x": r.x,
+            "y": r.y,
+            "w": r.w,
+            "h": r.h,
+        }
+
+    def rect_inches(r: GridRect) -> dict[str, float]:
+        return {
+            "x": grid_to_inches(r.x),
+            "y": grid_to_inches(r.y),
+            "w": grid_to_inches(r.w),
+            "h": grid_to_inches(r.h),
+        }
+
+    if group_boundaries is None:
+        group_boundaries = []
+
     return {
         "grid_inches": GRID_INCHES,
         "page_w_in": cfg.page_w_in,
@@ -2418,6 +2458,8 @@ def layout_to_json(group_layouts: list[GroupLayout], cfg: Config) -> dict[str, A
         "dpi": cfg.dpi,
         "margin_in": cfg.margin_in,
         "margin_grid": cfg.margin_grid,
+        "page_margin_in": cfg.page_margin_in,
+        "page_margin_grid": cfg.page_margin_grid,
         "face_safe_in": cfg.face_safe_in,
         "overlap_max": cfg.overlap_max,
         "scale": cfg.scale,
@@ -2428,6 +2470,7 @@ def layout_to_json(group_layouts: list[GroupLayout], cfg: Config) -> dict[str, A
                     {
                         "photo_id": pl.photo_id,
                         "path": pl.path,
+                        "face_count": pl.face_count,
                         "outer_grid": rect_grid(pl.outer),
                         "inner_grid": rect_grid(pl.inner),
                         "outer_in": rect_inches(pl.outer),
@@ -2435,6 +2478,16 @@ def layout_to_json(group_layouts: list[GroupLayout], cfg: Config) -> dict[str, A
                         "inner_px": {"w": pl.inner_w_px, "h": pl.inner_h_px},
                         "faces_grid": [rect_grid(fr) for fr in pl.face_rects_page],
                         "faces_in": [rect_inches(fr) for fr in pl.face_rects_page],
+                        "face_safe_grid": [rect_grid(fr) for fr in pl.face_safe_rects_page],
+                        "face_safe_in": [rect_inches(fr) for fr in pl.face_safe_rects_page],
+                        "inner_area": pl.inner_area,
+                        "occluded_area_est": pl.occluded_area_est,
+                        "crop": {
+                            "x": pl.crop_x,
+                            "y": pl.crop_y,
+                            "w": pl.crop_w,
+                            "h": pl.crop_h,
+                        },
                     }
                     for pl in pg.placements
                 ]
@@ -2442,6 +2495,91 @@ def layout_to_json(group_layouts: list[GroupLayout], cfg: Config) -> dict[str, A
             for pg in pages
         ],
     }
+
+
+def _grid_rect_from_json(obj: dict[str, Any]) -> GridRect:
+    return GridRect(int(obj["x"]), int(obj["y"]), int(obj["w"]), int(obj["h"]))
+
+
+def _placement_from_json(obj: dict[str, Any]) -> Placement:
+    crop = obj["crop"]
+    inner_px = obj["inner_px"]
+    return Placement(
+        photo_id=int(obj["photo_id"]),
+        path=str(obj["path"]),
+        face_count=int(obj["face_count"]),
+        outer=_grid_rect_from_json(obj["outer_grid"]),
+        inner=_grid_rect_from_json(obj["inner_grid"]),
+        face_rects_page=[_grid_rect_from_json(fr) for fr in obj["faces_grid"]],
+        face_safe_rects_page=[_grid_rect_from_json(fr) for fr in obj["face_safe_grid"]],
+        inner_area=int(obj["inner_area"]),
+        occluded_area_est=int(obj["occluded_area_est"]),
+        inner_w_px=int(inner_px["w"]),
+        inner_h_px=int(inner_px["h"]),
+        crop_x=int(crop["x"]),
+        crop_y=int(crop["y"]),
+        crop_w=int(crop["w"]),
+        crop_h=int(crop["h"]),
+    )
+
+
+def pages_from_json(data: dict[str, Any]) -> list[PageLayout]:
+    pages_data = data["pages"]
+    pages: list[PageLayout] = []
+    for page in pages_data:
+        placements = [_placement_from_json(pl) for pl in page["placements"]]
+        pages.append(PageLayout(placements=placements))
+    return pages
+
+
+def _resume_path_from_args(resume_arg: Optional[str], out_dir: Path) -> Optional[Path]:
+    if resume_arg is None:
+        return None
+    if resume_arg == "":
+        return out_dir / "placements.json"
+    return Path(resume_arg)
+
+
+def _apply_layout_metadata_to_config(cfg: Config, data: dict[str, Any]) -> None:
+    if "page_w_in" in data:
+        cfg.page_w_in = float(data["page_w_in"])
+    if "page_h_in" in data:
+        cfg.page_h_in = float(data["page_h_in"])
+    if "dpi" in data:
+        cfg.dpi = int(data["dpi"])
+    if "margin_in" in data:
+        cfg.margin_in = float(data["margin_in"])
+    if "face_safe_in" in data:
+        cfg.face_safe_in = float(data["face_safe_in"])
+    if "overlap_max" in data:
+        cfg.overlap_max = float(data["overlap_max"])
+    if "scale" in data:
+        cfg.scale = float(data["scale"])
+    if "page_margin_in" in data:
+        cfg.page_margin_in = float(data["page_margin_in"])
+    elif "page_margin_grid" in data:
+        cfg.page_margin_in = int(data["page_margin_grid"]) * cfg.grid_in
+
+
+def load_pages_from_json(path: Path, cfg: Config) -> list[PageLayout]:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError as e:
+        raise ValueError(f"Resume placements file not found: {path}") from e
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid JSON in resume placements file: {path}: {e}") from e
+    _apply_layout_metadata_to_config(cfg, data)
+    try:
+        return pages_from_json(data)
+    except KeyError as e:
+        raise ValueError(f"Resume placements file missing required key {e!s}: {path}") from e
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"Invalid placements payload in {path}: {e}") from e
+
+
+def write_pages_json(path: Path, pages: list[PageLayout], cfg: Config) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(pages_to_json(pages, cfg), indent=2), "utf-8")
 
 
 # --------------------------- CLI ---------------------------
@@ -2576,6 +2714,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--layout-json", type=str, default=None, help="Write layout JSON to this path"
     )
+    p.add_argument(
+        "--resume",
+        nargs="?",
+        const="",
+        default=None,
+        help="Resume from placements JSON. If provided without a path, uses <out>/placements.json.",
+    )
 
     p.add_argument(
         "--print-requirements",
@@ -2638,270 +2783,290 @@ def main(argv: list[str]) -> int:
             )
             return 1
 
-    input_dir = Path(args.input_dir)
-    if not input_dir.exists():
-        print(f"Input directory does not exist: {input_dir}", file=sys.stderr)
-        return 2
-
-    paths = discover_images(input_dir)
-    if not paths:
-        print("No supported images found.", file=sys.stderr)
-        return 1
-
-    # Project-specific cache based on the absolute input directory path
     cfg.debug_ascii = args.debug
     cfg.render = args.render
-
-    # Create a readable key by replacing filesystem-unfriendly chars with underscores
-    abs_input = str(input_dir.resolve())
-    project_key = "".join([c if c.isalnum() else "_" for c in abs_input]).strip("_")
-    cache_base = Path("~/.cache/photobook").expanduser() / project_key
-    cache_base.mkdir(parents=True, exist_ok=True)
-
-    meta_cache_path = cache_base / "meta.json"
-    cv_cache_path = Path("~/.cache/photobook/faces.json").expanduser()
-
-    meta_cache, meta_mtime = load_cache(meta_cache_path)
-    cv_cache, cv_mtime = load_cache(cv_cache_path)
-
-    metas = Photo.read_photos(
-        paths, max_workers=int(args.threads), cache=meta_cache, cache_mtime=meta_mtime
-    )
-
-    # Face detection (and also determine oriented sizes)
-    if args.faces == "insightface":
-        records = cv_cache.setdefault("records", {})
-        cached = 0
-        uncached_jobs: list[tuple[int, str]] = []
-        for idx, m in enumerate(metas):
-            p = Path(m.path)
-            st = p.stat()
-            key = _face_cache_key(m.path)
-            rec = records.get(key)
-            if rec and st.st_mtime <= cv_mtime and "faces" in rec:
-                m.w_px = int(rec.get("w", 0))
-                m.h_px = int(rec.get("h", 0))
-                m.face_boxes_px = [tuple(map(float, bb)) for bb in rec.get("faces", [])]
-                cached += 1
-                continue
-            uncached_jobs.append((idx, m.path))
-
-        det_size_valid = (int(args.det_size) // 32) * 32
-        det_thresh = float(args.det_thresh)
-
-        with _tqdm(total=len(metas), desc="Faces: detect", unit="img") as pbar:
-            if cached:
-                pbar.update(cached)
-
-            if uncached_jobs:
-                if not args.gpus:
-                    print(
-                        "Error: Face detection requires --gpus for uncached files. "
-                        "Provide a GPU list like --gpus 0 or --gpus 0,0,1.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                try:
-                    gpu_ids = _parse_gpu_cdl(args.gpus)
-                except ValueError as e:
-                    print(f"Error: {e}", file=sys.stderr)
-                    return 1
-                shards: list[list[tuple[int, str]]] = [[] for _ in gpu_ids]
-                for job in uncached_jobs:
-                    filename = Path(job[1]).name
-                    shard_idx = (
-                        int(hashlib.sha1(filename.encode("utf-8")).hexdigest(), 16)
-                        % len(shards)
-                    )
-                    shards[shard_idx].append(job)
-
-                with concurrent.futures.ProcessPoolExecutor(
-                    max_workers=len(gpu_ids),
-                    mp_context=mp.get_context("spawn"),
-                ) as ex:
-                    futures = [
-                        ex.submit(
-                            _detect_faces_worker, shard, gpu_id, det_size_valid, det_thresh
-                        )
-                        for shard, gpu_id in zip(shards, gpu_ids)
-                        if shard
-                    ]
-                    for fut in concurrent.futures.as_completed(futures):
-                        for idx, w_px, h_px, bbs in fut.result():
-                            m = metas[idx]
-                            m.w_px = w_px
-                            m.h_px = h_px
-                            m.face_boxes_px = bbs
-                            records[_face_cache_key(m.path)] = {
-                                "w": w_px,
-                                "h": h_px,
-                                "faces": [list(bb) for bb in bbs],
-                            }
-                            pbar.update(1)
-    else:
-        from PIL import Image, ImageOps
-
-        for m in tqdm(metas, desc="Sizes: read", unit="img"):
-            with Image.open(m.path) as im0:
-                m.w_px, m.h_px = ImageOps.exif_transpose(im0).size
-            m.face_boxes_px = []
-
-    save_cache(meta_cache_path, meta_cache)
-    save_cache(cv_cache_path, cv_cache)
-
-    for m in metas:
-        m.populate_sizes(cfg)
-
-    # Keep processing order deterministic before grouping/hero extraction.
-    metas = _sort_photos(metas)
-
-    # Extract hero photos (5+ faces with sufficient resolution for large display)
-    hero_threshold_in = 8.0  # same as 3+ face threshold
-    heroes: list[Photo] = []
-    regular_metas_set = []
-
-    for m in metas:
-        short_px = min(m.w_px, m.h_px)
-        if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
-            heroes.append(m)
-        else:
-            regular_metas_set.append(m)
-
-    groups = build_day_groups(regular_metas_set, target_group_size=int(args.groupsize))
+    resume_path = _resume_path_from_args(args.resume, out_dir)
+    group_layouts: list[GroupLayout] = []
     insert_hero_pages = True
+    progressive_jpg = cfg.render and args.format == "jpg"
 
-    # Optional group filtering
-    if args.groups:
-        requested_indices = {int(x.strip()) for x in args.groups.split(",")}
-        groups = [g for i, g in enumerate(groups) if i in requested_indices]
+    if resume_path is not None:
+        try:
+            pages = load_pages_from_json(resume_path, cfg)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        progressive_jpg = False
+        print(
+            f"Resumed placements: {resume_path} "
+            f"(pages={len(pages)}, photos={sum(len(pg.placements) for pg in pages)})",
+            file=sys.stderr,
+        )
         insert_hero_pages = False
-        if not groups:
+    else:
+        input_dir = Path(args.input_dir)
+        if not input_dir.exists():
+            print(f"Input directory does not exist: {input_dir}", file=sys.stderr)
+            return 2
+
+        paths = discover_images(input_dir)
+        if not paths:
+            print("No supported images found.", file=sys.stderr)
+            return 1
+
+        # Create a readable key by replacing filesystem-unfriendly chars with underscores
+        abs_input = str(input_dir.resolve())
+        project_key = "".join([c if c.isalnum() else "_" for c in abs_input]).strip("_")
+        cache_base = Path("~/.cache/photobook").expanduser() / project_key
+        cache_base.mkdir(parents=True, exist_ok=True)
+
+        meta_cache_path = cache_base / "meta.json"
+        cv_cache_path = Path("~/.cache/photobook/faces.json").expanduser()
+
+        meta_cache, meta_mtime = load_cache(meta_cache_path)
+        cv_cache, cv_mtime = load_cache(cv_cache_path)
+
+        metas = Photo.read_photos(
+            paths, max_workers=int(args.threads), cache=meta_cache, cache_mtime=meta_mtime
+        )
+
+        # Face detection (and also determine oriented sizes)
+        if args.faces == "insightface":
+            records = cv_cache.setdefault("records", {})
+            cached = 0
+            uncached_jobs: list[tuple[int, str]] = []
+            for idx, m in enumerate(metas):
+                p = Path(m.path)
+                st = p.stat()
+                key = _face_cache_key(m.path)
+                rec = records.get(key)
+                if rec and st.st_mtime <= cv_mtime and "faces" in rec:
+                    m.w_px = int(rec.get("w", 0))
+                    m.h_px = int(rec.get("h", 0))
+                    m.face_boxes_px = [tuple(map(float, bb)) for bb in rec.get("faces", [])]
+                    cached += 1
+                    continue
+                uncached_jobs.append((idx, m.path))
+
+            det_size_valid = (int(args.det_size) // 32) * 32
+            det_thresh = float(args.det_thresh)
+
+            with _tqdm(total=len(metas), desc="Faces: detect", unit="img") as pbar:
+                if cached:
+                    pbar.update(cached)
+
+                if uncached_jobs:
+                    if not args.gpus:
+                        print(
+                            "Error: Face detection requires --gpus for uncached files. "
+                            "Provide a GPU list like --gpus 0 or --gpus 0,0,1.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    try:
+                        gpu_ids = _parse_gpu_cdl(args.gpus)
+                    except ValueError as e:
+                        print(f"Error: {e}", file=sys.stderr)
+                        return 1
+                    shards: list[list[tuple[int, str]]] = [[] for _ in gpu_ids]
+                    for job in uncached_jobs:
+                        filename = Path(job[1]).name
+                        shard_idx = (
+                            int(hashlib.sha1(filename.encode("utf-8")).hexdigest(), 16)
+                            % len(shards)
+                        )
+                        shards[shard_idx].append(job)
+
+                    with concurrent.futures.ProcessPoolExecutor(
+                        max_workers=len(gpu_ids),
+                        mp_context=mp.get_context("spawn"),
+                    ) as ex:
+                        futures = [
+                            ex.submit(
+                                _detect_faces_worker, shard, gpu_id, det_size_valid, det_thresh
+                            )
+                            for shard, gpu_id in zip(shards, gpu_ids)
+                            if shard
+                        ]
+                        for fut in concurrent.futures.as_completed(futures):
+                            for idx, w_px, h_px, bbs in fut.result():
+                                m = metas[idx]
+                                m.w_px = w_px
+                                m.h_px = h_px
+                                m.face_boxes_px = bbs
+                                records[_face_cache_key(m.path)] = {
+                                    "w": w_px,
+                                    "h": h_px,
+                                    "faces": [list(bb) for bb in bbs],
+                                }
+                                pbar.update(1)
+        else:
+            from PIL import Image, ImageOps
+
+            for m in tqdm(metas, desc="Sizes: read", unit="img"):
+                with Image.open(m.path) as im0:
+                    m.w_px, m.h_px = ImageOps.exif_transpose(im0).size
+                m.face_boxes_px = []
+
+        save_cache(meta_cache_path, meta_cache)
+        save_cache(cv_cache_path, cv_cache)
+
+        for m in metas:
+            m.populate_sizes(cfg)
+
+        # Keep processing order deterministic before grouping/hero extraction.
+        metas = _sort_photos(metas)
+
+        # Extract hero photos (5+ faces with sufficient resolution for large display)
+        hero_threshold_in = 8.0  # same as 3+ face threshold
+        heroes: list[Photo] = []
+        regular_metas_set = []
+
+        for m in metas:
+            short_px = min(m.w_px, m.h_px)
+            if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
+                heroes.append(m)
+            else:
+                regular_metas_set.append(m)
+
+        groups = build_day_groups(regular_metas_set, target_group_size=int(args.groupsize))
+        insert_hero_pages = True
+
+        # Optional group filtering
+        if args.groups:
+            requested_indices = {int(x.strip()) for x in args.groups.split(",")}
+            groups = [g for i, g in enumerate(groups) if i in requested_indices]
+            insert_hero_pages = False
+            if not groups:
+                print(
+                    f"Error: No groups matched the filter: {args.groups}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Filtering to groups: {sorted(requested_indices)}", file=sys.stderr)
+
+        if heroes:
             print(
-                f"Error: No groups matched the filter: {args.groups}",
+                f"Hero photos extracted from sorted photos: {len(heroes)} (will get dedicated pages)",
                 file=sys.stderr,
             )
+
+        # Map photo IDs back to Photo objects for reconstruction during carry-forward
+        # Keep regular photos plus heroes available for mapping during carry-forward.
+        metas = regular_metas_set
+        carried_photos: list[Photo] = []
+        progressive_jpg_next_index = 0
+        progressive_jpg_dir = out_dir / "quick_jpg"
+
+        # Map photo IDs back to Photo objects for reconstruction during carry-forward
+        photo_map = {m.id: m for m in metas}
+
+        for i, group in enumerate(tqdm(groups, desc="Plan groups", unit="group")):
+            # Prepend carried-forward photos to the current group
+            current_photos = carried_photos + group
+            pinned_photo_ids = {p.id for p in carried_photos}
+            carried_photos = []
+
+            pages = plan_pages_for_photos(
+                current_photos,
+                cfg,
+                seed=int(args.seed) + i * 101,
+                pinned_photo_ids=pinned_photo_ids,
+            )
+            is_last_group = i == len(groups) - 1
+            pages = reflow_pages_with_page_time(
+                pages, photo_map, cfg, reflow_terminal=not is_last_group
+            )
+
+            # Carry-forward logic: Always carry the terminal page forward to the next group
+            # because the max-min objective only optimizes N-1 pages.
+            if pages and not is_last_group:
+                terminal_page = pages[-1]
+                if terminal_page.placements:
+                    # Extract photos from the terminal page
+                    removed_ids = [pl.photo_id for pl in terminal_page.placements]
+                    # Carry them forward (maintaining chronological order)
+                    carried_photos = [photo_map[pid] for pid in sorted(removed_ids)]
+                    # Remove the terminal page from this group
+                    pages = pages[:-1]
+
+            group_layouts.append(GroupLayout(pages=pages))
+            print(
+                f"Group {i + 1}/{len(groups)} complete: "
+                f"{len(current_photos)} photos -> {len(pages)} page(s)",
+                file=sys.stderr,
+            )
+            if progressive_jpg and pages:
+                render_gpu_jpg_pages(
+                    pages,
+                    cfg,
+                    progressive_jpg_dir,
+                    start_index=progressive_jpg_next_index,
+                )
+                progressive_jpg_next_index += len(pages)
+
+        # If the very last group still has carried photos (should be rare/impossible
+        # based on logic but handled for safety), we must plan them.
+        if carried_photos:
+            last_pages = plan_pages_for_photos(
+                carried_photos,
+                cfg,
+                seed=int(args.seed) + 999,
+                pinned_photo_ids={p.id for p in carried_photos},
+            )
+            last_pages = reflow_pages_with_page_time(
+                last_pages, photo_map, cfg, reflow_terminal=True
+            )
+            group_layouts.append(GroupLayout(pages=last_pages))
+            if progressive_jpg and last_pages:
+                render_gpu_jpg_pages(
+                    last_pages,
+                    cfg,
+                    progressive_jpg_dir,
+                    start_index=progressive_jpg_next_index,
+                )
+                progressive_jpg_next_index += len(last_pages)
+        if not group_layouts:
+            print("No pages produced.", file=sys.stderr)
             return 1
-        print(f"Filtering to groups: {sorted(requested_indices)}", file=sys.stderr)
 
-    if heroes:
-        print(
-            f"Hero photos extracted from sorted photos: {len(heroes)} (will get dedicated pages)",
-            file=sys.stderr,
-        )
+        pages = []
+        for gl in group_layouts:
+            pages.extend(gl.pages)
 
-    # Map photo IDs back to Photo objects for reconstruction during carry-forward
-    # Keep regular photos plus heroes available for mapping during carry-forward.
-    metas = regular_metas_set
-    group_layouts: list[GroupLayout] = []
-    carried_photos: list[Photo] = []
-    progressive_jpg = cfg.render and args.format == "jpg"
-    progressive_jpg_next_index = 0
-    progressive_jpg_dir = out_dir / "quick_jpg"
+        # Insert hero pages at optimal chronological positions
+        if heroes and insert_hero_pages:
+            # Build photo lookup for date comparison (includes both regular and hero photos)
+            all_photo_map = {p.id: p for p in regular_metas_set + heroes}
 
-    # Map photo IDs back to Photo objects for reconstruction during carry-forward
-    photo_map = {m.id: m for m in metas}
+            # Create hero pages and sort by capture_dt (process in reverse to preserve indices)
+            hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
+            hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
 
-    for i, group in enumerate(tqdm(groups, desc="Plan groups", unit="group")):
-        # Prepend carried-forward photos to the current group
-        current_photos = carried_photos + group
-        pinned_photo_ids = {p.id for p in carried_photos}
-        carried_photos = []
+            for hero_photo, hero_page in hero_pages:
+                pos = find_optimal_insertion(hero_photo, pages, all_photo_map)
+                pages.insert(pos, hero_page)
 
-        pages = plan_pages_for_photos(
-            current_photos,
-            cfg,
-            seed=int(args.seed) + i * 101,
-            pinned_photo_ids=pinned_photo_ids,
-        )
-        is_last_group = i == len(groups) - 1
-        pages = reflow_pages_with_page_time(
-            pages, photo_map, cfg, reflow_terminal=not is_last_group
-        )
-
-        # Carry-forward logic: Always carry the terminal page forward to the next group
-        # because the max-min objective only optimizes N-1 pages.
-        if pages and not is_last_group:
-            terminal_page = pages[-1]
-            if terminal_page.placements:
-                # Extract photos from the terminal page
-                removed_ids = [pl.photo_id for pl in terminal_page.placements]
-                # Carry them forward (maintaining chronological order)
-                carried_photos = [photo_map[pid] for pid in sorted(removed_ids)]
-                # Remove the terminal page from this group
-                pages = pages[:-1]
-
-        group_layouts.append(GroupLayout(pages=pages))
-        print(
-            f"Group {i + 1}/{len(groups)} complete: "
-            f"{len(current_photos)} photos -> {len(pages)} page(s)",
-            file=sys.stderr,
-        )
-        if progressive_jpg and pages:
-            render_gpu_jpg_pages(
-                pages,
-                cfg,
-                progressive_jpg_dir,
-                start_index=progressive_jpg_next_index,
+            print(
+                f"Inserted {len(heroes)} hero pages at optimal positions",
+                file=sys.stderr,
             )
-            progressive_jpg_next_index += len(pages)
-
-    # If the very last group still has carried photos (should be rare/impossible
-    # based on logic but handled for safety), we must plan them.
-    if carried_photos:
-        last_pages = plan_pages_for_photos(
-            carried_photos,
-            cfg,
-            seed=int(args.seed) + 999,
-            pinned_photo_ids={p.id for p in carried_photos},
-        )
-        last_pages = reflow_pages_with_page_time(last_pages, photo_map, cfg)
-        group_layouts.append(GroupLayout(pages=last_pages))
-        if progressive_jpg and last_pages:
-            render_gpu_jpg_pages(
-                last_pages,
-                cfg,
-                progressive_jpg_dir,
-                start_index=progressive_jpg_next_index,
-            )
-            progressive_jpg_next_index += len(last_pages)
-    if not group_layouts:
-        print("No pages produced.", file=sys.stderr)
-        return 1
-
-    pages = []
-    for gl in group_layouts:
-        pages.extend(gl.pages)
-
-    # Insert hero pages at optimal chronological positions
-    if heroes and insert_hero_pages:
-        # Build photo lookup for date comparison (includes both regular and hero photos)
-        all_photo_map = {p.id: p for p in regular_metas_set + heroes}
-
-        # Create hero pages and sort by capture_dt (process in reverse to preserve indices)
-        hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
-        hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
-
-        for hero_photo, hero_page in hero_pages:
-            pos = find_optimal_insertion(hero_photo, pages, all_photo_map)
-            pages.insert(pos, hero_page)
-
-        print(
-            f"Inserted {len(heroes)} hero pages at optimal positions",
-            file=sys.stderr,
-        )
 
     all_placements = [pl for pg in pages for pl in pg.placements]
-    total_photos = len(regular_metas_set) + (len(heroes) if insert_hero_pages else 0)
+    total_photos = len(all_placements)
     print(
         f"Layout summary: Pages={len(pages)}, Photos={len(all_placements)}/{total_photos}",
         file=sys.stderr,
     )
 
+    placements_path = out_dir / "placements.json"
+    write_pages_json(placements_path, pages, cfg)
+    print(f"Wrote placements: {placements_path}", file=sys.stderr)
+
     # Optional layout JSON
     if args.layout_json:
-        Path(args.layout_json).write_text(
-            json.dumps(layout_to_json(group_layouts, cfg), indent=2), "utf-8"
-        )
+        payload = layout_to_json(group_layouts, cfg) if group_layouts else pages_to_json(pages, cfg)
+        Path(args.layout_json).write_text(json.dumps(payload, indent=2), "utf-8")
 
     # Render
     if cfg.debug_ascii:
