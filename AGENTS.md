@@ -1,7 +1,7 @@
 # Running the program
 
 ```
-uv run photobook/collage.py --groups 1 --debug /mnt/d/Pictures/Books/2000-2005/
+uv run photobook/collage.py --debug /mnt/d/Pictures/2000-2005/
 ```
 
 You'll get ascii output that you can inspect to see how the page renders went.

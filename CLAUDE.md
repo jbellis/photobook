@@ -60,4 +60,4 @@ Use --code when you know what files to changes, --lutz when you don't.
 
 # The project
 
-Test suite is currently broken. Test manually with `uv run photobook/collage.py --groups 1 /mnt/d/Pictures/Books/2000-2005/`.
+Test suite is currently broken. Test manually with `uv run photobook/collage.py /mnt/d/Pictures/Books/2000-2005/`.

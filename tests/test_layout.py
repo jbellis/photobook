@@ -13,7 +13,9 @@ from photobook.collage import (
     Config,
     calculate_page_coverage,
     _covered_grid_cells_for_page,
+    _build_incremental_day_chunks,
     _embiggen_photos_to_reverse,
+    _solve_single_page_pool,
     Placement,
     PageLayout,
     _quantize_scale_to_grid_units,
@@ -207,16 +209,88 @@ class TestPlanPagesForPhotos:
 
         assert placed_ids == {0, 1, 2}
 
+    def test_chronological_then_natural_filename_sort_is_preserved(self):
+        cfg = Config()
+        capture_dt = dt.datetime(2024, 1, 1, 12, 0, 0)
+
+        p10 = make_test_photo(10, outer_w_grid=8, outer_h_grid=8, capture_dt=capture_dt)
+        p2 = make_test_photo(2, outer_w_grid=8, outer_h_grid=8, capture_dt=capture_dt)
+        p1 = make_test_photo(1, outer_w_grid=8, outer_h_grid=8, capture_dt=capture_dt)
+
+        p10.path = "/test/img10.jpg"
+        p2.path = "/test/img2.jpg"
+        p1.path = "/test/img1.jpg"
+
+        pages = plan_pages_for_photos([p10, p2, p1], cfg, seed=42)
+        placed_ids = [pl.photo_id for page in pages for pl in page.placements]
+
+        assert placed_ids == [1, 2, 10]
+
+
+def test_build_incremental_day_chunks_caps_add_step_to_ten():
+    day0 = dt.datetime(2024, 1, 1, 12, 0, 0)
+    day1 = dt.datetime(2024, 1, 2, 12, 0, 0)
+    photos = [
+        make_test_photo(i, capture_dt=day0 + dt.timedelta(seconds=i)) for i in range(25)
+    ] + [
+        make_test_photo(100 + i, capture_dt=day1 + dt.timedelta(seconds=i))
+        for i in range(3)
+    ]
+
+    chunks = _build_incremental_day_chunks(photos, max_add_per_step=10)
+    chunk_sizes = [len(chunk) for chunk in chunks]
+
+    assert chunk_sizes == [10, 10, 5, 3]
+    assert all(len({p.day for p in chunk}) == 1 for chunk in chunks)
+
+
+def test_single_page_pool_solver_enforces_one_day_partial_selection_rule():
+    cfg = Config(page_time=0.5)
+    base = dt.datetime(2024, 1, 1, 12, 0, 0)
+    photos = []
+    photo_id = 0
+    for day_offset in range(3):
+        for shot in range(3):
+            photos.append(
+                make_test_photo(
+                    photo_id,
+                    outer_w_grid=30,
+                    outer_h_grid=22,
+                    face_count=1,
+                    capture_dt=base + dt.timedelta(days=day_offset, seconds=shot),
+                )
+            )
+            photo_id += 1
+
+    solved = _solve_single_page_pool(photos, cfg, seed=7, require_all=False)
+    assert solved is not None
+    selected = solved.selected_photo_ids
+    assert selected
+
+    day_order = sorted({p.day for p in photos})
+    ids_by_day = {d: [p.id for p in photos if p.day == d] for d in day_order}
+    selected_count_by_day = [
+        len(selected.intersection(ids_by_day[d])) for d in day_order
+    ]
+
+    selected_day_indices = [i for i, c in enumerate(selected_count_by_day) if c > 0]
+    assert selected_day_indices == list(range(selected_day_indices[-1] + 1))
+
+    partial_day_indices = [
+        i
+        for i, d in enumerate(day_order)
+        if 0 < selected_count_by_day[i] < len(ids_by_day[d])
+    ]
+    assert len(partial_day_indices) <= 1
+    if partial_day_indices:
+        assert partial_day_indices[0] == selected_day_indices[-1]
+
 
 def test_parse_args_time_flags():
-    args = parse_args(
-        ["/tmp", "--group-time", "8.5", "--page-time", "0.75"]
-    )
-    assert args.group_time == 8.5
+    args = parse_args(["/tmp", "--page-time", "0.75"])
     assert args.page_time == 0.75
 
-    args = parse_args(["/tmp", "--grouptime", "6.0", "--pagetime", "0.25"])
-    assert args.group_time == 6.0
+    args = parse_args(["/tmp", "--pagetime", "0.25"])
     assert args.page_time == 0.25
 
 
@@ -291,7 +365,6 @@ def test_resume_invalid_json_raises(tmp_path: Path):
 
 def test_config_time_defaults():
     cfg = Config()
-    assert cfg.group_time == 10.0
     assert cfg.page_time == 1.0
 
 
