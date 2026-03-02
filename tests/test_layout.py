@@ -1,6 +1,7 @@
 """Tests for layout planning functions in photobook/collage.py."""
 
 import datetime as dt
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from photobook.collage import (
     calculate_page_coverage,
     _covered_grid_cells_for_page,
     _build_incremental_day_chunks,
+    find_optimal_insertion,
     _embiggen_photos_to_reverse,
     _solve_single_page_pool,
     Placement,
@@ -24,6 +26,7 @@ from photobook.collage import (
     parse_args,
     pages_from_json,
     pages_to_json,
+    _apply_page_limit,
     _resume_path_from_args,
     load_pages_from_json,
     reflow_pages_with_page_time,
@@ -227,6 +230,81 @@ class TestPlanPagesForPhotos:
         assert placed_ids == [1, 2, 10]
 
 
+def test_plan_pages_stops_when_max_pages_reached(monkeypatch: pytest.MonkeyPatch):
+    cfg = Config()
+    photos = [make_test_photo(i) for i in range(6)]
+
+    def _fake_solver(
+        pool: list[Photo],
+        _cfg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+    ):
+        del _cfg, seed, force_selected_ids
+        if require_all:
+            return None
+        return collage._SinglePagePoolSolveResult(
+            page=PageLayout(placements=[]),
+            selected_photo_ids={pool[0].id},
+        )
+
+    monkeypatch.setattr(collage, "_solve_single_page_pool", _fake_solver)
+    pages = plan_pages_for_photos(photos, cfg, seed=1, max_pages=2)
+
+    assert len(pages) == 2
+
+
+def test_plan_pages_writes_checkpoint_on_solver_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    cfg.checkpoint_dir = tmp_path
+    photos = [make_test_photo(0)]
+
+    def _always_fail(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(collage, "_solve_single_page_pool", _always_fail)
+
+    with pytest.raises(RuntimeError, match="Incremental pool solver failed"):
+        plan_pages_for_photos(photos, cfg, seed=42)
+
+    checkpoints = list(tmp_path.glob("incremental_pool_checkpoint_*.json"))
+    assert len(checkpoints) == 1
+
+    payload = json.loads(checkpoints[0].read_text("utf-8"))
+    assert payload["reason"] == "solver_no_feasible_page"
+    assert payload["active_pool_count"] == 1
+    assert payload["active_pool"][0]["photo_id"] == photos[0].id
+    assert payload["remaining_chunk_sizes"] == []
+
+
+def test_plan_pages_debug_output_shows_solver_progress_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    cfg = Config()
+    cfg.debug_ascii = True
+    cfg.checkpoint_dir = tmp_path
+    photos = [make_test_photo(0)]
+
+    def _always_fail(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(collage, "_solve_single_page_pool", _always_fail)
+
+    with pytest.raises(RuntimeError):
+        plan_pages_for_photos(photos, cfg, seed=123)
+
+    err = capsys.readouterr().err
+    assert "[plan] start planning:" in err
+    assert "[plan] solve attempt #0 require_all=False" in err
+    assert "[plan] solver failed:" in err
+
+
 def test_build_incremental_day_chunks_caps_add_step_to_ten():
     day0 = dt.datetime(2024, 1, 1, 12, 0, 0)
     day1 = dt.datetime(2024, 1, 2, 12, 0, 0)
@@ -294,6 +372,30 @@ def test_parse_args_time_flags():
     assert args.page_time == 0.25
 
 
+def test_parse_args_pages_flag():
+    args = parse_args(["/tmp", "--pages", "3"])
+    assert args.pages == 3
+
+
+def test_parse_args_heros_flag_defaults_off():
+    args = parse_args(["/tmp"])
+    assert args.heros is False
+
+    args = parse_args(["/tmp", "--heros"])
+    assert args.heros is True
+
+    args = parse_args(["/tmp", "--no-heros"])
+    assert args.heros is False
+
+
+def test_apply_page_limit():
+    pages = [PageLayout([]), PageLayout([]), PageLayout([])]
+    assert _apply_page_limit(pages, None) == pages
+    assert _apply_page_limit(pages, 2) == pages[:2]
+    assert _apply_page_limit(pages, 5) == pages
+    assert _apply_page_limit(pages, 1) == [pages[0]]
+
+
 def test_parse_args_resume_default_path_mode():
     args = parse_args(["/tmp", "--resume"])
     assert args.resume == ""
@@ -309,6 +411,40 @@ def test_resume_path_resolution_uses_out_dir_when_no_value():
     assert _resume_path_from_args("", out_dir) == out_dir / "placements.json"
     assert _resume_path_from_args(None, out_dir) is None
     assert _resume_path_from_args("x.json", out_dir) == Path("x.json")
+
+
+def test_find_optimal_insertion_minimizes_adjacent_sort_distance():
+    base = dt.datetime(2024, 1, 1, 12, 0, 0)
+    p0 = make_test_photo(0, capture_dt=base + dt.timedelta(days=0))
+    p2 = make_test_photo(2, capture_dt=base + dt.timedelta(days=2))
+    p4 = make_test_photo(4, capture_dt=base + dt.timedelta(days=4))
+
+    p0.path = "/test/img0.jpg"
+    p2.path = "/test/img2.jpg"
+    p4.path = "/test/img4.jpg"
+
+    def _single_photo_page(photo: Photo) -> PageLayout:
+        return PageLayout(
+            [
+                Placement(
+                    photo_id=photo.id,
+                    path=photo.path,
+                    face_count=photo.face_count,
+                    outer=GridRect(2, 2, 12, 10),
+                    inner=GridRect(3, 3, 10, 8),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=80,
+                    occluded_area_est=0,
+                )
+            ]
+        )
+
+    pages = [_single_photo_page(p0), _single_photo_page(p4)]
+    photo_map = {p.id: p for p in [p0, p2, p4]}
+    pos = find_optimal_insertion(p2, pages, photo_map)
+
+    assert pos == 1
 
 
 def test_layout_json_roundtrip_reconstructs_placement_fields():

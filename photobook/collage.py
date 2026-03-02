@@ -358,6 +358,7 @@ class Config:
     # debug overlays
     debug_ascii: bool = False
     render: bool = True
+    checkpoint_dir: Path | None = None
 
     # ---------------------------
     # Grid unit equivalents (computed from inch values)
@@ -1450,65 +1451,51 @@ def find_optimal_insertion(
     pages: list[PageLayout],
     photo_map: dict[int, Photo],
 ) -> int:
-    """Find page index that best balances sort-order buckets around the hero.
+    """Find page index minimizing local sort-order distance around the hero.
 
-    For each candidate position pos in 0..len(pages):
-    - Build hero sort key: (capture_dt, natural_sort_key(filename))
-    - Count photos on pages [0..pos) that sort before hero
-    - Count photos on pages [pos..end] that sort after hero
-    - Cost = abs(before - after)
+    Cost for inserting at position pos:
+    - abs(hero_rank - prev_page_latest_rank)
+    - abs(next_page_earliest_rank - hero_rank)
 
-    Returns position with minimum cost.
+    We use virtual sentinels at the book boundaries so edge positions are
+    comparable with interior positions.
     """
     if not pages:
         return 0
 
-    hero_key = (hero.capture_dt, natural_sort_key(Path(hero.path).name))
+    sorted_photos = _sort_photos(list(photo_map.values()))
+    rank_by_photo_id = {p.id: idx for idx, p in enumerate(sorted_photos)}
+    hero_rank = rank_by_photo_id.get(hero.id)
+    if hero_rank is None:
+        raise RuntimeError(f"Hero photo missing from photo map: photo_id={hero.id}")
 
-    # Precompute: for each page, count of photos that sort before/after the hero key
-    page_before_hero: list[int] = []  # photos on page with sort key < hero_key
-    page_after_hero: list[int] = []  # photos on page with sort key > hero_key
-
-    for pg in pages:
-        before_count = 0
-        after_count = 0
-        for pl in pg.placements:
-            p = photo_map.get(pl.photo_id)
-            if p is None:
-                continue
-            p_key = (p.capture_dt, natural_sort_key(Path(p.path).name))
-            if p_key < hero_key:
-                before_count += 1
-            elif p_key > hero_key:
-                after_count += 1
-        page_before_hero.append(before_count)
-        page_after_hero.append(after_count)
-
-    # Precompute cumulative sums for efficient range queries
-    # before[pos] = sum of photos that sort before hero_key on pages [0..pos)
-    # after[pos] = sum of photos that sort after hero_key on pages [pos..end)
     n = len(pages)
+    boundary_min_rank = -1
+    boundary_max_rank = len(sorted_photos)
+    page_min_rank: list[int | None] = []
+    page_max_rank: list[int | None] = []
+    for pg in pages:
+        ranks = [rank_by_photo_id[pl.photo_id] for pl in pg.placements if pl.photo_id in rank_by_photo_id]
+        if not ranks:
+            page_min_rank.append(None)
+            page_max_rank.append(None)
+            continue
+        page_min_rank.append(min(ranks))
+        page_max_rank.append(max(ranks))
 
-    # Prefix sum of photos that should be before hero.
-    cum_before = [0] * (n + 1)
-    for i in range(n):
-        cum_before[i + 1] = cum_before[i] + page_before_hero[i]
-
-    # Suffix sum of photos that should be after hero.
-    cum_after_suffix = [0] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        cum_after_suffix[i] = cum_after_suffix[i + 1] + page_after_hero[i]
-
-    # Find position with minimum cost
     best_pos = 0
     best_cost = float("inf")
 
     for pos in range(n + 1):
-        # left = photos on [0..pos) that should be before hero
-        left_before = cum_before[pos]
-        # right = photos on [pos..n) that should be after hero
-        right_after = cum_after_suffix[pos]
-        cost = abs(left_before - right_after)
+        prev_rank = boundary_min_rank
+        if pos > 0 and page_max_rank[pos - 1] is not None:
+            prev_rank = int(page_max_rank[pos - 1])
+
+        next_rank = boundary_max_rank
+        if pos < n and page_min_rank[pos] is not None:
+            next_rank = int(page_min_rank[pos])
+
+        cost = abs(hero_rank - prev_rank) + abs(next_rank - hero_rank)
 
         if cost < best_cost:
             best_cost = cost
@@ -2016,6 +2003,69 @@ def _estimated_pool_area_for_target(photos: list[Photo], live_area: int) -> int:
     return sum(min(live_area, p.outer_w_grid * p.outer_h_grid) for p in photos)
 
 
+def _debug_pool_progress(cfg: Config, message: str) -> None:
+    if cfg.debug_ascii:
+        print(f"[plan] {message}", file=sys.stderr)
+
+
+def _photo_checkpoint_record(photo: Photo) -> dict[str, Any]:
+    return {
+        "photo_id": photo.id,
+        "path": photo.path,
+        "capture_dt": photo.capture_dt.isoformat(),
+        "day": photo.day.isoformat(),
+        "face_count": photo.face_count,
+        "outer_w_grid": photo.outer_w_grid,
+        "outer_h_grid": photo.outer_h_grid,
+        "inner_w_grid": photo.inner_w_grid,
+        "inner_h_grid": photo.inner_h_grid,
+        "w_px": photo.w_px,
+        "h_px": photo.h_px,
+    }
+
+
+def _write_incremental_pool_checkpoint(
+    cfg: Config,
+    *,
+    reason: str,
+    seed: int,
+    solve_idx: int,
+    chunk_idx: int,
+    chunks: list[list[Photo]],
+    active_pool: list[Photo],
+    pages: list[PageLayout],
+    pinned_remaining: set[int],
+) -> Path | None:
+    if cfg.checkpoint_dir is None:
+        return None
+
+    checkpoint_dir = Path(cfg.checkpoint_dir)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    checkpoint_path = (
+        checkpoint_dir / f"incremental_pool_checkpoint_{ts}_solve{solve_idx:04d}.json"
+    )
+
+    payload = {
+        "reason": reason,
+        "seed": seed,
+        "solve_idx": solve_idx,
+        "chunk_idx": chunk_idx,
+        "chunks_total": len(chunks),
+        "pages_completed": len(pages),
+        "placed_photo_ids": [pl.photo_id for pg in pages for pl in pg.placements],
+        "pinned_remaining": sorted(pinned_remaining),
+        "active_pool_count": len(active_pool),
+        "active_pool": [_photo_checkpoint_record(p) for p in active_pool],
+        "remaining_chunk_sizes": [len(chunk) for chunk in chunks[chunk_idx:]],
+        "remaining_chunk_photo_ids": [
+            [photo.id for photo in chunk] for chunk in chunks[chunk_idx:]
+        ],
+    }
+    checkpoint_path.write_text(json.dumps(payload, indent=2), "utf-8")
+    return checkpoint_path
+
+
 def _solve_single_page_pool(
     photos: list[Photo],
     cfg: Config,
@@ -2054,6 +2104,8 @@ def _solve_single_page_pool(
     day_index = {d: idx for idx, d in enumerate(days)}
     pivot = [model.NewBoolVar(f"pivot_day_{d_idx}") for d_idx in range(len(days))]
     model.Add(sum(pivot) == 1)
+    pivot_idx = model.NewIntVar(0, len(days) - 1, "pivot_idx_pool")
+    model.Add(pivot_idx == sum(idx * p for idx, p in enumerate(pivot)))
 
     for i, p in enumerate(photos):
         d_idx = day_index[_photo_day(p)]
@@ -2420,7 +2472,23 @@ def _solve_single_page_pool(
     primary_max = live_area * 1000 + contact_bound
     primary_score = model.NewIntVar(0, primary_max, "primary_score")
     model.Add(primary_score == coverage_score * 1000 + contact_score)
-    model.Maximize(primary_score)
+    # Lexicographic objective:
+    # 1) maximize pivot day index (latest fully-consumed day frontier),
+    # 2) maximize coverage/contact score within that pivot.
+    pivot_weight = primary_max + 1
+    combined_max = (len(days) - 1) * pivot_weight + primary_max
+    combined_score = model.NewIntVar(0, combined_max, "combined_score_pool")
+    model.Add(combined_score == pivot_idx * pivot_weight + primary_score)
+    model.Maximize(combined_score)
+
+    selected_count_var = model.NewIntVar(0, len(photos), "selected_count_pool")
+    model.Add(selected_count_var == sum(use))
+
+    objective_weight = len(photos) + 1
+    objective_max = combined_max * objective_weight + len(photos)
+    objective_score = model.NewIntVar(0, objective_max, "objective_score_pool")
+    model.Add(objective_score == combined_score * objective_weight + selected_count_var)
+    model.Maximize(objective_score)
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = cfg.page_time
@@ -2430,21 +2498,6 @@ def _solve_single_page_pool(
         return None
 
     selected_count = sum(solver.Value(u) for u in use)
-    if not require_all:
-        best_primary = solver.Value(primary_score)
-        model.Add(primary_score == best_primary)
-        selected_count_var = model.NewIntVar(0, len(photos), "selected_count")
-        model.Add(selected_count_var == sum(use))
-        model.Maximize(selected_count_var)
-
-        solver_tie = cp_model.CpSolver()
-        solver_tie.parameters.max_time_in_seconds = cfg.page_time
-        solver_tie.parameters.random_seed = seed + 1
-        tie_status = solver_tie.Solve(model)
-        if tie_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            solver = solver_tie
-            selected_count = sum(solver.Value(u) for u in use)
-
     if require_all and selected_count != len(photos):
         return None
     if selected_count == 0:
@@ -2480,9 +2533,14 @@ def plan_pages_for_photos(
     cfg: Config,
     seed: int,
     pinned_photo_ids: Optional[set[int]] = None,
+    max_pages: int | None = None,
 ) -> list[PageLayout]:
     if not photos:
         return []
+
+    if max_pages is not None:
+        if max_pages < 1:
+            return []
 
     chunks = _build_incremental_day_chunks(photos, max_add_per_step=10)
     active_pool: list[Photo] = []
@@ -2495,11 +2553,24 @@ def plan_pages_for_photos(
         cfg.page_h_grid - 2 * cfg.page_margin_grid
     )
     target_area = 2 * live_area
+    _debug_pool_progress(
+        cfg,
+        (
+            f"start planning: photos={len(photos)} chunks={len(chunks)} "
+            f"target_pool_area={target_area}"
+        ),
+    )
 
-    while active_pool or chunk_idx < len(chunks):
+    while (active_pool or chunk_idx < len(chunks)) and (
+        max_pages is None or len(pages) < max_pages
+    ):
         if not active_pool:
             active_pool.extend(chunks[chunk_idx])
             chunk_idx += 1
+            _debug_pool_progress(
+                cfg,
+                f"seeded active pool: size={len(active_pool)} next_chunk={chunk_idx}/{len(chunks)}",
+            )
 
         while (
             _estimated_pool_area_for_target(active_pool, live_area) < target_area
@@ -2507,44 +2578,72 @@ def plan_pages_for_photos(
         ):
             active_pool.extend(chunks[chunk_idx])
             chunk_idx += 1
-
-        while True:
-            forced = pinned_remaining if not pages and pinned_remaining else None
-            solved = _solve_single_page_pool(
-                active_pool,
+            _debug_pool_progress(
                 cfg,
-                seed=seed + solve_idx * 2,
-                require_all=False,
-                force_selected_ids=forced,
+                f"expanded active pool: size={len(active_pool)} next_chunk={chunk_idx}/{len(chunks)}",
             )
-            solve_idx += 1
-            if solved is None:
-                raise RuntimeError("Incremental pool solver failed to find a feasible page")
 
-            can_fit_all = False
-            if chunk_idx < len(chunks):
-                all_fit_attempt = _solve_single_page_pool(
-                    active_pool,
-                    cfg,
-                    seed=seed + solve_idx * 2,
-                    require_all=True,
-                    force_selected_ids=forced,
-                )
-                solve_idx += 1
-                can_fit_all = all_fit_attempt is not None
+        forced = pinned_remaining if not pages and pinned_remaining else None
+        _debug_pool_progress(
+            cfg,
+            (
+                f"solve attempt #{solve_idx} pool_size={len(active_pool)} "
+                f"forced={len(forced) if forced is not None else 0} "
+                f"seed={seed + solve_idx * 2}"
+            ),
+        )
+        solved = _solve_single_page_pool(
+            active_pool,
+            cfg,
+            seed=seed + solve_idx * 2,
+            require_all=False,
+            force_selected_ids=forced,
+        )
+        solve_idx += 1
+        if solved is None:
+            checkpoint_path = _write_incremental_pool_checkpoint(
+                cfg,
+                reason="solver_no_feasible_page",
+                seed=seed,
+                solve_idx=solve_idx,
+                chunk_idx=chunk_idx,
+                chunks=chunks,
+                active_pool=active_pool,
+                pages=pages,
+                pinned_remaining=pinned_remaining,
+            )
+            checkpoint_suffix = (
+                f" Checkpoint: {checkpoint_path}" if checkpoint_path is not None else ""
+            )
+            _debug_pool_progress(
+                cfg,
+                (
+                    f"solver failed: pool_size={len(active_pool)} "
+                    f"chunk_idx={chunk_idx}/{len(chunks)}{checkpoint_suffix}"
+                ),
+            )
+            raise RuntimeError(
+                "Incremental pool solver failed to find a feasible page."
+                f"{checkpoint_suffix}"
+            )
 
-            if can_fit_all and chunk_idx < len(chunks):
-                active_pool.extend(chunks[chunk_idx])
-                chunk_idx += 1
-                continue
-
-            pages.append(solved.page)
-            selected_ids = solved.selected_photo_ids
-            if not selected_ids:
-                raise RuntimeError("Incremental pool solver produced empty selection")
-            pinned_remaining.difference_update(selected_ids)
-            active_pool = [p for p in active_pool if p.id not in selected_ids]
-            break
+        pages.append(solved.page)
+        selected_ids = solved.selected_photo_ids
+        if not selected_ids:
+            raise RuntimeError("Incremental pool solver produced empty selection")
+        _debug_pool_progress(
+            cfg,
+            (
+                f"committed page {len(pages)}: selected={len(selected_ids)} "
+                f"pool_before_trim={len(active_pool)}"
+            ),
+        )
+        pinned_remaining.difference_update(selected_ids)
+        active_pool = [p for p in active_pool if p.id not in selected_ids]
+        _debug_pool_progress(
+            cfg,
+            f"pool after trim: size={len(active_pool)} pinned_remaining={len(pinned_remaining)}",
+        )
 
     return pages
 
@@ -3010,6 +3109,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Output format (default: jpg)",
     )
     p.add_argument(
+        "--pages",
+        type=int,
+        default=None,
+        help="Limit output/reflow/render to the first N pages (default: all)",
+    )
+    p.add_argument(
+        "--heros",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Insert dedicated hero pages after regular page planning (default: False)",
+    )
+    p.add_argument(
         "--dpi", type=int, default=300, help="DPI for layout/rendering (default: 300)"
     )
 
@@ -3122,6 +3233,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _apply_page_limit(
+    pages: list[PageLayout], max_pages: int | None
+) -> list[PageLayout]:
+    if max_pages is None:
+        return pages
+
+    if max_pages <= 0:
+        return []
+
+    return pages[:max_pages]
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
 
@@ -3175,8 +3298,14 @@ def main(argv: list[str]) -> int:
 
     cfg.debug_ascii = args.debug
     cfg.render = args.render
+    cfg.checkpoint_dir = out_dir
+    if args.pages is not None and args.pages < 1:
+        print(f"Error: --pages must be >= 1 (got {args.pages})", file=sys.stderr)
+        return 1
     resume_path = _resume_path_from_args(args.resume, out_dir)
     pages: list[PageLayout] = []
+    heroes: list[Photo] = []
+    regular_metas_set: list[Photo] = []
     insert_hero_pages = True
 
     if resume_path is not None:
@@ -3305,50 +3434,57 @@ def main(argv: list[str]) -> int:
         # Keep processing order deterministic before grouping/hero extraction.
         metas = _sort_photos(metas)
 
-        # Extract hero photos (5+ faces with sufficient resolution for large display)
-        hero_threshold_in = 8.0  # same as 3+ face threshold
-        heroes: list[Photo] = []
-        regular_metas_set = []
+        if args.heros:
+            # Extract hero photos (5+ faces with sufficient resolution for large display)
+            hero_threshold_in = 8.0  # same as 3+ face threshold
+            for m in metas:
+                short_px = min(m.w_px, m.h_px)
+                if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
+                    heroes.append(m)
+                else:
+                    regular_metas_set.append(m)
 
-        for m in metas:
-            short_px = min(m.w_px, m.h_px)
-            if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
-                heroes.append(m)
-            else:
-                regular_metas_set.append(m)
-
-        if heroes:
-            print(
-                f"Hero photos extracted from sorted photos: {len(heroes)} (will get dedicated pages)",
-                file=sys.stderr,
-            )
+            if heroes:
+                print(
+                    (
+                        f"Hero photos extracted from sorted photos: {len(heroes)} "
+                        "(queued for post-limit insertion)"
+                    ),
+                    file=sys.stderr,
+                )
+        else:
+            regular_metas_set = metas
 
         photo_map = {m.id: m for m in regular_metas_set}
-        pages = plan_pages_for_photos(regular_metas_set, cfg, seed=int(args.seed))
+        pages = plan_pages_for_photos(
+            regular_metas_set,
+            cfg,
+            seed=int(args.seed),
+            max_pages=args.pages,
+        )
         pages = reflow_pages_with_page_time(
             pages, photo_map, cfg, reflow_terminal=True
         )
-        if not pages:
+        if not pages and not (args.heros and heroes):
             print("No pages produced.", file=sys.stderr)
             return 1
 
-        # Insert hero pages at optimal chronological positions
-        if heroes and insert_hero_pages:
-            # Build photo lookup for date comparison (includes both regular and hero photos)
-            all_photo_map = {p.id: p for p in regular_metas_set + heroes}
+    # Cap regular pages first. Hero pages are inserted only after this.
+    pages = _apply_page_limit(pages, args.pages)
 
-            # Create hero pages and sort by capture_dt (process in reverse to preserve indices)
-            hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
-            hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
+    if args.heros and heroes and insert_hero_pages:
+        all_photo_map = {p.id: p for p in regular_metas_set + heroes}
+        hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
+        hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
 
-            for hero_photo, hero_page in hero_pages:
-                pos = find_optimal_insertion(hero_photo, pages, all_photo_map)
-                pages.insert(pos, hero_page)
+        for hero_photo, hero_page in hero_pages:
+            pos = find_optimal_insertion(hero_photo, pages, all_photo_map)
+            pages.insert(pos, hero_page)
 
-            print(
-                f"Inserted {len(heroes)} hero pages at optimal positions",
-                file=sys.stderr,
-            )
+        print(
+            f"Inserted {len(heroes)} hero pages at optimal positions",
+            file=sys.stderr,
+        )
 
     all_placements = [pl for pg in pages for pl in pg.placements]
     total_photos = len(all_placements)
