@@ -149,11 +149,11 @@ def test_build_day_chunks_caps_at_five_photos():
 
 
 def test_parse_args_time_flags():
-    args = parse_args(["/tmp", "--page-time", "0.75"])
-    assert args.page_time == 0.75
+    args = parse_args(["/tmp", "--rough-time", "0.75"])
+    assert args.rough_time == 0.75
 
-    args = parse_args(["/tmp", "--pagetime", "0.25"])
-    assert args.page_time == 0.25
+    args = parse_args(["/tmp", "--final-time", "0.25"])
+    assert args.final_time == 0.25
 
 
 def test_parse_args_pages_flag():
@@ -161,12 +161,40 @@ def test_parse_args_pages_flag():
     assert args.pages == 3
 
 
-def test_parse_args_lower_bound_flags():
-    args = parse_args(["/tmp", "--lower-bound"])
-    assert args.lower_bound is True
+def test_parse_args_rough_final_zero_defaults_to_lower_bound_mode():
+    args = parse_args(["/tmp", "--rough-time", "0", "--final-time", "0"])
+    assert args.rough_time == 0.0
+    assert args.final_time == 0.0
 
-    args = parse_args(["/tmp", "--no-lower-bound"])
-    assert args.lower_bound is False
+
+def test_main_without_heros_still_plans_pages(tmp_path: Path):
+    from PIL import Image
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    out_dir = tmp_path / "out"
+    img_path = input_dir / "one.jpg"
+    Image.new("RGB", (200, 120), (255, 255, 255)).save(img_path)
+
+    rc = collage.main(
+        [
+            str(input_dir),
+            "--out",
+            str(out_dir),
+            "--faces",
+            "none",
+            "--rough-time",
+            "0",
+            "--final-time",
+            "0",
+            "--no-render",
+        ]
+    )
+    assert rc == 0
+
+    pages = load_pages_from_json(out_dir / "placements.json", Config())
+    assert len(pages) == 1
+    assert len(pages[0].placements) == 1
 
 
 def test_parse_args_heros_flag_defaults_off():

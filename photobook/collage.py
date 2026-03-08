@@ -1833,11 +1833,13 @@ def reflow_pages_with_page_time(
     cfg: Config,
     reflow_terminal: bool,
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
+    page_time: float | None = None,
 ) -> list[PageLayout]:
     """Run a second pass to re-solve each page individually with page_time budget."""
     if not pages:
         return pages
 
+    solve_time = cfg.page_time if page_time is None else page_time
     target_pages = pages if reflow_terminal else pages[:-1]
     refined: list[PageLayout] = []
 
@@ -1846,7 +1848,7 @@ def reflow_pages_with_page_time(
         if on_committed_page is not None:
             on_committed_page(page, len(refined) - 1)
 
-    if cfg.page_time <= 0:
+    if solve_time <= 0:
         for idx, page in enumerate(pages):
             _emit(page)
         return pages
@@ -1868,7 +1870,11 @@ def reflow_pages_with_page_time(
             continue
 
         incoming_cover = calculate_page_coverage(page, cfg)
-        first_pass = _solve_single_page_with_budget(page_photos, cfg)
+        import copy
+
+        solve_cfg = copy.copy(cfg)
+        solve_cfg.page_time = solve_time
+        first_pass = _solve_single_page_with_budget(page_photos, solve_cfg)
         if not first_pass:
             _emit(page)
             continue
@@ -1932,7 +1938,7 @@ def reflow_pages_with_page_time(
                     )
                 break
 
-            second_pass = _solve_single_page_with_budget(second_photos, cfg)
+            second_pass = _solve_single_page_with_budget(second_photos, solve_cfg)
             if not second_pass:
                 if cfg.debug_ascii:
                     print(
@@ -2460,6 +2466,7 @@ def plan_pages_for_photos(
     seed: int,
     pinned_photo_ids: Optional[set[int]] = None,
     max_pages: int | None = None,
+    on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
 ) -> list[PageLayout]:
     if not photos:
         return []
@@ -2540,6 +2547,36 @@ def plan_pages_for_photos(
 
         forced = pinned_remaining if not pages and pinned_remaining else None
         solved = None
+        best_solved: _SinglePagePoolSolveResult | None = None
+        best_coverage = -1.0
+        growth_pass = True
+
+        def _lower_bound_fallback() -> _SinglePagePoolSolveResult:
+            nonlocal solve_idx
+            lb_fallback = solve_pages_lower_bound(
+                remaining,
+                cfg,
+                seed=seed + solve_idx,
+                max_pages=1,
+            )
+            solve_idx += 1
+            if not lb_fallback:
+                raise RuntimeError(
+                    "Page solver failed to find a feasible page and "
+                    "lower-bound fallback is unavailable"
+                )
+
+            lb_page = lb_fallback[0]
+            lb_selected_ids = {p.photo_id for p in lb_page.placements}
+            if not lb_selected_ids:
+                raise RuntimeError(
+                    "Page solver failed and lower-bound fallback selected no photos"
+                )
+            return _SinglePagePoolSolveResult(
+                page=lb_page,
+                selected_photo_ids=lb_selected_ids,
+            )
+
         while True:
             optional_idx = required_end + 1
             required_pool = [
@@ -2551,6 +2588,15 @@ def plan_pages_for_photos(
 
             solve_pool = required_pool + optional_pool
             required_ids = {p.id for p in required_pool}
+            growth_window = bool(optional_pool) and (optional_idx + 1 < len(day_chunks))
+            solve_page_time = cfg.page_time / 2 if growth_pass and growth_window else cfg.page_time
+            if solve_page_time == cfg.page_time:
+                solve_cfg = cfg
+            else:
+                import copy
+
+                solve_cfg = copy.copy(cfg)
+                solve_cfg.page_time = solve_page_time
             _debug_pool_progress(
                 cfg,
                 (
@@ -2559,13 +2605,14 @@ def plan_pages_for_photos(
                     f"optional_chunks={[optional_idx + 1] if optional_pool else []} "
                     f"required={len(required_ids)} optional={len(optional_pool)} "
                     f"forced={len(forced) if forced is not None else 0} "
+                    f"solver_time={solve_cfg.page_time:.3f} "
                     f"seed={seed + solve_idx}"
                 ),
             )
 
             solved = _solve_single_page_pool(
                 solve_pool,
-                cfg,
+                solve_cfg,
                 seed=seed + solve_idx,
                 force_selected_ids=forced,
                 required_photo_ids=required_ids,
@@ -2576,9 +2623,25 @@ def plan_pages_for_photos(
                     cfg,
                     f"solver failed: page={page_no} pool_size={len(solve_pool)}",
                 )
-                raise RuntimeError("Page solver failed to find a feasible page")
+                if best_solved is not None:
+                    _debug_pool_progress(
+                        cfg,
+                        f"page {page_no}: reusing best prior solve after failure",
+                    )
+                    solved = best_solved
+                else:
+                    _debug_pool_progress(
+                        cfg,
+                        f"page {page_no}: no prior solve, falling back to lower-bound page",
+                    )
+                    solved = _lower_bound_fallback()
+                break
 
             selected_ids = solved.selected_photo_ids
+            cover = calculate_page_coverage(solved.page, cfg)
+            if cover > best_coverage:
+                best_coverage = cover
+                best_solved = solved
             if not selected_ids:
                 raise RuntimeError("Page solver produced empty selection")
 
@@ -2586,7 +2649,7 @@ def plan_pages_for_photos(
                 not optional_pool
                 or all(photo.id in selected_ids for photo in optional_pool)
             )
-            if optional_pool and optional_placed and optional_idx + 1 < len(day_chunks):
+            if optional_pool and optional_placed and growth_pass and growth_window:
                 _debug_pool_progress(
                     cfg,
                     (
@@ -2607,6 +2670,9 @@ def plan_pages_for_photos(
                         "carrying remaining to next page"
                     ),
                 )
+                if growth_pass and growth_window:
+                    growth_pass = False
+                    continue
             break
 
         if solved is None:
@@ -2614,6 +2680,8 @@ def plan_pages_for_photos(
 
         pages.append(solved.page)
         selected_ids = solved.selected_photo_ids
+        if on_committed_page is not None:
+            on_committed_page(solved.page, len(pages) - 1)
         _debug_pool_progress(
             cfg,
             (
@@ -3144,13 +3212,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
 
     p.add_argument(
-        "--page-time",
-        "--pagetime",
+        "--rough-time",
         type=float,
         default=1.0,
         help=(
-            "Time budget in seconds for each CP-SAT page solve during normal planning and reflow "
-            "(ignored in --lower-bound mode). (default: 1.0)"
+            "Time budget in seconds for each CP-SAT page solve during rough planning. "
+            "If both --rough-time and --final-time are 0, lower-bound heuristic-only mode is used. "
+            "(default: 1.0)"
+        ),
+    )
+    p.add_argument(
+        "--final-time",
+        type=float,
+        default=1.0,
+        help=(
+            "Time budget in seconds for each CP-SAT page solve during reflow/ refinement. "
+            "Set to 0 to skip reflow. (default: 1.0)"
         ),
     )
     p.add_argument(
@@ -3197,12 +3274,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=float,
         default=0.2,
         help="InsightFace det_thresh; lower values increase recall and may add false positives.",
-    )
-    p.add_argument(
-        "--lower-bound",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Use lower-bound heuristic only; skips CP-SAT page solving and reflow.",
     )
     p.add_argument(
         "--debug-overlay",
@@ -3282,13 +3353,16 @@ def main(argv: list[str]) -> int:
         overlap = overlap / 100.0
     overlap = clamp(overlap, 0.0, 0.95)
 
+    rough_time = float(args.rough_time)
+    final_time = float(args.final_time)
+
     cfg = Config(
         dpi=int(args.dpi),
         overlap_max=overlap,
         scale=float(args.scale),
         margin_in=float(args.margin),
         page_margin_in=float(args.page_margin),
-        page_time=float(args.page_time),
+        page_time=rough_time,
     )
 
     # Validate grid alignment for dimensions and margins
@@ -3465,13 +3539,16 @@ def main(argv: list[str]) -> int:
                     ),
                     file=sys.stderr,
                 )
+            else:
+                regular_metas_set = metas
         else:
             regular_metas_set = metas
 
         photo_map = {m.id: m for m in regular_metas_set}
         jpg_dir = None
         stream_jpg_pages = False
-        on_committed_page: Optional[Callable[[PageLayout, int], None]] = None
+        on_committed_page = None
+        terminal_writer = on_committed_page
         if (
             cfg.render
             and args.format in ("jpg", "both")
@@ -3484,7 +3561,20 @@ def main(argv: list[str]) -> int:
             def on_committed_page(page: PageLayout, index: int) -> None:
                 render_pages_gpu([page], cfg, out_jpg_dir=jpg_dir, start_index=index)
 
-        if args.lower_bound:
+        if final_time <= 0.0:
+            terminal_writer = on_committed_page
+        else:
+            terminal_writer = None
+
+        if rough_time > 0.0:
+            pages = plan_pages_for_photos(
+                regular_metas_set,
+                cfg,
+                seed=int(args.seed),
+                max_pages=args.pages,
+                on_committed_page=terminal_writer,
+            )
+        else:
             from photobook.lower_bound import solve_pages_lower_bound
 
             pages = solve_pages_lower_bound(
@@ -3493,17 +3583,17 @@ def main(argv: list[str]) -> int:
                 seed=int(args.seed),
                 processes=int(args.processes),
                 max_pages=args.pages,
-                on_committed_page=on_committed_page,
+                on_committed_page=terminal_writer,
             )
-        else:
-            pages = plan_pages_for_photos(
-                regular_metas_set,
-                cfg,
-                seed=int(args.seed),
-                max_pages=args.pages,
-            )
+
+        if final_time > 0.0 and pages:
             pages = reflow_pages_with_page_time(
-                pages, photo_map, cfg, reflow_terminal=True, on_committed_page=on_committed_page
+                pages,
+                photo_map,
+                cfg,
+                reflow_terminal=True,
+                page_time=final_time,
+                on_committed_page=on_committed_page,
             )
         if not pages and not (args.heros and heroes):
             print("No pages produced.", file=sys.stderr)
