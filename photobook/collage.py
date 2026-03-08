@@ -99,7 +99,7 @@ import multiprocessing as mp
 from pathlib import Path
 import re
 import sys
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from tqdm import tqdm as _tqdm
 
@@ -1832,16 +1832,28 @@ def reflow_pages_with_page_time(
     photo_lookup: dict[int, Photo],
     cfg: Config,
     reflow_terminal: bool,
+    on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
 ) -> list[PageLayout]:
     """Run a second pass to re-solve each page individually with page_time budget."""
-    if not pages or cfg.page_time <= 0:
+    if not pages:
         return pages
 
     target_pages = pages if reflow_terminal else pages[:-1]
     refined: list[PageLayout] = []
+
+    def _emit(page: PageLayout) -> None:
+        refined.append(page)
+        if on_committed_page is not None:
+            on_committed_page(page, len(refined) - 1)
+
+    if cfg.page_time <= 0:
+        for idx, page in enumerate(pages):
+            _emit(page)
+        return pages
+
     for page_num, page in enumerate(target_pages, start=1):
         if not page.placements:
-            refined.append(page)
+            _emit(page)
             continue
 
         page_photos = []
@@ -1852,13 +1864,13 @@ def reflow_pages_with_page_time(
             page_photos.append(photo)
 
         if len(page_photos) != len(page.placements):
-            refined.append(page)
+            _emit(page)
             continue
 
         incoming_cover = calculate_page_coverage(page, cfg)
         first_pass = _solve_single_page_with_budget(page_photos, cfg)
         if not first_pass:
-            refined.append(page)
+            _emit(page)
             continue
 
         first_layout = first_pass[0]
@@ -1881,7 +1893,7 @@ def reflow_pages_with_page_time(
             )
 
         if first_cover >= 1.0:
-            refined.append(first_layout)
+            _emit(first_layout)
             continue
 
         reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
@@ -1948,10 +1960,10 @@ def reflow_pages_with_page_time(
             best_layout = second_layout
             best_photos = second_photos
 
-        refined.append(best_layout)
+        _emit(best_layout)
 
     if not reflow_terminal and pages:
-        refined.append(pages[-1])
+        _emit(pages[-1])
 
     return refined
 
@@ -2500,11 +2512,14 @@ def plan_pages_for_photos(
             break
 
         dm_exhausted = all(p.id in lb_ids for p in day_chunks[last_lb_idx])
-        required_end = last_lb_idx
+        # Chunks up through `last_lb_idx - 1` are required. If the last matched chunk
+        # is only partially covered by lower bound, that chunk becomes optional.
+        required_end = last_lb_idx if dm_exhausted else max(-1, last_lb_idx - 1)
+        lb_end = last_lb_idx + 1
         _debug_pool_progress(
             cfg,
             (
-                f"page {page_no}: lower-bound spans chunks 1..{required_end + 1} "
+                f"page {page_no}: lower-bound spans chunks 1..{lb_end} "
                 f"({len(lb_ids)} selected), dm_exhausted={dm_exhausted}"
             ),
         )
@@ -2512,12 +2527,12 @@ def plan_pages_for_photos(
         forced = pinned_remaining if not pages and pinned_remaining else None
         solved = None
         while True:
+            optional_idx = required_end + 1
             required_pool = [
                 photo for chunk in day_chunks[: required_end + 1] for photo in chunk
             ]
             optional_pool: list[Photo] = []
-            optional_idx = required_end + 1
-            if dm_exhausted and optional_idx < len(day_chunks):
+            if optional_idx < len(day_chunks):
                 optional_pool = day_chunks[optional_idx]
 
             solve_pool = required_pool + optional_pool
@@ -2566,7 +2581,6 @@ def plan_pages_for_photos(
                     ),
                 )
                 required_end += 1
-                dm_exhausted = True
                 continue
 
             if optional_pool and not optional_placed:
@@ -3051,29 +3065,37 @@ def write_pages_json(path: Path, pages: list[PageLayout], cfg: Config) -> None:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Generate collage-like photo pages (11x14 @ 300DPI) as JPG (quick) and/or PDF (HQ).",
+        description=(
+            "Generate overlap-permissive photo collages into 11x14 pages at 300 DPI by default."
+            " Output JPG (fast) and/or PDF (HQ)."
+        ),
     )
-    p.add_argument("input_dir", type=str, help="Directory containing photos")
-    p.add_argument("--out", type=str, default="out_photobook", help="Output directory")
+    p.add_argument("input_dir", type=str, help="Directory containing source photos")
+    p.add_argument(
+        "--out",
+        type=str,
+        default="out_photobook",
+        help="Output directory for checkpoints, pages, and optional JSON artifacts",
+    )
 
     p.add_argument(
         "--format",
         type=str,
         choices=["jpg", "pdf", "both"],
         default="jpg",
-        help="Output format (default: jpg)",
+        help="Primary output format (default: jpg). Use 'both' for JPG and PDF.",
     )
     p.add_argument(
         "--pages",
         type=int,
         default=None,
-        help="Limit output/reflow/render to the first N pages (default: all)",
+        help="Stop after the first N completed pages. Must be >=1. Omit for all pages.",
     )
     p.add_argument(
         "--heros",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Insert dedicated hero pages after regular page planning (default: False)",
+        help="Insert dedicated hero pages for high-face photos after normal planning (default: False)",
     )
     p.add_argument(
         "--dpi", type=int, default=300, help="DPI for layout/rendering (default: 300)"
@@ -3083,13 +3105,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--overlap",
         type=float,
         default=25.0,
-        help="Max fraction (or percent) of any photo that may be covered by higher-z photos (default: 25%%)",
+        help=(
+            "Max overlap as fraction or percent (for backward-compatibility). "
+            "Accepts 0.0-1.0 or 0-100 (default: 25%% / 0.25)."
+        ),
     )
     p.add_argument(
         "--scale",
         type=float,
         default=1.0,
-        help="Extra downscale multiplier applied to 3/4/5-inch short-side targets; margin stays fixed",
+        help="Downscale multiplier for 3/4/5-inch short-side targets. Margin/padding remains fixed.",
     )
     p.add_argument(
         "--margin",
@@ -3109,73 +3134,84 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--pagetime",
         type=float,
         default=1.0,
-        help="Max time in seconds for the second per-page solve pass (default: 1.0)",
+        help=(
+            "Time budget in seconds for each CP-SAT page solve during normal planning and reflow "
+            "(ignored in --lower-bound mode). (default: 1.0)"
+        ),
     )
     p.add_argument(
         "--processes",
         type=int,
         default=max(1, (os.cpu_count() or 2) - 1),
-        help="Process workers for planning/merging (default: cpu_count-1)",
+        help="Number of worker processes used by lower-bound planner only (default: cpu_count-1).",
     )
     p.add_argument(
         "--threads",
         type=int,
         default=min(32, (os.cpu_count() or 8) * 2),
-        help="Threads for EXIF reading (default: min(32, cpu*2))",
+        help="Thread pool size for photo metadata loading and EXIF parsing (default: min(32, cpu*2)).",
     )
 
-    p.add_argument("--seed", type=int, default=1, help="Random seed (default: 1)")
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=1,
+        help="Random seed for deterministic tie-break behavior (default: 1).",
+    )
 
     p.add_argument(
         "--faces",
         type=str,
         choices=["insightface", "none"],
         default="insightface",
-        help="Face detection backend (default: insightface)",
+        help="Face detection backend: insightface (default) or none to skip face detection entirely.",
     )
     p.add_argument(
         "--gpus",
         type=str,
         default=None,
-        help="Comma-delimited GPU ids for parallel uncached face detection workers (e.g. 0,0,1,1,1,2)",
+        help="Comma-separated GPU ids for parallel uncached face-detection workers (e.g. 0,0,1,1,1,2).",
     )
     p.add_argument(
         "--det-size",
         type=int,
         default=1280,
-        help="InsightFace det_size (default: 1280)",
+        help="InsightFace det_size input resolution (default: 1280).",
     )
     p.add_argument(
         "--det-thresh",
         type=float,
         default=0.2,
-        help="InsightFace det_thresh (lower -> more recall) (default: 0.2)",
+        help="InsightFace det_thresh; lower values increase recall and may add false positives.",
     )
     p.add_argument(
         "--lower-bound",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Use fast lower-bound heuristic and skip solver/iterative reflow (default: False)",
+        help="Use lower-bound heuristic only; skips CP-SAT page solving and reflow.",
     )
     p.add_argument(
         "--debug-overlay",
         action="store_true",
-        help="Draw face/safe boxes on PNG output",
+        help="Enable face/safety-zone debug overlays during render output.",
     )
     p.add_argument(
         "--debug",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Print an ASCII representation of the grid (default: False)",
+        help="Print ASCII page previews during planning (default: False).",
     )
     p.add_argument(
         "--render",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Render image files (JPG/PDF) (default: True)",
+        help="Enable image rendering to JPG/PDF after planning (default: True).",
     )
     p.add_argument(
-        "--layout-json", type=str, default=None, help="Write layout JSON to this path"
+        "--layout-json",
+        type=str,
+        default=None,
+        help="Write full layout/placement JSON to this path.",
     )
     p.add_argument(
         "--resume",
@@ -3188,7 +3224,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--print-requirements",
         action="store_true",
-        help="Print dependency names (no versions) and exit",
+        help="Print dependency names (no versions) and exit.",
     )
 
     return p.parse_args(argv)
@@ -3268,6 +3304,8 @@ def main(argv: list[str]) -> int:
     heroes: list[Photo] = []
     regular_metas_set: list[Photo] = []
     insert_hero_pages = True
+    stream_jpg_pages = False
+    on_committed_page: Optional[Callable[[PageLayout, int], None]] = None
 
     if resume_path is not None:
         try:
@@ -3417,6 +3455,21 @@ def main(argv: list[str]) -> int:
             regular_metas_set = metas
 
         photo_map = {m.id: m for m in regular_metas_set}
+        jpg_dir = None
+        stream_jpg_pages = False
+        on_committed_page: Optional[Callable[[PageLayout, int], None]] = None
+        if (
+            cfg.render
+            and args.format in ("jpg", "both")
+            and not (args.heros and heroes and insert_hero_pages)
+        ):
+            stream_jpg_pages = True
+            jpg_dir = out_dir / "quick_jpg"
+            jpg_dir.mkdir(parents=True, exist_ok=True)
+
+            def on_committed_page(page: PageLayout, index: int) -> None:
+                render_pages_gpu([page], cfg, out_jpg_dir=jpg_dir, start_index=index)
+
         if args.lower_bound:
             from photobook.lower_bound import solve_pages_lower_bound
 
@@ -3426,6 +3479,7 @@ def main(argv: list[str]) -> int:
                 seed=int(args.seed),
                 processes=int(args.processes),
                 max_pages=args.pages,
+                on_committed_page=on_committed_page,
             )
         else:
             pages = plan_pages_for_photos(
@@ -3435,7 +3489,7 @@ def main(argv: list[str]) -> int:
                 max_pages=args.pages,
             )
             pages = reflow_pages_with_page_time(
-                pages, photo_map, cfg, reflow_terminal=True
+                pages, photo_map, cfg, reflow_terminal=True, on_committed_page=on_committed_page
             )
         if not pages and not (args.heros and heroes):
             print("No pages produced.", file=sys.stderr)
@@ -3481,7 +3535,7 @@ def main(argv: list[str]) -> int:
     if not cfg.render:
         return 0
 
-    if args.format in ("jpg", "both"):
+    if args.format in ("jpg", "both") and not stream_jpg_pages:
         jpg_dir = out_dir / "quick_jpg"
         render_gpu_jpg_pages(pages, cfg, jpg_dir)
 
