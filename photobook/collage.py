@@ -96,6 +96,7 @@ import datetime as dt
 import hashlib
 import json
 import multiprocessing as mp
+import time
 from pathlib import Path
 import re
 import sys
@@ -2489,6 +2490,7 @@ def plan_pages_for_photos(
     pinned_photo_ids: Optional[set[int]] = None,
     max_pages: int | None = None,
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
+    rough_pass_records: Optional[list[dict[str, Any]]] = None,
 ) -> list[PageLayout]:
     if not photos:
         return []
@@ -2608,29 +2610,50 @@ def plan_pages_for_photos(
             required_ids = {p.id for p in required_pool}
             optional_ids = {p.id for p in optional_pool}
             solve_cfg = cfg
+            solve_attempt = solve_idx
             _debug_pool_progress(
                 cfg,
                 (
-                    f"page {page_no} solve attempt #{solve_idx}: "
+                    f"page {page_no} solve attempt #{solve_attempt}: "
                     f"required_chunks={required_end + 1} "
                     f"optional_chunks={[optional_idx + 1] if optional_pool else []} "
                     f"required={len(required_ids)} optional={len(optional_pool)} "
                     f"forced={len(forced) if forced is not None else 0} "
                     f"solver_time={solve_cfg.page_time:.3f} "
-                    f"seed={seed + solve_idx}"
+                    f"seed={seed + solve_attempt}"
                 ),
             )
 
+            solve_start = time.perf_counter()
             solved = _solve_single_page_pool(
                 solve_pool,
                 solve_cfg,
-                seed=seed + solve_idx,
+                seed=seed + solve_attempt,
                 optimize=True,
                 force_selected_ids=forced,
                 required_photo_ids=required_ids,
                 satisfy_photo_ids=optional_ids,
             )
+            solve_duration = time.perf_counter() - solve_start
             solve_idx += 1
+            if solved is not None and rough_pass_records is not None:
+                rough_pass_records.append(
+                    {
+                        "ts": dt.datetime.utcnow().isoformat() + "Z",
+                        "page_no": page_no,
+                        "solve_attempt": solve_attempt,
+                        "seed": seed + solve_attempt,
+                        "required_chunks": required_end + 1,
+                        "optional_chunks": [optional_idx + 1] if optional_pool else [],
+                        "required_count": len(required_ids),
+                        "optional_count": len(optional_pool),
+                        "forced_count": len(forced) if forced is not None else 0,
+                        "page_time": solve_cfg.page_time,
+                        "duration_s": solve_duration,
+                        "selected_count": 0,
+                    }
+                )
+
             if solved is None:
                 _debug_pool_progress(
                     cfg,
@@ -2649,6 +2672,8 @@ def plan_pages_for_photos(
             selected_ids = solved.selected_photo_ids
             if not selected_ids:
                 raise RuntimeError("Page solver produced empty selection")
+            if rough_pass_records is not None and rough_pass_records:
+                rough_pass_records[-1]["selected_count"] = len(selected_ids)
             best_solved = solved
 
             optional_placed = (
@@ -3146,6 +3171,80 @@ def write_pages_json(path: Path, pages: list[PageLayout], cfg: Config) -> None:
     path.write_text(json.dumps(pages_to_json(pages, cfg), indent=2), "utf-8")
 
 
+def append_rough_stats_jsonl(path: Path, records: list[dict[str, Any]]) -> int:
+    if not records:
+        return 0
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fp:
+        for rec in records:
+            fp.write(json.dumps(rec))
+            fp.write("\n")
+
+    return len(records)
+
+
+def _print_rough_time_histogram(durations: list[float]) -> None:
+    if not durations:
+        return
+
+    count = len(durations)
+    durations_sorted = sorted(durations)
+    min_d = durations_sorted[0]
+    max_d = durations_sorted[-1]
+    mean_d = sum(durations_sorted) / count
+
+    def _quantile(p: float) -> float:
+        idx = int((count - 1) * p)
+        if idx < 0:
+            return durations_sorted[0]
+        if idx >= count:
+            return durations_sorted[-1]
+        return durations_sorted[idx]
+
+    p50 = _quantile(0.50)
+    p95 = _quantile(0.95)
+    print(
+        (
+            f"rough timing summary: samples={count} "
+            f"min={min_d:.3f} max={max_d:.3f} mean={mean_d:.3f} "
+            f"p50={p50:.3f} p95={p95:.3f}"
+        ),
+        file=sys.stderr,
+    )
+
+    bins = 10
+    if max_d == min_d:
+        print("rough timing histogram:", file=sys.stderr)
+        print(
+            f"{min_d:.3f}-{max_d:.3f}: {'#' * count} ({count})",
+            file=sys.stderr,
+        )
+        return
+
+    bucket = (max_d - min_d) / bins
+    hist = [0] * bins
+    for duration in durations:
+        idx = int((duration - min_d) / bucket)
+        if idx >= bins:
+            idx = bins - 1
+        hist[idx] += 1
+
+    max_count = max(hist)
+    scale = 40 // max_count if max_count > 40 else 1
+    if scale == 0:
+        scale = 1
+    print("rough timing histogram (seconds):", file=sys.stderr)
+    for i, value in enumerate(hist):
+        lo = min_d + (bucket * i)
+        hi = lo + bucket if i + 1 < bins else max_d
+        bar = "#" * (value // scale)
+        print(
+            f" {lo:.3f}-{hi:.3f}: {bar:<40} ({value})",
+            file=sys.stderr,
+        )
+
+
 # --------------------------- CLI ---------------------------
 
 
@@ -3392,6 +3491,7 @@ def main(argv: list[str]) -> int:
     insert_hero_pages = True
     stream_jpg_pages = False
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None
+    rough_pass_records: list[dict[str, Any]] = []
 
     if resume_path is not None:
         try:
@@ -3571,6 +3671,7 @@ def main(argv: list[str]) -> int:
                 seed=int(args.seed),
                 max_pages=args.pages,
                 on_committed_page=terminal_writer,
+                rough_pass_records=rough_pass_records,
             )
         else:
             from photobook.lower_bound import solve_pages_lower_bound
@@ -3632,6 +3733,15 @@ def main(argv: list[str]) -> int:
     # Render
     if cfg.debug_ascii:
         render_ascii_debug(pages, cfg)
+
+    rough_stats_path = out_dir / "rough.jsonl"
+    if rough_time > 0.0 and rough_pass_records:
+        wrote = append_rough_stats_jsonl(
+            rough_stats_path,
+            rough_pass_records,
+        )
+        print(f"Wrote rough solve stats: {rough_stats_path} (+{wrote})", file=sys.stderr)
+        _print_rough_time_histogram([r["duration_s"] for r in rough_pass_records])
 
     if not cfg.render:
         return 0
