@@ -2029,6 +2029,7 @@ def _solve_single_page_pool(
     require_all: bool = False,
     force_selected_ids: Optional[set[int]] = None,
     required_photo_ids: Optional[set[int]] = None,
+    satisfy_photo_ids: Optional[set[int]] = None,
 ) -> Optional[_SinglePagePoolSolveResult]:
     if not photos:
         return _SinglePagePoolSolveResult(
@@ -2425,7 +2426,27 @@ def _solve_single_page_pool(
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = cfg.page_time
     solver.parameters.random_seed = seed
-    status = solver.Solve(model)
+    satisfy_ids = set(satisfy_photo_ids or set())
+    satisfy_indices = [i for i, p in enumerate(photos) if p.id in satisfy_ids]
+
+    callback = None
+    if satisfy_indices:
+
+        class _SatisfyPhotosCallback(cp_model.CpSolverSolutionCallback):
+            def __init__(self, use_vars: list[Any], satisfy_var_indices: list[int]):
+                cp_model.CpSolverSolutionCallback.__init__(self)
+                self._use_vars = use_vars
+                self._satisfy_var_indices = satisfy_var_indices
+
+            def on_solution_callback(self) -> None:
+                if all(self.Value(self._use_vars[idx]) for idx in self._satisfy_var_indices):
+                    self.StopSearch()
+
+        callback = _SatisfyPhotosCallback(use, satisfy_indices)
+    if callback is not None:
+        status = solver.Solve(model, callback)
+    else:
+        status = solver.Solve(model)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return None
 
@@ -2548,8 +2569,6 @@ def plan_pages_for_photos(
         forced = pinned_remaining if not pages and pinned_remaining else None
         solved = None
         best_solved: _SinglePagePoolSolveResult | None = None
-        best_coverage = -1.0
-        growth_pass = True
 
         def _lower_bound_fallback() -> _SinglePagePoolSolveResult:
             nonlocal solve_idx
@@ -2579,24 +2598,15 @@ def plan_pages_for_photos(
 
         while True:
             optional_idx = required_end + 1
-            required_pool = [
-                photo for chunk in day_chunks[: required_end + 1] for photo in chunk
-            ]
+            required_pool = [photo for chunk in day_chunks[: required_end + 1] for photo in chunk]
             optional_pool: list[Photo] = []
             if optional_idx < len(day_chunks):
                 optional_pool = day_chunks[optional_idx]
 
             solve_pool = required_pool + optional_pool
             required_ids = {p.id for p in required_pool}
-            growth_window = bool(optional_pool) and (optional_idx + 1 < len(day_chunks))
-            solve_page_time = cfg.page_time / 2 if growth_pass and growth_window else cfg.page_time
-            if solve_page_time == cfg.page_time:
-                solve_cfg = cfg
-            else:
-                import copy
-
-                solve_cfg = copy.copy(cfg)
-                solve_cfg.page_time = solve_page_time
+            optional_ids = {p.id for p in optional_pool}
+            solve_cfg = cfg
             _debug_pool_progress(
                 cfg,
                 (
@@ -2616,6 +2626,7 @@ def plan_pages_for_photos(
                 seed=seed + solve_idx,
                 force_selected_ids=forced,
                 required_photo_ids=required_ids,
+                satisfy_photo_ids=optional_ids,
             )
             solve_idx += 1
             if solved is None:
@@ -2630,49 +2641,40 @@ def plan_pages_for_photos(
                     )
                     solved = best_solved
                 else:
-                    _debug_pool_progress(
-                        cfg,
-                        f"page {page_no}: no prior solve, falling back to lower-bound page",
-                    )
                     solved = _lower_bound_fallback()
                 break
 
             selected_ids = solved.selected_photo_ids
-            cover = calculate_page_coverage(solved.page, cfg)
-            if cover > best_coverage:
-                best_coverage = cover
-                best_solved = solved
             if not selected_ids:
                 raise RuntimeError("Page solver produced empty selection")
+            best_solved = solved
 
             optional_placed = (
                 not optional_pool
                 or all(photo.id in selected_ids for photo in optional_pool)
             )
-            if optional_pool and optional_placed and growth_pass and growth_window:
+            if optional_pool and optional_placed:
                 _debug_pool_progress(
                     cfg,
                     (
                         f"page {page_no}: optional block {optional_idx + 1} "
-                        f"fully placed (size={len(optional_pool)}); expanding window"
+                        f"fully placed (size={len(optional_pool)}); "
+                        "expanding window"
                     ),
                 )
-                required_end += 1
-                continue
-
-            if optional_pool and not optional_placed:
+            elif optional_pool:
+                placed = sum(1 for photo in optional_pool if photo.id in selected_ids)
                 _debug_pool_progress(
                     cfg,
                     (
                         f"page {page_no}: optional block {optional_idx + 1} "
-                        f"partially placed "
-                        f"({sum(1 for photo in optional_pool if photo.id in selected_ids)}/{len(optional_pool)}); "
+                        f"partially placed ({placed}/{len(optional_pool)}); "
                         "carrying remaining to next page"
                     ),
                 )
-                if growth_pass and growth_window:
-                    growth_pass = False
-                    continue
+            if optional_pool and optional_placed and (optional_idx + 1 < len(day_chunks)):
+                required_end += 1
+                continue
             break
 
         if solved is None:
