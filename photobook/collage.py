@@ -794,7 +794,7 @@ class CPSatPlacer:
         # Overlap and Face Constraints
         ij_areas = {}  # (i, j) -> IntVar for area of i.outer intersecting j.inner
         areas_outside = []  # Index i -> area of photo i outside live rect
-        v_areas = []  # Index i -> visible area used for solver objective (outer ∩ live_rect)
+        v_areas = []  # Index i -> visible inner area used for diagnostics (inner ∩ live_rect)
         photo_contact_lengths: list[Any] = []
         photo_contact_bounds: list[int] = []
 
@@ -870,23 +870,24 @@ class CPSatPlacer:
             v_area = model.NewIntVar(0, inner_area, f"va_{i}")
             model.AddMultiplicationEquality(v_area, [v_w, v_h])
 
-            # Coverage objective: visible outer rect (including photo margin) in live area.
+            # Coverage objective bookkeeping for single-page visibility
+            # (inner rect, diagnostics only in this class).
             o_v_x_start = model.NewIntVar(l_min_x, l_max_x, f"ovx_s_{i}")
             o_v_x_end = model.NewIntVar(l_min_x, l_max_x, f"ovx_e_{i}")
             o_v_y_start = model.NewIntVar(l_min_y, l_max_y, f"ovy_s_{i}")
             o_v_y_end = model.NewIntVar(l_min_y, l_max_y, f"ovy_e_{i}")
 
-            model.AddMaxEquality(o_v_x_start, [l_min_x, x[i]])
-            model.AddMinEquality(o_v_x_end, [l_max_x, x[i] + outer_w])
-            model.AddMaxEquality(o_v_y_start, [l_min_y, y[i]])
-            model.AddMinEquality(o_v_y_end, [l_max_y, y[i] + outer_h])
+            model.AddMaxEquality(o_v_x_start, [l_min_x, ix_start])
+            model.AddMinEquality(o_v_x_end, [l_max_x, ix_start + inner_w])
+            model.AddMaxEquality(o_v_y_start, [l_min_y, iy_start])
+            model.AddMinEquality(o_v_y_end, [l_max_y, iy_start + inner_h])
 
-            o_v_w = model.NewIntVar(0, outer_w, f"ovw_{i}")
-            o_v_h = model.NewIntVar(0, outer_h, f"ovh_{i}")
+            o_v_w = model.NewIntVar(0, inner_w, f"ovw_{i}")
+            o_v_h = model.NewIntVar(0, inner_h, f"ovh_{i}")
             model.Add(o_v_w == o_v_x_end - o_v_x_start)
             model.Add(o_v_h == o_v_y_end - o_v_y_start)
 
-            o_v_area = model.NewIntVar(0, outer_area, f"ova_{i}")
+            o_v_area = model.NewIntVar(0, inner_area, f"iva_{i}")
             model.AddMultiplicationEquality(o_v_area, [o_v_w, o_v_h])
             v_areas.append(o_v_area)
 
@@ -1124,7 +1125,7 @@ class CPSatPlacer:
             model.Add(total_ij_occlusion == 0)
 
         if single_page:
-            # Exact union of outer rectangles in live area for single-page optimization.
+            # Exact union of inner rectangles in live area for single-page optimization.
             live_x1, live_y1 = self.lm, self.lm
             live_x2, live_y2 = self.page_w - self.lm, self.page_h - self.lm
             live_w = live_x2 - live_x1
@@ -1146,17 +1147,23 @@ class CPSatPlacer:
                             )
                             in_y_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_end")
 
-                            model.Add(x[i] <= cell_x).OnlyEnforceIf(in_x_start)
-                            model.Add(x[i] > cell_x).OnlyEnforceIf(in_x_start.Not())
-                            model.Add(x[i] + p.outer_w_grid > cell_x).OnlyEnforceIf(in_x_end)
-                            model.Add(x[i] + p.outer_w_grid <= cell_x).OnlyEnforceIf(
+                            inner_x0 = x[i] + cfg.margin_grid
+                            inner_y0 = y[i] + cfg.margin_grid
+                            model.Add(inner_x0 <= cell_x).OnlyEnforceIf(in_x_start)
+                            model.Add(inner_x0 > cell_x).OnlyEnforceIf(in_x_start.Not())
+                            model.Add(
+                                inner_x0 + p.inner_w_grid > cell_x
+                            ).OnlyEnforceIf(in_x_end)
+                            model.Add(inner_x0 + p.inner_w_grid <= cell_x).OnlyEnforceIf(
                                 in_x_end.Not()
                             )
 
-                            model.Add(y[i] <= cell_y).OnlyEnforceIf(in_y_start)
-                            model.Add(y[i] > cell_y).OnlyEnforceIf(in_y_start.Not())
-                            model.Add(y[i] + p.outer_h_grid > cell_y).OnlyEnforceIf(in_y_end)
-                            model.Add(y[i] + p.outer_h_grid <= cell_y).OnlyEnforceIf(
+                            model.Add(inner_y0 <= cell_y).OnlyEnforceIf(in_y_start)
+                            model.Add(inner_y0 > cell_y).OnlyEnforceIf(in_y_start.Not())
+                            model.Add(
+                                inner_y0 + p.inner_h_grid > cell_y
+                            ).OnlyEnforceIf(in_y_end)
+                            model.Add(inner_y0 + p.inner_h_grid <= cell_y).OnlyEnforceIf(
                                 in_y_end.Not()
                             )
 
@@ -2027,6 +2034,7 @@ def _solve_single_page_pool(
     *,
     seed: int,
     require_all: bool = False,
+    optimize: bool = False,
     force_selected_ids: Optional[set[int]] = None,
     required_photo_ids: Optional[set[int]] = None,
     satisfy_photo_ids: Optional[set[int]] = None,
@@ -2362,66 +2370,59 @@ def _solve_single_page_pool(
             model.Add(total_occluded <= overlap_limit).OnlyEnforceIf(use[j])
             model.Add(total_occluded == 0).OnlyEnforceIf(use[j].Not())
 
-    live_w = live_x2 - live_x1
-    live_h = live_y2 - live_y1
-    live_area = live_w * live_h
-    cell_covered_vars: list[Any] = []
-    for cell_y in range(live_y1, live_y2):
-        for cell_x in range(live_x1, live_x2):
-            per_photo_cover: list[Any] = []
-            for i, p in enumerate(photos):
-                in_x_start = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_x_start")
-                in_x_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_x_end")
-                in_y_start = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_start")
-                in_y_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_end")
+    if optimize:
+        live_w = live_x2 - live_x1
+        live_h = live_y2 - live_y1
+        live_area = live_w * live_h
+        cell_covered_vars: list[Any] = []
+        for cell_y in range(live_y1, live_y2):
+            for cell_x in range(live_x1, live_x2):
+                per_photo_cover: list[Any] = []
+                for i, p in enumerate(photos):
+                    in_x_start = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_x_start")
+                    in_x_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_x_end")
+                    in_y_start = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_start")
+                    in_y_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_end")
 
-                model.Add(x[i] <= cell_x).OnlyEnforceIf(in_x_start)
-                model.Add(x[i] > cell_x).OnlyEnforceIf(in_x_start.Not())
-                model.Add(x[i] + p.outer_w_grid > cell_x).OnlyEnforceIf(in_x_end)
-                model.Add(x[i] + p.outer_w_grid <= cell_x).OnlyEnforceIf(
-                    in_x_end.Not()
+                    model.Add(x[i] + cfg.margin_grid <= cell_x).OnlyEnforceIf(in_x_start)
+                    model.Add(x[i] + cfg.margin_grid > cell_x).OnlyEnforceIf(in_x_start.Not())
+                    model.Add(
+                        x[i] + cfg.margin_grid + p.inner_w_grid > cell_x
+                    ).OnlyEnforceIf(in_x_end)
+                    model.Add(
+                        x[i] + cfg.margin_grid + p.inner_w_grid <= cell_x
+                    ).OnlyEnforceIf(in_x_end.Not())
+                    model.Add(y[i] + cfg.margin_grid <= cell_y).OnlyEnforceIf(in_y_start)
+                    model.Add(y[i] + cfg.margin_grid > cell_y).OnlyEnforceIf(in_y_start.Not())
+                    model.Add(
+                        y[i] + cfg.margin_grid + p.inner_h_grid > cell_y
+                    ).OnlyEnforceIf(in_y_end)
+                    model.Add(
+                        y[i] + cfg.margin_grid + p.inner_h_grid <= cell_y
+                    ).OnlyEnforceIf(in_y_end.Not())
+
+                    covers_cell = model.NewBoolVar(
+                        f"cell_{cell_x}_{cell_y}_p{i}_cover"
+                    )
+                    _equiv_and(
+                        covers_cell,
+                        [use[i], in_x_start, in_x_end, in_y_start, in_y_end],
+                    )
+                    per_photo_cover.append(covers_cell)
+
+                covered = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_covered")
+                model.AddBoolOr(per_photo_cover).OnlyEnforceIf(covered)
+                model.AddBoolAnd([p.Not() for p in per_photo_cover]).OnlyEnforceIf(
+                    covered.Not()
                 )
-                model.Add(y[i] <= cell_y).OnlyEnforceIf(in_y_start)
-                model.Add(y[i] > cell_y).OnlyEnforceIf(in_y_start.Not())
-                model.Add(y[i] + p.outer_h_grid > cell_y).OnlyEnforceIf(in_y_end)
-                model.Add(y[i] + p.outer_h_grid <= cell_y).OnlyEnforceIf(
-                    in_y_end.Not()
-                )
+                cell_covered_vars.append(covered)
 
-                covers_cell = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_cover")
-                _equiv_and(
-                    covers_cell,
-                    [use[i], in_x_start, in_x_end, in_y_start, in_y_end],
-                )
-                per_photo_cover.append(covers_cell)
+        coverage_score = model.NewIntVar(0, live_area, "cov_score_pool")
+        model.Add(coverage_score == sum(cell_covered_vars))
 
-            covered = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_covered")
-            model.AddBoolOr(per_photo_cover).OnlyEnforceIf(covered)
-            model.AddBoolAnd([p.Not() for p in per_photo_cover]).OnlyEnforceIf(
-                covered.Not()
-            )
-            cell_covered_vars.append(covered)
-
-    coverage_score = model.NewIntVar(0, live_area, "cov_score_pool")
-    model.Add(coverage_score == sum(cell_covered_vars))
-
-    edge_score = _build_selected_edge_score(model, x, y, use)
-    pair_contact_bound = sum(photo_contact_bounds)
-    contact_bound = 2 * (page_w + page_h) * len(photos) + pair_contact_bound
-    contact_score = model.NewIntVar(0, contact_bound, "contact_score_pool")
-    model.Add(contact_score == edge_score + sum(photo_contact_lengths))
-
-    primary_max = live_area * 1000 + contact_bound
-    primary_score = model.NewIntVar(0, primary_max, "primary_score")
-    model.Add(primary_score == coverage_score * 1000 + contact_score)
-    selected_count_var = model.NewIntVar(0, len(photos), "selected_count_pool")
-    model.Add(selected_count_var == sum(use))
-
-    objective_weight = len(photos) + 1
-    objective_max = primary_max * objective_weight + len(photos)
-    objective_score = model.NewIntVar(0, objective_max, "objective_score_pool")
-    model.Add(objective_score == primary_score * objective_weight + selected_count_var)
-    model.Maximize(objective_score)
+        selected_count_var = model.NewIntVar(0, len(photos), "selected_count_pool")
+        model.Add(selected_count_var == sum(use))
+        model.Maximize(selected_count_var)
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = cfg.page_time
@@ -2624,6 +2625,7 @@ def plan_pages_for_photos(
                 solve_pool,
                 solve_cfg,
                 seed=seed + solve_idx,
+                optimize=True,
                 force_selected_ids=forced,
                 required_photo_ids=required_ids,
                 satisfy_photo_ids=optional_ids,
@@ -3233,12 +3235,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     p.add_argument(
-        "--processes",
-        type=int,
-        default=max(1, (os.cpu_count() or 2) - 1),
-        help="Number of worker processes used by lower-bound planner only (default: cpu_count-1).",
-    )
-    p.add_argument(
         "--threads",
         type=int,
         default=min(32, (os.cpu_count() or 8) * 2),
@@ -3583,7 +3579,6 @@ def main(argv: list[str]) -> int:
                 regular_metas_set,
                 cfg,
                 seed=int(args.seed),
-                processes=int(args.processes),
                 max_pages=args.pages,
                 on_committed_page=terminal_writer,
             )
