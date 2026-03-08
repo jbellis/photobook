@@ -14,9 +14,9 @@ from photobook.collage import (
     Config,
     calculate_page_coverage,
     _covered_grid_cells_for_page,
-    _build_incremental_day_chunks,
     find_optimal_insertion,
     _embiggen_photos_to_reverse,
+    _build_day_chunks,
     _solve_single_page_pool,
     Placement,
     PageLayout,
@@ -32,6 +32,24 @@ from photobook.collage import (
     reflow_pages_with_page_time,
     plan_pages_for_photos,
 )
+
+
+def make_lb_page(photos: list[Photo]) -> PageLayout:
+    return PageLayout(
+        [
+            Placement(
+                photo_id=photo.id,
+                path=photo.path,
+                face_count=photo.face_count,
+                outer=GridRect(0, 0, photo.outer_w_grid, photo.outer_h_grid),
+                inner=GridRect(1, 1, photo.inner_w_grid, photo.inner_h_grid),
+                face_rects_page=[],
+                face_safe_rects_page=[],
+                inner_area=photo.inner_w_grid * photo.inner_h_grid,
+            )
+            for photo in photos
+        ]
+    )
 
 
 def _coverage_ratio_for_single_placement(placement: Placement, cfg: Config) -> float:
@@ -234,6 +252,9 @@ def test_plan_pages_stops_when_max_pages_reached(monkeypatch: pytest.MonkeyPatch
     cfg = Config()
     photos = [make_test_photo(i) for i in range(6)]
 
+    def _fake_lb(remaining: list[Photo], *_args, **_kwargs) -> list[PageLayout]:
+        return [make_lb_page([remaining[0]])]
+
     def _fake_solver(
         pool: list[Photo],
         _cfg: Config,
@@ -249,50 +270,51 @@ def test_plan_pages_stops_when_max_pages_reached(monkeypatch: pytest.MonkeyPatch
             selected_photo_ids={pool[0].id},
         )
 
+    monkeypatch.setattr(
+        "photobook.lower_bound.solve_pages_lower_bound", _fake_lb
+    )
     monkeypatch.setattr(collage, "_solve_single_page_pool", _fake_solver)
     pages = plan_pages_for_photos(photos, cfg, seed=1, max_pages=2)
 
     assert len(pages) == 2
 
 
-def test_plan_pages_writes_checkpoint_on_solver_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_plan_pages_raises_when_solver_fails(monkeypatch: pytest.MonkeyPatch):
     cfg = Config()
-    cfg.checkpoint_dir = tmp_path
     photos = [make_test_photo(0)]
+
+    def _fake_lb(remaining: list[Photo], *_args, **_kwargs) -> list[PageLayout]:
+        return [make_lb_page([remaining[0]])]
 
     def _always_fail(*args, **kwargs):
         return None
 
+    monkeypatch.setattr(
+        "photobook.lower_bound.solve_pages_lower_bound", _fake_lb
+    )
     monkeypatch.setattr(collage, "_solve_single_page_pool", _always_fail)
 
-    with pytest.raises(RuntimeError, match="Incremental pool solver failed"):
+    with pytest.raises(RuntimeError, match="Page solver failed"):
         plan_pages_for_photos(photos, cfg, seed=42)
-
-    checkpoints = list(tmp_path.glob("incremental_pool_checkpoint_*.json"))
-    assert len(checkpoints) == 1
-
-    payload = json.loads(checkpoints[0].read_text("utf-8"))
-    assert payload["reason"] == "solver_no_feasible_page"
-    assert payload["active_pool_count"] == 1
-    assert payload["active_pool"][0]["photo_id"] == photos[0].id
-    assert payload["remaining_chunk_sizes"] == []
 
 
 def test_plan_pages_debug_output_shows_solver_progress_on_failure(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ):
     cfg = Config()
     cfg.debug_ascii = True
-    cfg.checkpoint_dir = tmp_path
     photos = [make_test_photo(0)]
+
+    def _fake_lb(remaining: list[Photo], *_args, **_kwargs) -> list[PageLayout]:
+        return [make_lb_page([remaining[0]])]
 
     def _always_fail(*args, **kwargs):
         return None
 
+    monkeypatch.setattr(
+        "photobook.lower_bound.solve_pages_lower_bound", _fake_lb
+    )
     monkeypatch.setattr(collage, "_solve_single_page_pool", _always_fail)
 
     with pytest.raises(RuntimeError):
@@ -300,24 +322,20 @@ def test_plan_pages_debug_output_shows_solver_progress_on_failure(
 
     err = capsys.readouterr().err
     assert "[plan] start planning:" in err
-    assert "[plan] D'=1: skipping probe; full solve with required day 1 only" in err
+    assert "[plan] lower-bound spans chunks" in err
     assert "[plan] solver failed:" in err
 
 
-def test_build_incremental_day_chunks_caps_add_step_to_ten():
+def test_build_day_chunks_caps_at_five_photos():
     day0 = dt.datetime(2024, 1, 1, 12, 0, 0)
-    day1 = dt.datetime(2024, 1, 2, 12, 0, 0)
     photos = [
         make_test_photo(i, capture_dt=day0 + dt.timedelta(seconds=i)) for i in range(25)
-    ] + [
-        make_test_photo(100 + i, capture_dt=day1 + dt.timedelta(seconds=i))
-        for i in range(3)
     ]
 
-    chunks = _build_incremental_day_chunks(photos, max_add_per_step=10)
+    chunks = _build_day_chunks(photos)
     chunk_sizes = [len(chunk) for chunk in chunks]
 
-    assert chunk_sizes == [10, 10, 5, 3]
+    assert chunk_sizes == [5, 5, 5, 5, 5]
     assert all(len({p.day for p in chunk}) == 1 for chunk in chunks)
 
 
@@ -337,7 +355,7 @@ def test_single_page_pool_solver_honors_required_photo_ids():
     assert photos[0].id in solved.selected_photo_ids
 
 
-def test_plan_pages_probe_pass_uses_d_plus_one_required_prefix(
+def test_plan_pages_retries_when_optional_day_is_fully_placed(
     monkeypatch: pytest.MonkeyPatch,
 ):
     cfg = Config()
@@ -346,8 +364,9 @@ def test_plan_pages_probe_pass_uses_d_plus_one_required_prefix(
         make_test_photo(i, capture_dt=base + dt.timedelta(days=i)) for i in range(4)
     ]
 
-    monkeypatch.setattr(collage, "_prefix_chunks_for_area", lambda *_args, **_kwargs: 2)
-    monkeypatch.setattr(collage, "_probe_prefix_fit", lambda *_args, **_kwargs: True)
+    def _fake_lb(remaining: list[Photo], *_args, **_kwargs) -> list[PageLayout]:
+        return [make_lb_page(remaining[:2])]
+
     calls: list[dict[str, object]] = []
 
     def _fake_solver(
@@ -359,58 +378,49 @@ def test_plan_pages_probe_pass_uses_d_plus_one_required_prefix(
         force_selected_ids: set[int] | None = None,
         required_photo_ids: set[int] | None = None,
     ):
-        del _cfg, seed, force_selected_ids
+        del _cfg, seed, force_selected_ids, require_all
         calls.append(
             {
-                "ids": [p.id for p in pool],
-                "require_all": require_all,
+                "pool": [p.id for p in pool],
                 "required_photo_ids": set(required_photo_ids or set()),
             }
         )
-        if require_all:
-            return collage._SinglePagePoolSolveResult(
-                page=PageLayout(placements=[]),
-                selected_photo_ids={p.id for p in pool},
-            )
         required = set(required_photo_ids or set())
+        optional = [p.id for p in pool if p.id not in required]
+        selected = set(required)
+        if len(calls) == 1 and optional:
+            selected.update(optional)
         return collage._SinglePagePoolSolveResult(
             page=PageLayout(placements=[]),
-            selected_photo_ids=required if required else {pool[0].id},
+            selected_photo_ids=selected if selected else {pool[0].id},
         )
 
+    monkeypatch.setattr(
+        "photobook.lower_bound.solve_pages_lower_bound", _fake_lb
+    )
     monkeypatch.setattr(collage, "_solve_single_page_pool", _fake_solver)
-    pages = plan_pages_for_photos(photos, cfg, seed=9, max_pages=1)
+    pages = plan_pages_for_photos(photos, cfg, seed=5, max_pages=1)
 
     assert len(pages) == 1
-    assert len(calls) == 1
-    assert calls[0]["ids"] == [0, 1, 2]
+    assert len(calls) == 2
+    assert calls[0]["pool"] == [0, 1, 2]
     assert calls[0]["required_photo_ids"] == {0, 1}
+    assert calls[1]["pool"] == [0, 1, 2, 3]
+    assert calls[1]["required_photo_ids"] == {0, 1, 2}
 
 
-def test_plan_pages_probe_fail_binary_search_uses_best_prefix(
+def test_plan_pages_stops_optional_expansion_when_optional_day_not_fully_placed(
     monkeypatch: pytest.MonkeyPatch,
 ):
     cfg = Config()
     base = dt.datetime(2024, 1, 1, 12, 0, 0)
     photos = [
-        make_test_photo(i, capture_dt=base + dt.timedelta(days=i)) for i in range(5)
+        make_test_photo(i, capture_dt=base + dt.timedelta(days=i)) for i in range(4)
     ]
 
-    monkeypatch.setattr(collage, "_prefix_chunks_for_area", lambda *_args, **_kwargs: 4)
-    probe_calls: list[int] = []
+    def _fake_lb(remaining: list[Photo], *_args, **_kwargs) -> list[PageLayout]:
+        return [make_lb_page(remaining[:2])]
 
-    def _fake_probe(
-        _chunks: list[list[Photo]],
-        prefix_count: int,
-        _cfg: Config,
-        seed: int,
-        force_selected_ids: set[int] | None,
-    ) -> bool:
-        del seed, force_selected_ids
-        probe_calls.append(prefix_count)
-        return prefix_count <= 2
-
-    monkeypatch.setattr(collage, "_probe_prefix_fit", _fake_probe)
     calls: list[dict[str, object]] = []
 
     def _fake_solver(
@@ -422,10 +432,10 @@ def test_plan_pages_probe_fail_binary_search_uses_best_prefix(
         force_selected_ids: set[int] | None = None,
         required_photo_ids: set[int] | None = None,
     ):
-        del _cfg, seed, require_all, force_selected_ids
+        del _cfg, seed, force_selected_ids, require_all
         calls.append(
             {
-                "ids": [p.id for p in pool],
+                "pool": [p.id for p in pool],
                 "required_photo_ids": set(required_photo_ids or set()),
             }
         )
@@ -435,14 +445,16 @@ def test_plan_pages_probe_fail_binary_search_uses_best_prefix(
             selected_photo_ids=required if required else {pool[0].id},
         )
 
+    monkeypatch.setattr(
+        "photobook.lower_bound.solve_pages_lower_bound", _fake_lb
+    )
     monkeypatch.setattr(collage, "_solve_single_page_pool", _fake_solver)
-    pages = plan_pages_for_photos(photos, cfg, seed=5, max_pages=1)
+    pages = plan_pages_for_photos(photos, cfg, seed=6, max_pages=2)
 
-    assert len(pages) == 1
-    assert probe_calls == [4, 2, 3]
-    assert len(calls) == 1
-    assert calls[0]["ids"] == [0, 1, 2]
-    assert calls[0]["required_photo_ids"] == {0, 1}
+    assert len(pages) == 2
+    assert len(calls) == 2
+    assert calls[0]["pool"] == [0, 1, 2]
+    assert calls[1]["pool"] == [2, 3]
 
 
 def test_parse_args_time_flags():
