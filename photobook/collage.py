@@ -1738,6 +1738,7 @@ def _embiggen_photos_to_reverse(
     debug: bool = False,
     page_no: int = 0,
     reverse_scale: float | None = None,
+    target_indices: Optional[set[int]] = None,
 ) -> tuple[list[Photo], bool]:
     if covered_ratio <= 0.0 or covered_ratio >= 1.0:
         return photos, False
@@ -1756,6 +1757,8 @@ def _embiggen_photos_to_reverse(
     scaled_count = 0
     capped_count = 0
     total_count = len(photos)
+    selected_ids = None if target_indices is None else set(target_indices)
+    selected_count = total_count if selected_ids is None else len(selected_ids)
 
     if debug:
         uncovered_ratio = clamp(1.0 - covered_ratio, 0.0, 1.0)
@@ -1774,6 +1777,10 @@ def _embiggen_photos_to_reverse(
     embiggened: list[Photo] = []
     did_change = False
     for photo in photos:
+        if selected_ids is not None and photo.id not in selected_ids:
+            embiggened.append(photo)
+            continue
+
         max_allowed = _max_scale_to_keep_300_dpi(photo, cfg)
         scale_factor = min(reverse_scale, max_allowed)
         scaled = _scaled_page_photo(photo, cfg, scale_factor)
@@ -1804,7 +1811,7 @@ def _embiggen_photos_to_reverse(
 
     if debug:
         if not did_change:
-            if capped_count >= total_count:
+            if selected_count >= total_count and capped_count >= total_count:
                 print(
                     f"Page {page_no}: Reflow request {max_scale_requested:.3f} "
                     "did not grow any photo (all capped to <=1.000 by DPI/page constraints)"
@@ -1812,12 +1819,12 @@ def _embiggen_photos_to_reverse(
             else:
                 print(
                     f"Page {page_no}: Reflow request {max_scale_requested:.3f} "
-                    f"grew {scaled_count}/{total_count} photos"
+                    f"did not grow any photo (selected {scaled_count}/{selected_count})"
                 )
         else:
             print(
                 f"Page {page_no}: Reflow request {max_scale_requested:.3f} "
-                f"grew {scaled_count}/{total_count} photos"
+                f"grew {scaled_count}/{selected_count} photos"
             )
         if dpi_limited:
             print(f"Page {page_no}: DPI-limited photos: " + ", ".join(dpi_limited))
@@ -1842,12 +1849,15 @@ def reflow_pages_with_page_time(
     reflow_terminal: bool,
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
     page_time: float | None = None,
+    rough_time: float | None = None,
 ) -> list[PageLayout]:
-    """Run a second pass to re-solve each page individually with page_time budget."""
+    """Run an iterative re-solve pass then one final solve."""
     if not pages:
         return pages
 
-    solve_time = cfg.page_time if page_time is None else page_time
+    final_solve_time = cfg.page_time if page_time is None else page_time
+    rough_solve_time = cfg.page_time if rough_time is None else rough_time
+
     target_pages = pages if reflow_terminal else pages[:-1]
     refined: list[PageLayout] = []
 
@@ -1856,7 +1866,7 @@ def reflow_pages_with_page_time(
         if on_committed_page is not None:
             on_committed_page(page, len(refined) - 1)
 
-    if solve_time <= 0:
+    if final_solve_time <= 0 and rough_solve_time <= 0:
         for idx, page in enumerate(pages):
             _emit(page)
         return pages
@@ -1880,9 +1890,13 @@ def reflow_pages_with_page_time(
         incoming_cover = calculate_page_coverage(page, cfg)
         import copy
 
-        solve_cfg = copy.copy(cfg)
-        solve_cfg.page_time = solve_time
-        first_pass = _solve_single_page_with_budget(page_photos, solve_cfg)
+        rough_solve_cfg = copy.copy(cfg)
+        rough_solve_cfg.page_time = rough_solve_time
+
+        final_solve_cfg = copy.copy(cfg)
+        final_solve_cfg.page_time = final_solve_time
+
+        first_pass = _solve_single_page_with_budget(page_photos, rough_solve_cfg)
         if not first_pass:
             _emit(page)
             continue
@@ -1906,73 +1920,149 @@ def reflow_pages_with_page_time(
                 f"iter0_uncovered={1.0 - incoming_cover:.3f} ({inc_uncovered_sq:.2f}/{live_area:.2f} sq in)"
             )
 
-        if first_cover >= 1.0:
-            _emit(first_layout)
-            continue
-
-        reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
-        fixed_cover_for_reflow = first_cover
-        if cfg.debug_ascii:
-            print(
-                f"Page {page_num}: reflow_iter loop start: "
-                f"fixed reverse_scale={reverse_scale:.3f}, "
-                f"start_coverage={first_cover:.3f}"
-            )
-
         best_cover = first_cover
         best_layout = first_layout
         best_photos = page_photos
-        iteration = 0
-
-        while True:
-            iteration += 1
+        if first_cover < 1.0:
+            reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
+            fixed_cover_for_reflow = first_cover
             if cfg.debug_ascii:
                 print(
-                    f"Page {page_num}: iter {iteration}: incoming_coverage={best_cover:.3f}"
+                    f"Page {page_num}: reflow_iter loop start: "
+                    f"fixed reverse_scale={reverse_scale:.3f}, "
+                    f"start_coverage={first_cover:.3f}"
                 )
 
-            second_photos, did_scale = _embiggen_photos_to_reverse(
-                best_photos,
-                cfg,
-                fixed_cover_for_reflow,
-                debug=cfg.debug_ascii,
-                page_no=page_num,
-                reverse_scale=reverse_scale,
-            )
-            if not did_scale:
+            iteration = 0
+            fallback_scale_count: int | None = None
+
+            def _eligible_scaleable_photos(
+                photos_for_selection: list[Photo],
+            ) -> list[int]:
+                indices = [
+                    (i, pl)
+                    for i, pl in enumerate(photos_for_selection)
+                    if _max_scale_to_keep_300_dpi(pl, cfg) > 1.0
+                ]
+                indices.sort(key=lambda item: item[1].inner_w_px * item[1].inner_h_px)
+                return [i for i, _ in indices]
+
+            def _target_ids_for_iter(
+                photos_for_selection: list[Photo],
+            ) -> set[int]:
+                if fallback_scale_count is None:
+                    return {pl.id for pl in photos_for_selection}
+                eligible = _eligible_scaleable_photos(photos_for_selection)
+                return {
+                    photos_for_selection[i].id
+                    for i in eligible[:fallback_scale_count]
+                }
+
+            while True:
+                iteration += 1
+                if best_cover >= 0.99:
+                    if cfg.debug_ascii:
+                        print(
+                            f"Page {page_num}: iter {iteration}: stopping (99% target reached "
+                            f"at {best_cover:.3f})"
+                        )
+                    break
+
+                eligible = _eligible_scaleable_photos(best_photos)
+                if not eligible:
+                    if cfg.debug_ascii:
+                        print(
+                            f"Page {page_num}: iter {iteration}: stopping (no DPI-flexible photos)"
+                        )
+                    break
+
+                if fallback_scale_count is None:
+                    target_ids = None
+                else:
+                    target_ids = set(_target_ids_for_iter(best_photos))
+                    if fallback_scale_count <= 0 or len(target_ids) == 0:
+                        if cfg.debug_ascii:
+                            print(
+                                f"Page {page_num}: iter {iteration}: stopping "
+                                "(target subset reduced to 0)"
+                            )
+                        break
+
+                if fallback_scale_count is None:
+                    target_size_desc = "all photos"
+                else:
+                    target_size_desc = f"smallest {fallback_scale_count} scalable photos"
+
                 if cfg.debug_ascii:
                     print(
-                        f"Page {page_num}: iter {iteration}: stopping (no effective reverse scale)"
+                        f"Page {page_num}: iter {iteration}: incoming_coverage={best_cover:.3f}"
                     )
-                break
-
-            second_pass = _solve_single_page_with_budget(second_photos, solve_cfg)
-            if not second_pass:
-                if cfg.debug_ascii:
                     print(
-                        f"Page {page_num}: iter {iteration}: stopping (SAT solve failed)"
+                        f"Page {page_num}: iter {iteration}: scaling {target_size_desc}"
                     )
-                break
 
-            second_layout = second_pass[0]
-            second_cover = calculate_page_coverage(second_layout, cfg)
-            if cfg.debug_ascii:
-                second_delta = second_cover - best_cover
-                print(
-                    f"Page {page_num}: iter {iteration}: solve={second_cover:.3f} "
-                    f"(Δ{second_delta:+.3f} / {second_delta * live_area:+.2f} sq in)"
+                second_photos, did_scale = _embiggen_photos_to_reverse(
+                    best_photos,
+                    cfg,
+                    fixed_cover_for_reflow,
+                    debug=cfg.debug_ascii,
+                    page_no=page_num,
+                    reverse_scale=reverse_scale,
+                    target_indices=target_ids,
                 )
+                if not did_scale:
+                    if cfg.debug_ascii:
+                        print(
+                            f"Page {page_num}: iter {iteration}: stopping (no effective reverse scale)"
+                        )
+                    if fallback_scale_count is not None:
+                        fallback_scale_count //= 2
+                        if fallback_scale_count <= 0:
+                            break
+                        continue
+                    break
 
-            if second_cover <= best_cover:
+                second_pass = _solve_single_page_with_budget(
+                    second_photos, rough_solve_cfg
+                )
+                if not second_pass:
+                    if cfg.debug_ascii:
+                        print(
+                            f"Page {page_num}: iter {iteration}: stopping (SAT solve failed)"
+                        )
+                    break
+
+                second_layout = second_pass[0]
+                second_cover = calculate_page_coverage(second_layout, cfg)
                 if cfg.debug_ascii:
+                    second_delta = second_cover - best_cover
                     print(
-                        f"Page {page_num}: iter {iteration}: stopping (no improvement)"
+                        f"Page {page_num}: iter {iteration}: solve={second_cover:.3f} "
+                        f"(Δ{second_delta:+.3f} / {second_delta * live_area:+.2f} sq in)"
                     )
-                break
 
-            best_cover = second_cover
-            best_layout = second_layout
-            best_photos = second_photos
+                if second_cover <= best_cover:
+                    if cfg.debug_ascii:
+                        print(
+                            f"Page {page_num}: iter {iteration}: stopping (no improvement)"
+                        )
+                    if fallback_scale_count is None:
+                        fallback_scale_count = len(eligible) // 2
+                    else:
+                        fallback_scale_count //= 2
+                    if fallback_scale_count <= 0:
+                        break
+                    continue
+
+                best_cover = second_cover
+                best_layout = second_layout
+                best_photos = second_photos
+                fallback_scale_count = None
+
+        if final_solve_time > 0.0:
+            final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
+            if final_pass:
+                best_layout = final_pass[0]
 
         _emit(best_layout)
 
@@ -3691,6 +3781,7 @@ def main(argv: list[str]) -> int:
                 cfg,
                 reflow_terminal=True,
                 page_time=final_time,
+                rough_time=rough_time,
                 on_committed_page=on_committed_page,
             )
         if not pages and not (args.heros and heroes):
