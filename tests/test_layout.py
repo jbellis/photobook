@@ -241,10 +241,9 @@ def test_plan_pages_stops_when_max_pages_reached(monkeypatch: pytest.MonkeyPatch
         seed: int,
         require_all: bool = False,
         force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
     ):
-        del _cfg, seed, force_selected_ids
-        if require_all:
-            return None
+        del _cfg, seed, force_selected_ids, required_photo_ids, require_all
         return collage._SinglePagePoolSolveResult(
             page=PageLayout(placements=[]),
             selected_photo_ids={pool[0].id},
@@ -301,7 +300,7 @@ def test_plan_pages_debug_output_shows_solver_progress_on_failure(
 
     err = capsys.readouterr().err
     assert "[plan] start planning:" in err
-    assert "[plan] solve attempt #0 require_all=False" in err
+    assert "[plan] D'=1: skipping probe; full solve with required day 1 only" in err
     assert "[plan] solver failed:" in err
 
 
@@ -322,46 +321,128 @@ def test_build_incremental_day_chunks_caps_add_step_to_ten():
     assert all(len({p.day for p in chunk}) == 1 for chunk in chunks)
 
 
-def test_single_page_pool_solver_enforces_one_day_partial_selection_rule():
-    cfg = Config(page_time=0.5)
+def test_single_page_pool_solver_honors_required_photo_ids():
+    cfg = Config(page_time=2.0)
     base = dt.datetime(2024, 1, 1, 12, 0, 0)
-    photos = []
-    photo_id = 0
-    for day_offset in range(3):
-        for shot in range(3):
-            photos.append(
-                make_test_photo(
-                    photo_id,
-                    outer_w_grid=30,
-                    outer_h_grid=22,
-                    face_count=1,
-                    capture_dt=base + dt.timedelta(days=day_offset, seconds=shot),
-                )
-            )
-            photo_id += 1
+    photos = [make_test_photo(0, outer_w_grid=8, outer_h_grid=6, capture_dt=base)]
 
-    solved = _solve_single_page_pool(photos, cfg, seed=7, require_all=False)
+    solved = _solve_single_page_pool(
+        photos,
+        cfg,
+        seed=7,
+        require_all=False,
+        required_photo_ids={photos[0].id},
+    )
     assert solved is not None
-    selected = solved.selected_photo_ids
-    assert selected
+    assert photos[0].id in solved.selected_photo_ids
 
-    day_order = sorted({p.day for p in photos})
-    ids_by_day = {d: [p.id for p in photos if p.day == d] for d in day_order}
-    selected_count_by_day = [
-        len(selected.intersection(ids_by_day[d])) for d in day_order
+
+def test_plan_pages_probe_pass_uses_d_plus_one_required_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    base = dt.datetime(2024, 1, 1, 12, 0, 0)
+    photos = [
+        make_test_photo(i, capture_dt=base + dt.timedelta(days=i)) for i in range(4)
     ]
 
-    selected_day_indices = [i for i, c in enumerate(selected_count_by_day) if c > 0]
-    assert selected_day_indices == list(range(selected_day_indices[-1] + 1))
+    monkeypatch.setattr(collage, "_prefix_chunks_for_area", lambda *_args, **_kwargs: 2)
+    monkeypatch.setattr(collage, "_probe_prefix_fit", lambda *_args, **_kwargs: True)
+    calls: list[dict[str, object]] = []
 
-    partial_day_indices = [
-        i
-        for i, d in enumerate(day_order)
-        if 0 < selected_count_by_day[i] < len(ids_by_day[d])
+    def _fake_solver(
+        pool: list[Photo],
+        _cfg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+    ):
+        del _cfg, seed, force_selected_ids
+        calls.append(
+            {
+                "ids": [p.id for p in pool],
+                "require_all": require_all,
+                "required_photo_ids": set(required_photo_ids or set()),
+            }
+        )
+        if require_all:
+            return collage._SinglePagePoolSolveResult(
+                page=PageLayout(placements=[]),
+                selected_photo_ids={p.id for p in pool},
+            )
+        required = set(required_photo_ids or set())
+        return collage._SinglePagePoolSolveResult(
+            page=PageLayout(placements=[]),
+            selected_photo_ids=required if required else {pool[0].id},
+        )
+
+    monkeypatch.setattr(collage, "_solve_single_page_pool", _fake_solver)
+    pages = plan_pages_for_photos(photos, cfg, seed=9, max_pages=1)
+
+    assert len(pages) == 1
+    assert len(calls) == 1
+    assert calls[0]["ids"] == [0, 1, 2]
+    assert calls[0]["required_photo_ids"] == {0, 1}
+
+
+def test_plan_pages_probe_fail_binary_search_uses_best_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    base = dt.datetime(2024, 1, 1, 12, 0, 0)
+    photos = [
+        make_test_photo(i, capture_dt=base + dt.timedelta(days=i)) for i in range(5)
     ]
-    assert len(partial_day_indices) <= 1
-    if partial_day_indices:
-        assert partial_day_indices[0] == selected_day_indices[-1]
+
+    monkeypatch.setattr(collage, "_prefix_chunks_for_area", lambda *_args, **_kwargs: 4)
+    probe_calls: list[int] = []
+
+    def _fake_probe(
+        _chunks: list[list[Photo]],
+        prefix_count: int,
+        _cfg: Config,
+        seed: int,
+        force_selected_ids: set[int] | None,
+    ) -> bool:
+        del seed, force_selected_ids
+        probe_calls.append(prefix_count)
+        return prefix_count <= 2
+
+    monkeypatch.setattr(collage, "_probe_prefix_fit", _fake_probe)
+    calls: list[dict[str, object]] = []
+
+    def _fake_solver(
+        pool: list[Photo],
+        _cfg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+    ):
+        del _cfg, seed, require_all, force_selected_ids
+        calls.append(
+            {
+                "ids": [p.id for p in pool],
+                "required_photo_ids": set(required_photo_ids or set()),
+            }
+        )
+        required = set(required_photo_ids or set())
+        return collage._SinglePagePoolSolveResult(
+            page=PageLayout(placements=[]),
+            selected_photo_ids=required if required else {pool[0].id},
+        )
+
+    monkeypatch.setattr(collage, "_solve_single_page_pool", _fake_solver)
+    pages = plan_pages_for_photos(photos, cfg, seed=5, max_pages=1)
+
+    assert len(pages) == 1
+    assert probe_calls == [4, 2, 3]
+    assert len(calls) == 1
+    assert calls[0]["ids"] == [0, 1, 2]
+    assert calls[0]["required_photo_ids"] == {0, 1}
 
 
 def test_parse_args_time_flags():
@@ -375,6 +456,14 @@ def test_parse_args_time_flags():
 def test_parse_args_pages_flag():
     args = parse_args(["/tmp", "--pages", "3"])
     assert args.pages == 3
+
+
+def test_parse_args_lower_bound_flags():
+    args = parse_args(["/tmp", "--lower-bound"])
+    assert args.lower_bound is True
+
+    args = parse_args(["/tmp", "--no-lower-bound"])
+    assert args.lower_bound is False
 
 
 def test_parse_args_heros_flag_defaults_off():

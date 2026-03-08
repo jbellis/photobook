@@ -2003,6 +2003,61 @@ def _estimated_pool_area_for_target(photos: list[Photo], live_area: int) -> int:
     return sum(min(live_area, p.outer_w_grid * p.outer_h_grid) for p in photos)
 
 
+def _flatten_photo_chunks(chunks: list[list[Photo]]) -> list[Photo]:
+    return [photo for chunk in chunks for photo in chunk]
+
+
+def _day_blocks_from_active_chunks(active_chunks: list[list[Photo]]) -> list[list[Photo]]:
+    day_blocks: list[list[Photo]] = []
+    for chunk in active_chunks:
+        if not chunk:
+            continue
+        chunk_day = _photo_day(chunk[0])
+        if day_blocks and _photo_day(day_blocks[-1][0]) == chunk_day:
+            day_blocks[-1].extend(chunk)
+        else:
+            day_blocks.append(list(chunk))
+    return day_blocks
+
+
+def _prefix_chunks_for_area(chunks: list[list[Photo]], target_area: int, live_area: int) -> int:
+    if not chunks:
+        return 0
+    if target_area <= 0:
+        return 1
+
+    cumulative = 0
+    for idx, chunk in enumerate(chunks, start=1):
+        cumulative += _estimated_pool_area_for_target(chunk, live_area)
+        if cumulative >= target_area:
+            return idx
+    return len(chunks)
+
+
+def _probe_prefix_fit(
+    chunks: list[list[Photo]],
+    prefix_count: int,
+    cfg: Config,
+    seed: int,
+    force_selected_ids: Optional[set[int]],
+) -> bool:
+    if prefix_count <= 0:
+        return True
+    if prefix_count > len(chunks):
+        raise ValueError("prefix_count exceeds chunk count")
+
+    probe_cfg = replace(cfg, page_time=max(0.01, cfg.page_time * 0.1))
+    pool = _flatten_photo_chunks(chunks[:prefix_count])
+    solved = _solve_single_page_pool(
+        pool,
+        probe_cfg,
+        seed=seed,
+        require_all=True,
+        force_selected_ids=force_selected_ids,
+    )
+    return solved is not None
+
+
 def _debug_pool_progress(cfg: Config, message: str) -> None:
     if cfg.debug_ascii:
         print(f"[plan] {message}", file=sys.stderr)
@@ -2073,6 +2128,7 @@ def _solve_single_page_pool(
     seed: int,
     require_all: bool = False,
     force_selected_ids: Optional[set[int]] = None,
+    required_photo_ids: Optional[set[int]] = None,
 ) -> Optional[_SinglePagePoolSolveResult]:
     if not photos:
         return _SinglePagePoolSolveResult(
@@ -2095,28 +2151,13 @@ def _solve_single_page_pool(
         for u in use:
             model.Add(u == 1)
 
+    required_ids = set(required_photo_ids or set())
     if force_selected_ids:
+        required_ids.update(force_selected_ids)
+    if required_ids:
         for i, p in enumerate(photos):
-            if p.id in force_selected_ids:
+            if p.id in required_ids:
                 model.Add(use[i] == 1)
-
-    days = sorted({_photo_day(p) for p in photos})
-    day_index = {d: idx for idx, d in enumerate(days)}
-    pivot = [model.NewBoolVar(f"pivot_day_{d_idx}") for d_idx in range(len(days))]
-    model.Add(sum(pivot) == 1)
-    pivot_idx = model.NewIntVar(0, len(days) - 1, "pivot_idx_pool")
-    model.Add(pivot_idx == sum(idx * p for idx, p in enumerate(pivot)))
-
-    for i, p in enumerate(photos):
-        d_idx = day_index[_photo_day(p)]
-        if d_idx + 1 < len(days):
-            must_be_selected_if_pivot_after = sum(
-                pivot[k] for k in range(d_idx + 1, len(days))
-            )
-            model.Add(use[i] >= must_be_selected_if_pivot_after)
-        if d_idx > 0:
-            must_be_unselected_if_pivot_before = sum(pivot[k] for k in range(0, d_idx))
-            model.Add(use[i] <= 1 - must_be_unselected_if_pivot_before)
 
     def _equiv_and(out: Any, lits: list[Any]) -> None:
         model.AddBoolAnd(lits).OnlyEnforceIf(out)
@@ -2472,22 +2513,13 @@ def _solve_single_page_pool(
     primary_max = live_area * 1000 + contact_bound
     primary_score = model.NewIntVar(0, primary_max, "primary_score")
     model.Add(primary_score == coverage_score * 1000 + contact_score)
-    # Lexicographic objective:
-    # 1) maximize pivot day index (latest fully-consumed day frontier),
-    # 2) maximize coverage/contact score within that pivot.
-    pivot_weight = primary_max + 1
-    combined_max = (len(days) - 1) * pivot_weight + primary_max
-    combined_score = model.NewIntVar(0, combined_max, "combined_score_pool")
-    model.Add(combined_score == pivot_idx * pivot_weight + primary_score)
-    model.Maximize(combined_score)
-
     selected_count_var = model.NewIntVar(0, len(photos), "selected_count_pool")
     model.Add(selected_count_var == sum(use))
 
     objective_weight = len(photos) + 1
-    objective_max = combined_max * objective_weight + len(photos)
+    objective_max = primary_max * objective_weight + len(photos)
     objective_score = model.NewIntVar(0, objective_max, "objective_score_pool")
-    model.Add(objective_score == combined_score * objective_weight + selected_count_var)
+    model.Add(objective_score == primary_score * objective_weight + selected_count_var)
     model.Maximize(objective_score)
 
     solver = cp_model.CpSolver()
@@ -2543,7 +2575,7 @@ def plan_pages_for_photos(
             return []
 
     chunks = _build_incremental_day_chunks(photos, max_add_per_step=10)
-    active_pool: list[Photo] = []
+    active_chunks: list[list[Photo]] = []
     pages: list[PageLayout] = []
     chunk_idx = 0
     solve_idx = 0
@@ -2561,46 +2593,180 @@ def plan_pages_for_photos(
         ),
     )
 
-    while (active_pool or chunk_idx < len(chunks)) and (
+    while (active_chunks or chunk_idx < len(chunks)) and (
         max_pages is None or len(pages) < max_pages
     ):
-        if not active_pool:
-            active_pool.extend(chunks[chunk_idx])
+        if not active_chunks:
+            active_chunks.append(chunks[chunk_idx])
             chunk_idx += 1
             _debug_pool_progress(
                 cfg,
-                f"seeded active pool: size={len(active_pool)} next_chunk={chunk_idx}/{len(chunks)}",
+                (
+                    f"seeded active chunks: chunks={len(active_chunks)} "
+                    f"pool_size={len(_flatten_photo_chunks(active_chunks))} "
+                    f"next_chunk={chunk_idx}/{len(chunks)}"
+                ),
             )
 
         while (
-            _estimated_pool_area_for_target(active_pool, live_area) < target_area
+            _estimated_pool_area_for_target(_flatten_photo_chunks(active_chunks), live_area)
+            < target_area
             and chunk_idx < len(chunks)
         ):
-            active_pool.extend(chunks[chunk_idx])
+            active_chunks.append(chunks[chunk_idx])
             chunk_idx += 1
             _debug_pool_progress(
                 cfg,
-                f"expanded active pool: size={len(active_pool)} next_chunk={chunk_idx}/{len(chunks)}",
+                (
+                    f"expanded active chunks: chunks={len(active_chunks)} "
+                    f"pool_size={len(_flatten_photo_chunks(active_chunks))} "
+                    f"next_chunk={chunk_idx}/{len(chunks)}"
+                ),
             )
 
         forced = pinned_remaining if not pages and pinned_remaining else None
+        day_blocks = _day_blocks_from_active_chunks(active_chunks)
+        d_prime = _prefix_chunks_for_area(day_blocks, live_area, live_area)
         _debug_pool_progress(
             cfg,
             (
-                f"solve attempt #{solve_idx} pool_size={len(active_pool)} "
+                f"page {len(pages) + 1}: optimistic D'={d_prime} "
+                f"active_days={len(day_blocks)}"
+            ),
+        )
+
+        include_optional_next_day = False
+        if d_prime == 1:
+            required_days = 1
+            _debug_pool_progress(
+                cfg,
+                (
+                    "D'=1: skipping probe; full solve with required day 1 only"
+                ),
+            )
+        else:
+            _debug_pool_progress(
+                cfg,
+                (
+                    f"solve attempt #{solve_idx} probe D'={d_prime} "
+                    f"require_all=True seed={seed + solve_idx * 2}"
+                ),
+            )
+            probe_ok = _probe_prefix_fit(
+                day_blocks,
+                d_prime,
+                cfg,
+                seed=seed + solve_idx * 2,
+                force_selected_ids=forced,
+            )
+            solve_idx += 1
+
+            if probe_ok:
+                required_days = min(len(day_blocks), d_prime)
+                include_optional_next_day = True
+                _debug_pool_progress(
+                    cfg,
+                    (
+                        f"probe pass: requiring D={required_days} days "
+                        f"(from D'={d_prime}), adding optional frontier"
+                    ),
+                )
+            else:
+                lo = 1
+                hi = max(0, d_prime - 1)
+                best = 0
+                _debug_pool_progress(
+                    cfg,
+                    (
+                        f"probe fail: bsearch D in [1, {hi}] "
+                        f"(D'={d_prime})"
+                    ),
+                )
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    _debug_pool_progress(
+                        cfg,
+                        (
+                            f"solve attempt #{solve_idx} bsearch mid={mid} "
+                            f"require_all=True seed={seed + solve_idx * 2}"
+                        ),
+                    )
+                    mid_ok = _probe_prefix_fit(
+                        day_blocks,
+                        mid,
+                        cfg,
+                        seed=seed + solve_idx * 2,
+                        force_selected_ids=forced,
+                    )
+                    solve_idx += 1
+                    if mid_ok:
+                        best = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                if best > 0:
+                    required_days = best
+                    include_optional_next_day = True
+                else:
+                    required_days = 1
+                    include_optional_next_day = False
+                    _debug_pool_progress(
+                        cfg,
+                        "bsearch found no feasible prefix; falling back to required day 1 only",
+                    )
+
+        optional_next_day_count = (
+            1
+            if include_optional_next_day and required_days < len(day_blocks)
+            else 0
+        )
+        required_pool = _flatten_photo_chunks(day_blocks[:required_days])
+        optional_pool = _flatten_photo_chunks(
+            day_blocks[required_days : required_days + optional_next_day_count]
+        )
+        solve_pool = required_pool + optional_pool
+        required_ids = {p.id for p in required_pool}
+        _debug_pool_progress(
+            cfg,
+            (
+                f"solve attempt #{solve_idx} final D={required_days} days "
+                f"pool_size={len(solve_pool)} required={len(required_ids)} "
                 f"forced={len(forced) if forced is not None else 0} "
                 f"seed={seed + solve_idx * 2}"
             ),
         )
         solved = _solve_single_page_pool(
-            active_pool,
+            solve_pool,
             cfg,
             seed=seed + solve_idx * 2,
             require_all=False,
             force_selected_ids=forced,
+            required_photo_ids=required_ids,
         )
         solve_idx += 1
         if solved is None:
+            if optional_next_day_count:
+                required_only_pool = required_pool
+                _debug_pool_progress(
+                    cfg,
+                    (
+                        f"solve attempt #{solve_idx} required-only fallback D={required_days} days "
+                        f"pool_size={len(required_only_pool)} "
+                        f"seed={seed + solve_idx * 2}"
+                    ),
+                )
+                solved = _solve_single_page_pool(
+                    required_only_pool,
+                    cfg,
+                    seed=seed + solve_idx * 2,
+                    require_all=False,
+                    force_selected_ids=forced,
+                    required_photo_ids=required_ids,
+                )
+                solve_idx += 1
+
+        if solved is None:
+            active_pool = _flatten_photo_chunks(active_chunks)
             checkpoint_path = _write_incremental_pool_checkpoint(
                 cfg,
                 reason="solver_no_feasible_page",
@@ -2619,7 +2785,7 @@ def plan_pages_for_photos(
                 cfg,
                 (
                     f"solver failed: pool_size={len(active_pool)} "
-                    f"chunk_idx={chunk_idx}/{len(chunks)}{checkpoint_suffix}"
+                    f"chunk_idx={chunk_idx}/{len(chunks)} D={required_days}{checkpoint_suffix}"
                 ),
             )
             raise RuntimeError(
@@ -2635,11 +2801,17 @@ def plan_pages_for_photos(
             cfg,
             (
                 f"committed page {len(pages)}: selected={len(selected_ids)} "
-                f"pool_before_trim={len(active_pool)}"
+                f"pool_before_trim={len(solve_pool)}"
             ),
         )
         pinned_remaining.difference_update(selected_ids)
-        active_pool = [p for p in active_pool if p.id not in selected_ids]
+        trimmed_chunks: list[list[Photo]] = []
+        for chunk in active_chunks:
+            remaining = [p for p in chunk if p.id not in selected_ids]
+            if remaining:
+                trimmed_chunks.append(remaining)
+        active_chunks = trimmed_chunks
+        active_pool = _flatten_photo_chunks(active_chunks)
         _debug_pool_progress(
             cfg,
             f"pool after trim: size={len(active_pool)} pinned_remaining={len(pinned_remaining)}",
@@ -3197,6 +3369,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="InsightFace det_thresh (lower -> more recall) (default: 0.2)",
     )
     p.add_argument(
+        "--lower-bound",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use fast lower-bound heuristic and skip solver/iterative reflow (default: False)",
+    )
+    p.add_argument(
         "--debug-overlay",
         action="store_true",
         help="Draw face/safe boxes on PNG output",
@@ -3456,15 +3634,26 @@ def main(argv: list[str]) -> int:
             regular_metas_set = metas
 
         photo_map = {m.id: m for m in regular_metas_set}
-        pages = plan_pages_for_photos(
-            regular_metas_set,
-            cfg,
-            seed=int(args.seed),
-            max_pages=args.pages,
-        )
-        pages = reflow_pages_with_page_time(
-            pages, photo_map, cfg, reflow_terminal=True
-        )
+        if args.lower_bound:
+            from photobook.lower_bound import solve_pages_lower_bound
+
+            pages = solve_pages_lower_bound(
+                regular_metas_set,
+                cfg,
+                seed=int(args.seed),
+                processes=int(args.processes),
+                max_pages=args.pages,
+            )
+        else:
+            pages = plan_pages_for_photos(
+                regular_metas_set,
+                cfg,
+                seed=int(args.seed),
+                max_pages=args.pages,
+            )
+            pages = reflow_pages_with_page_time(
+                pages, photo_map, cfg, reflow_terminal=True
+            )
         if not pages and not (args.heros and heroes):
             print("No pages produced.", file=sys.stderr)
             return 1
