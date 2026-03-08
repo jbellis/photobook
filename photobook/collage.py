@@ -2499,28 +2499,42 @@ def plan_pages_for_photos(
             break
 
         day_chunks = _build_day_chunks(remaining, max_photos_per_day=5)
-        last_lb_idx = -1
+        fully_covered_end = -1
+        optional_idx = -1
         for idx, chunk in enumerate(day_chunks):
-            if any(p.id in lb_ids for p in chunk):
-                last_lb_idx = idx
+            if not chunk:
+                continue
 
-        if last_lb_idx < 0:
+            chunk_ids = {p.id for p in chunk}
+            lb_hits = lb_ids.intersection(chunk_ids)
+            if not lb_hits:
+                break
+            if lb_hits == chunk_ids:
+                fully_covered_end = idx
+            else:
+                optional_idx = idx
+                break
+
+        if fully_covered_end < 0 and optional_idx < 0:
             _debug_pool_progress(
                 cfg,
                 f"page {page_no}: lower bound did not match any remaining day chunk",
             )
             break
 
-        dm_exhausted = all(p.id in lb_ids for p in day_chunks[last_lb_idx])
-        # Chunks up through `last_lb_idx - 1` are required. If the last matched chunk
-        # is only partially covered by lower bound, that chunk becomes optional.
-        required_end = last_lb_idx if dm_exhausted else max(-1, last_lb_idx - 1)
-        lb_end = last_lb_idx + 1
+        if optional_idx < 0:
+            optional_idx = fully_covered_end + 1
+
+        required_end = fully_covered_end
+        lb_end = (
+            optional_idx + 1 if optional_idx >= 0 else fully_covered_end + 1
+        )
         _debug_pool_progress(
             cfg,
             (
                 f"page {page_no}: lower-bound spans chunks 1..{lb_end} "
-                f"({len(lb_ids)} selected), dm_exhausted={dm_exhausted}"
+                f"({len(lb_ids)} selected), required_chunks={required_end + 1}, "
+                f"optional_chunk={optional_idx + 1}"
             ),
         )
 

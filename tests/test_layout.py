@@ -457,6 +457,54 @@ def test_plan_pages_stops_optional_expansion_when_optional_day_not_fully_placed(
     assert calls[1]["pool"] == [2, 3]
 
 
+def test_plan_pages_treats_partially_covered_day_chunk_as_optional_only(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    base = dt.datetime(2024, 1, 1, 12, 0, 0)
+    photos = [make_test_photo(i, capture_dt=base + dt.timedelta(seconds=i)) for i in range(8)]
+
+    def _fake_lb(remaining: list[Photo], *_args, **_kwargs) -> list[PageLayout]:
+        return [make_lb_page(remaining[:7])]
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_solver(
+        pool: list[Photo],
+        _cfg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+    ):
+        del _cfg, seed, force_selected_ids, require_all
+        calls.append(
+            {
+                "pool": [p.id for p in pool],
+                "required_photo_ids": set(required_photo_ids or set()),
+            }
+        )
+        selected = set(required_photo_ids or set())
+        if not selected:
+            selected.add(pool[0].id)
+        return collage._SinglePagePoolSolveResult(
+            page=PageLayout(placements=[]),
+            selected_photo_ids=selected,
+        )
+
+    monkeypatch.setattr(
+        "photobook.lower_bound.solve_pages_lower_bound", _fake_lb
+    )
+    monkeypatch.setattr(collage, "_solve_single_page_pool", _fake_solver)
+
+    plan_pages_for_photos(photos, cfg, seed=11, max_pages=1)
+
+    assert len(calls) == 1
+    assert calls[0]["pool"] == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert calls[0]["required_photo_ids"] == {0, 1, 2, 3, 4}
+
+
 def test_parse_args_time_flags():
     args = parse_args(["/tmp", "--page-time", "0.75"])
     assert args.page_time == 0.75
