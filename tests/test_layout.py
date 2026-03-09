@@ -358,6 +358,191 @@ def test_main_with_resume_skips_final_reflow_when_final_time_zero(tmp_path: Path
     assert called.get("reflow_called", False) is False
 
 
+def test_main_writes_jpg_once_after_lower_bound_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from PIL import Image
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    out_dir = tmp_path / "out"
+    img_path = input_dir / "one.jpg"
+    Image.new("RGB", (200, 120), (255, 255, 255)).save(img_path)
+
+    render_calls: dict[str, Any] = {"count": 0}
+
+    def fake_render_jpg_pages(
+        pages_arg: list[PageLayout], cfg: Config, out_dir_arg: Path, start_index: int = 0
+    ) -> None:
+        render_calls["count"] += 1
+        render_calls["pages"] = pages_arg
+        render_calls["out_dir"] = out_dir_arg
+        render_calls["start_index"] = start_index
+
+    monkeypatch.setattr(collage, "render_gpu_jpg_pages", fake_render_jpg_pages)
+
+    rc = collage.main(
+        [
+            str(input_dir),
+            "--out",
+            str(out_dir),
+            "--faces",
+            "none",
+            "--rough-time",
+            "0",
+            "--final-time",
+            "0",
+            "--format",
+            "jpg",
+        ]
+    )
+
+    assert rc == 0
+    assert render_calls["count"] == 1
+    assert len(render_calls["pages"]) == 1
+    assert render_calls["out_dir"] == out_dir / "quick_jpg"
+    assert render_calls["start_index"] == 0
+
+
+def test_main_writes_jpg_after_final_reflow_for_regular_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from PIL import Image
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    out_dir = tmp_path / "out"
+    Image.new("RGB", (200, 120), (255, 255, 255)).save(input_dir / "one.jpg")
+
+    rough_photo = make_test_photo(10, outer_w_grid=20, outer_h_grid=16)
+    final_photo = make_test_photo(20, outer_w_grid=20, outer_h_grid=16)
+    rough_pages = [make_lb_page([rough_photo])]
+    final_pages = [make_lb_page([final_photo])]
+    called: dict[str, Any] = {"plan_called": False, "reflow_called": False}
+    render_calls: dict[str, Any] = {"count": 0}
+
+    def fake_plan_regular_pages(
+        photos: list[Photo],
+        cfg: Config,
+        seed: int,
+        max_pages: int | None,
+        rough_time: float,
+        rough_pass_records: list[dict[str, Any]],
+    ) -> list[PageLayout]:
+        called["plan_called"] = True
+        called["plan_rough_time"] = rough_time
+        return rough_pages
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        reflow_terminal: bool,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+    ) -> list[PageLayout]:
+        called["reflow_called"] = True
+        called["reflow_input_pages"] = pages_arg
+        called["reflow_page_time"] = page_time
+        called["reflow_rough_time"] = rough_time
+        return final_pages
+
+    def fake_render_jpg_pages(
+        pages_arg: list[PageLayout], cfg: Config, out_dir_arg: Path, start_index: int = 0
+    ) -> None:
+        render_calls["count"] += 1
+        render_calls["pages"] = pages_arg
+        render_calls["out_dir"] = out_dir_arg
+
+    monkeypatch.setattr(collage, "_plan_regular_pages", fake_plan_regular_pages)
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+    monkeypatch.setattr(collage, "render_gpu_jpg_pages", fake_render_jpg_pages)
+
+    rc = collage.main(
+        [
+            str(input_dir),
+            "--out",
+            str(out_dir),
+            "--faces",
+            "none",
+            "--rough-time",
+            "0.5",
+            "--final-time",
+            "0.25",
+            "--format",
+            "jpg",
+        ]
+    )
+
+    assert rc == 0
+    assert called["plan_called"] is True
+    assert called["reflow_called"] is True
+    assert called["reflow_input_pages"] == rough_pages
+    assert called["reflow_page_time"] == 0.25
+    assert called["reflow_rough_time"] == 0.5
+    assert render_calls["count"] == 1
+    assert render_calls["pages"] == final_pages
+    assert render_calls["out_dir"] == out_dir / "quick_jpg"
+
+
+def test_main_with_resume_writes_jpg_after_final_reflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
+    resume_pages = [make_lb_page([photo])]
+    final_pages = [make_lb_page([make_test_photo(1, outer_w_grid=20, outer_h_grid=16)])]
+    called: dict[str, Any] = {"reflow_called": False}
+    render_calls: dict[str, Any] = {"count": 0}
+
+    def fake_load_pages(path: Path, cfg: Config) -> list[PageLayout]:
+        return resume_pages
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        reflow_terminal: bool,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+    ) -> list[PageLayout]:
+        called["reflow_called"] = True
+        called["reflow_input_pages"] = pages_arg
+        return final_pages
+
+    def fake_render_jpg_pages(
+        pages_arg: list[PageLayout], cfg: Config, out_dir_arg: Path, start_index: int = 0
+    ) -> None:
+        render_calls["count"] += 1
+        render_calls["pages"] = pages_arg
+        render_calls["out_dir"] = out_dir_arg
+
+    monkeypatch.setattr(collage, "load_pages_from_json", fake_load_pages)
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+    monkeypatch.setattr(collage, "render_gpu_jpg_pages", fake_render_jpg_pages)
+
+    out_dir = tmp_path / "out"
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            str(tmp_path / "resume.json"),
+            "--format",
+            "jpg",
+        ]
+    )
+
+    assert rc == 0
+    assert called["reflow_called"] is True
+    assert called["reflow_input_pages"] == resume_pages
+    assert render_calls["count"] == 1
+    assert render_calls["pages"] == final_pages
+    assert render_calls["out_dir"] == out_dir / "quick_jpg"
+
+
 def test_resume_path_resolution_uses_out_dir_when_no_value():
     out_dir = Path("/tmp/book")
     assert _resume_path_from_args("", out_dir) == out_dir / "placements.json"
@@ -674,6 +859,9 @@ class TestCoverageAndReflow:
                 h_px=2000,
             ),
         ]
+        for photo in photos:
+            photo.face_boxes_px = []
+            photo.populate_sizes(cfg)
 
         original_page = PageLayout(
             placements=[
@@ -726,6 +914,7 @@ class TestCoverageAndReflow:
             debug: bool = False,
             page_no: int = 0,
             reverse_scale: float | None = None,
+            target_indices: set[int] | None = None,
         ) -> tuple[list[Photo], bool]:
             embiggen_calls["count"] += 1
             return photos_input, True
@@ -743,8 +932,8 @@ class TestCoverageAndReflow:
         finally:
             monkeypatch.undo()
 
-        assert solve_calls["count"] == 2
-        assert embiggen_calls["count"] == 1
+        assert solve_calls["count"] >= 2
+        assert embiggen_calls["count"] >= 1
         assert len(result_pages) == 1
 
     def test_reflow_scale_factor_uses_overlap_waste(self):

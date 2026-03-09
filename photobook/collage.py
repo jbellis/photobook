@@ -3560,6 +3560,51 @@ def _apply_page_limit(
     return pages[:max_pages]
 
 
+def _plan_regular_pages(
+    photos: list[Photo],
+    cfg: Config,
+    seed: int,
+    max_pages: int | None,
+    rough_time: float,
+    rough_pass_records: list[dict[str, Any]],
+) -> list[PageLayout]:
+    if rough_time > 0.0:
+        return plan_pages_for_photos(
+            photos,
+            cfg,
+            seed=seed,
+            max_pages=max_pages,
+            rough_pass_records=rough_pass_records,
+        )
+
+    from photobook.lower_bound import solve_pages_lower_bound
+
+    return solve_pages_lower_bound(
+        photos,
+        cfg,
+        seed=seed,
+        max_pages=max_pages,
+    )
+
+
+def _render_requested_outputs(
+    pages: list[PageLayout],
+    cfg: Config,
+    output_format: str,
+    out_dir: Path,
+) -> None:
+    if not cfg.render:
+        return
+
+    if output_format in ("jpg", "both"):
+        jpg_dir = out_dir / "quick_jpg"
+        render_gpu_jpg_pages(pages, cfg, jpg_dir)
+
+    if output_format in ("pdf", "both"):
+        pdf_path = out_dir / "photobook.pdf"
+        render_pdf(pages, cfg, pdf_path)
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
 
@@ -3625,9 +3670,6 @@ def main(argv: list[str]) -> int:
     heroes: list[Photo] = []
     regular_metas_set: list[Photo] = []
     photo_map: dict[int, Photo] = {}
-    insert_hero_pages = True
-    stream_jpg_pages = False
-    on_committed_page: Optional[Callable[[PageLayout, int], None]] = None
     rough_pass_records: list[dict[str, Any]] = []
 
     if resume_path is not None:
@@ -3642,7 +3684,6 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         photo_map = _build_photo_lookup_from_pages(pages, cfg)
-        insert_hero_pages = False
     else:
         input_dir = Path(args.input_dir)
         if not input_dir.exists():
@@ -3781,46 +3822,14 @@ def main(argv: list[str]) -> int:
             regular_metas_set = metas
 
         photo_map = {m.id: m for m in regular_metas_set}
-        jpg_dir = None
-        stream_jpg_pages = False
-        on_committed_page = None
-        terminal_writer = on_committed_page
-        if (
-            cfg.render
-            and args.format in ("jpg", "both")
-            and not (args.heros and heroes and insert_hero_pages)
-        ):
-            stream_jpg_pages = True
-            jpg_dir = out_dir / "quick_jpg"
-            jpg_dir.mkdir(parents=True, exist_ok=True)
-
-            def on_committed_page(page: PageLayout, index: int) -> None:
-                render_pages_gpu([page], cfg, out_jpg_dir=jpg_dir, start_index=index)
-
-        if final_time <= 0.0:
-            terminal_writer = on_committed_page
-        else:
-            terminal_writer = None
-
-        if rough_time > 0.0:
-            pages = plan_pages_for_photos(
-                regular_metas_set,
-                cfg,
-                seed=int(args.seed),
-                max_pages=args.pages,
-                on_committed_page=terminal_writer,
-                rough_pass_records=rough_pass_records,
-            )
-        else:
-            from photobook.lower_bound import solve_pages_lower_bound
-
-            pages = solve_pages_lower_bound(
-                regular_metas_set,
-                cfg,
-                seed=int(args.seed),
-                max_pages=args.pages,
-                on_committed_page=terminal_writer,
-            )
+        pages = _plan_regular_pages(
+            regular_metas_set,
+            cfg,
+            seed=int(args.seed),
+            max_pages=args.pages,
+            rough_time=rough_time,
+            rough_pass_records=rough_pass_records,
+        )
 
         if not pages and not (args.heros and heroes):
             print("No pages produced.", file=sys.stderr)
@@ -3834,13 +3843,12 @@ def main(argv: list[str]) -> int:
             reflow_terminal=True,
             page_time=final_time,
             rough_time=rough_time,
-            on_committed_page=on_committed_page,
         )
 
     # Cap regular pages first. Hero pages are inserted only after this.
     pages = _apply_page_limit(pages, args.pages)
 
-    if args.heros and heroes and insert_hero_pages:
+    if args.heros and heroes and resume_path is None:
         all_photo_map = {p.id: p for p in regular_metas_set + heroes}
         hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
         hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
@@ -3883,16 +3891,7 @@ def main(argv: list[str]) -> int:
         print(f"Wrote rough solve stats: {rough_stats_path} (+{wrote})", file=sys.stderr)
         _print_rough_time_histogram([r["duration_s"] for r in rough_pass_records])
 
-    if not cfg.render:
-        return 0
-
-    if args.format in ("jpg", "both") and not stream_jpg_pages:
-        jpg_dir = out_dir / "quick_jpg"
-        render_gpu_jpg_pages(pages, cfg, jpg_dir)
-
-    if args.format in ("pdf", "both"):
-        pdf_path = out_dir / "photobook.pdf"
-        render_pdf(pages, cfg, pdf_path)
+    _render_requested_outputs(pages, cfg, args.format, out_dir)
 
     print(f"Done. Pages: {len(pages)}. Output: {out_dir}")
     return 0
