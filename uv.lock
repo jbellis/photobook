@@ -585,35 +585,40 @@ name = "photobook"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "cupy-cuda12x" },
     { name = "exifread" },
-    { name = "insightface" },
-    { name = "numpy" },
-    { name = "nvidia-cudnn-cu12" },
-    { name = "onnxruntime-gpu" },
-    { name = "opencv-python" },
     { name = "ortools" },
     { name = "pillow" },
+    { name = "tqdm" },
+]
+
+[package.optional-dependencies]
+faces = [
+    { name = "cupy-cuda12x" },
+    { name = "insightface" },
+    { name = "nvidia-cudnn-cu12" },
+    { name = "onnxruntime-gpu" },
+]
+render = [
+    { name = "opencv-python" },
     { name = "pynvjpeg" },
     { name = "reportlab" },
-    { name = "tqdm" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "cupy-cuda12x" },
+    { name = "cupy-cuda12x", marker = "extra == 'faces'" },
     { name = "exifread" },
-    { name = "insightface" },
-    { name = "numpy" },
-    { name = "nvidia-cudnn-cu12" },
-    { name = "onnxruntime-gpu" },
-    { name = "opencv-python" },
+    { name = "insightface", marker = "extra == 'faces'" },
+    { name = "nvidia-cudnn-cu12", marker = "extra == 'faces'" },
+    { name = "onnxruntime-gpu", marker = "extra == 'faces'" },
+    { name = "opencv-python", marker = "extra == 'render'" },
     { name = "ortools", specifier = ">=9.15.6755" },
     { name = "pillow" },
-    { name = "pynvjpeg" },
-    { name = "reportlab" },
+    { name = "pynvjpeg", marker = "extra == 'render'" },
+    { name = "reportlab", marker = "extra == 'render'" },
     { name = "tqdm" },
 ]
+provides-extras = ["faces", "render"]
 
 [[package]]
 name = "pillow"

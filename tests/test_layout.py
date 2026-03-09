@@ -186,11 +186,9 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
         photos_arg: list[Photo],
         cfg_arg: Config,
         *,
-        seed: int,
         max_pages: int | None = None,
-        on_committed_page: Callable[[Any, int], None] | None = None,
     ) -> list[Any]:
-        _ = (cfg_arg, seed, max_pages, on_committed_page)
+        _ = (cfg_arg, max_pages)
         return [make_lb_page([photos_arg[0]])]
 
     def fake_solve_single_page_pool(
@@ -199,7 +197,6 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
         *,
         seed: int,
         require_all: bool = False,
-        optimize: bool = False,
         force_selected_ids: set[int] | None = None,
         required_photo_ids: set[int] | None = None,
         satisfy_photo_ids: set[int] | None = None,
@@ -208,7 +205,6 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
             cfg_arg,
             seed,
             require_all,
-            optimize,
             force_selected_ids,
             required_photo_ids,
             satisfy_photo_ids,
@@ -220,7 +216,9 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
 
     monkeypatch.setattr(collage, "_tqdm", FakeTqdm)
     monkeypatch.setattr(lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound)
-    monkeypatch.setattr(collage, "_solve_single_page_pool", fake_solve_single_page_pool)
+    monkeypatch.setattr(
+        collage, "_solve_single_page_pool_fit_only", fake_solve_single_page_pool
+    )
 
     pages = plan_pages_for_photos(photos, cfg, seed=7)
 
@@ -235,6 +233,48 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
     assert overall[0].closed is True
     assert per_page[0].closed is True
     assert any("attempt" in p for p in per_page[0].postfix_updates)
+
+
+def test_solve_single_page_pool_fit_only_has_no_optimize_flag():
+    import inspect
+
+    params = inspect.signature(collage._solve_single_page_pool_fit_only).parameters
+    assert "optimize" not in params
+
+
+def test_solve_single_page_with_budget_uses_quality_solver(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    photo = make_test_photo(1)
+    cfg = Config()
+    called: dict[str, Any] = {}
+
+    class FakePlacer:
+        def __init__(
+            self,
+            photos_arg: list[Photo],
+            cfg_arg: Config,
+            max_pages: int | None = None,
+            pinned_photo_ids: set[int] | None = None,
+        ):
+            called["photos"] = photos_arg
+            called["cfg"] = cfg_arg
+            called["max_pages"] = max_pages
+            called["pinned_photo_ids"] = pinned_photo_ids
+
+        def solve(self) -> list[PageLayout]:
+            called["solve_called"] = True
+            return [make_lb_page([photo])]
+
+    monkeypatch.setattr(collage, "CPSatPlacer", FakePlacer)
+
+    result = collage._solve_single_page_with_budget([photo], cfg)
+
+    assert called["solve_called"] is True
+    assert called["photos"] == [photo]
+    assert called["cfg"] is cfg
+    assert called["max_pages"] == 1
+    assert result and len(result) == 1
 
 
 def test_parse_args_time_flags():

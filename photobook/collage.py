@@ -450,6 +450,8 @@ def _placement_valid(
     y: int,
     ignore_photo_id: Optional[int] = None,
     return_reason: bool = False,
+    *,
+    relax_faceless_overlap: bool = False,
 ) -> Optional[Placement] | tuple[None, str]:
     """Check if placing photo at grid position (x, y) is valid.
 
@@ -480,7 +482,7 @@ def _placement_valid(
     # Cropping by the page margin/frame counts against overlap_max.
     # If no faces, we are more conservative about what can be covered.
     overlap_allowed = cfg.overlap_max
-    if photo.face_count == 0:
+    if photo.face_count == 0 and not relax_faceless_overlap:
         overlap_allowed *= 0.2
 
     # Constraint 1: Visibility in live area (cropping by page boundaries)
@@ -535,9 +537,9 @@ def _placement_valid(
         if pl.photo_id == ignore_photo_id:
             continue
         add_cov = inner.intersection_area(pl.inner)
-        overlap_allowed_existing = cfg.overlap_max * (
-            0.2 if pl.face_count == 0 else 1.0
-        )
+        overlap_allowed_existing = cfg.overlap_max
+        if pl.face_count == 0 and not relax_faceless_overlap:
+            overlap_allowed_existing *= 0.2
         max_occlude = int(overlap_allowed_existing * pl.inner_area)
         if (pl.occluded_area_est + add_cov) > max_occlude:
             return fail(
@@ -2078,13 +2080,12 @@ def _debug_pool_progress(cfg: Config, message: str) -> None:
         print(f"[plan] {message}", file=sys.stderr)
 
 
-def _solve_single_page_pool(
+def _solve_single_page_pool_fit_only(
     photos: list[Photo],
     cfg: Config,
     *,
     seed: int,
     require_all: bool = False,
-    optimize: bool = False,
     force_selected_ids: Optional[set[int]] = None,
     required_photo_ids: Optional[set[int]] = None,
     satisfy_photo_ids: Optional[set[int]] = None,
@@ -2122,123 +2123,8 @@ def _solve_single_page_pool(
         model.AddBoolAnd(lits).OnlyEnforceIf(out)
         model.AddBoolOr([lit.Not() for lit in lits]).OnlyEnforceIf(out.Not())
 
-    def _axis_overlap_len(
-        start_a: Any,
-        end_a: Any,
-        start_b: Any,
-        end_b: Any,
-        span_limit: int,
-        name: str,
-    ) -> Any:
-        coord_min = -m - span_limit
-        coord_max = max(page_w, page_h) + m + span_limit
-        overlap_start = model.NewIntVar(coord_min, coord_max, f"ov_{name}_start")
-        overlap_end = model.NewIntVar(coord_min, coord_max, f"ov_{name}_end")
-        model.AddMaxEquality(overlap_start, [start_a, start_b])
-        model.AddMinEquality(overlap_end, [end_a, end_b])
-        raw_min = coord_min - coord_max
-        raw_max = coord_max - coord_min
-        raw = model.NewIntVar(raw_min, raw_max, f"ov_{name}_raw")
-        model.Add(raw == overlap_end - overlap_start)
-        overlap = model.NewIntVar(0, span_limit, f"ov_{name}_len")
-        model.AddMaxEquality(overlap, [0, raw])
-        return overlap
-
-    def _build_selected_edge_score(model: Any, x: list[Any], y: list[Any], use: list[Any]) -> Any:
-        def _overlap_length(start: Any, end: Any, span_limit: int, name: str) -> Any:
-            overlap_start = model.NewIntVar(0, span_limit, f"edge_{name}_start")
-            overlap_end = model.NewIntVar(0, span_limit, f"edge_{name}_end")
-            model.AddMaxEquality(overlap_start, [start, 0])
-            model.AddMinEquality(overlap_end, [end, span_limit])
-            raw = model.NewIntVar(-span_limit, span_limit, f"edge_{name}_raw")
-            model.Add(raw == overlap_end - overlap_start)
-            clipped = model.NewIntVar(0, span_limit, f"edge_{name}_len")
-            model.AddMaxEquality(clipped, [0, raw])
-            return clipped
-
-        edge_lengths: list[Any] = []
-        for i, p in enumerate(photos):
-            inner_x0 = x[i]
-            inner_y0 = y[i]
-            inner_x1 = inner_x0 + p.inner_w_grid
-            inner_y1 = inner_y0 + p.inner_h_grid
-
-            left_starts_before = model.NewBoolVar(f"edge_left_start_{i}")
-            left_ends_after = model.NewBoolVar(f"edge_left_end_{i}")
-            touches_left = model.NewBoolVar(f"edge_left_{i}")
-            model.Add(inner_x0 <= 0).OnlyEnforceIf(left_starts_before)
-            model.Add(inner_x0 >= 1).OnlyEnforceIf(left_starts_before.Not())
-            model.Add(inner_x1 >= 1).OnlyEnforceIf(left_ends_after)
-            model.Add(inner_x1 <= 0).OnlyEnforceIf(left_ends_after.Not())
-            _equiv_and(touches_left, [left_starts_before, left_ends_after])
-            left_len = _overlap_length(inner_y0, inner_y1, page_h, f"left_{i}")
-            left_active = model.NewBoolVar(f"edge_left_active_{i}")
-            _equiv_and(left_active, [touches_left, use[i]])
-            edge_left = model.NewIntVar(0, page_h, f"edge_left_len_{i}")
-            model.Add(edge_left == left_len).OnlyEnforceIf(left_active)
-            model.Add(edge_left == 0).OnlyEnforceIf(left_active.Not())
-            edge_lengths.append(edge_left)
-
-            right_starts_before = model.NewBoolVar(f"edge_right_start_{i}")
-            right_ends_after = model.NewBoolVar(f"edge_right_end_{i}")
-            touches_right = model.NewBoolVar(f"edge_right_{i}")
-            model.Add(inner_x0 <= page_w - 1).OnlyEnforceIf(right_starts_before)
-            model.Add(inner_x0 >= page_w).OnlyEnforceIf(right_starts_before.Not())
-            model.Add(inner_x1 >= page_w).OnlyEnforceIf(right_ends_after)
-            model.Add(inner_x1 <= page_w - 1).OnlyEnforceIf(right_ends_after.Not())
-            _equiv_and(touches_right, [right_starts_before, right_ends_after])
-            right_len = _overlap_length(inner_y0, inner_y1, page_h, f"right_{i}")
-            right_active = model.NewBoolVar(f"edge_right_active_{i}")
-            _equiv_and(right_active, [touches_right, use[i]])
-            edge_right = model.NewIntVar(0, page_h, f"edge_right_len_{i}")
-            model.Add(edge_right == right_len).OnlyEnforceIf(right_active)
-            model.Add(edge_right == 0).OnlyEnforceIf(right_active.Not())
-            edge_lengths.append(edge_right)
-
-            top_starts_before = model.NewBoolVar(f"edge_top_start_{i}")
-            top_ends_after = model.NewBoolVar(f"edge_top_end_{i}")
-            touches_top = model.NewBoolVar(f"edge_top_{i}")
-            model.Add(inner_y0 <= 0).OnlyEnforceIf(top_starts_before)
-            model.Add(inner_y0 >= 1).OnlyEnforceIf(top_starts_before.Not())
-            model.Add(inner_y1 >= 1).OnlyEnforceIf(top_ends_after)
-            model.Add(inner_y1 <= 0).OnlyEnforceIf(top_ends_after.Not())
-            _equiv_and(touches_top, [top_starts_before, top_ends_after])
-            top_len = _overlap_length(inner_x0, inner_x1, page_w, f"top_{i}")
-            top_active = model.NewBoolVar(f"edge_top_active_{i}")
-            _equiv_and(top_active, [touches_top, use[i]])
-            edge_top = model.NewIntVar(0, page_w, f"edge_top_len_{i}")
-            model.Add(edge_top == top_len).OnlyEnforceIf(top_active)
-            model.Add(edge_top == 0).OnlyEnforceIf(top_active.Not())
-            edge_lengths.append(edge_top)
-
-            bottom_starts_before = model.NewBoolVar(f"edge_bottom_start_{i}")
-            bottom_ends_after = model.NewBoolVar(f"edge_bottom_end_{i}")
-            touches_bottom = model.NewBoolVar(f"edge_bottom_{i}")
-            model.Add(inner_y0 <= page_h - 1).OnlyEnforceIf(bottom_starts_before)
-            model.Add(inner_y0 >= page_h).OnlyEnforceIf(bottom_starts_before.Not())
-            model.Add(inner_y1 >= page_h).OnlyEnforceIf(bottom_ends_after)
-            model.Add(inner_y1 <= page_h - 1).OnlyEnforceIf(bottom_ends_after.Not())
-            _equiv_and(touches_bottom, [bottom_starts_before, bottom_ends_after])
-            bottom_len = _overlap_length(inner_x0, inner_x1, page_w, f"bottom_{i}")
-            bottom_active = model.NewBoolVar(f"edge_bottom_active_{i}")
-            _equiv_and(bottom_active, [touches_bottom, use[i]])
-            edge_bottom = model.NewIntVar(0, page_w, f"edge_bottom_len_{i}")
-            model.Add(edge_bottom == bottom_len).OnlyEnforceIf(bottom_active)
-            model.Add(edge_bottom == 0).OnlyEnforceIf(bottom_active.Not())
-            edge_lengths.append(edge_bottom)
-
-        edge_score = model.NewIntVar(
-            0,
-            2 * (page_w + page_h) * max(1, len(photos)),
-            "edge_perimeter_score_selected",
-        )
-        model.Add(edge_score == sum(edge_lengths))
-        return edge_score
-
     ij_areas: dict[tuple[int, int], Any] = {}
     areas_outside: list[Any] = []
-    photo_contact_lengths: list[Any] = []
-    photo_contact_bounds: list[int] = []
 
     live_x1, live_y1 = lm, lm
     live_x2, live_y2 = page_w - lm, page_h - lm
@@ -2292,65 +2178,6 @@ def _solve_single_page_pool(
 
             jx_start = x[j]
             jy_start = y[j]
-            jx_end = jx_start + p2.inner_w_grid
-            jy_end = jy_start + p2.inner_h_grid
-            y_overlap_span = max(p1.inner_h_grid, p2.inner_h_grid)
-            x_overlap_span = max(p1.inner_w_grid, p2.inner_w_grid)
-
-            i_l_j_r = model.NewBoolVar(f"i_l_j_r_{i}_{j}")
-            model.Add(ix_start == jx_end).OnlyEnforceIf(i_l_j_r)
-            model.Add(ix_start != jx_end).OnlyEnforceIf(i_l_j_r.Not())
-            i_l_j_r_active = model.NewBoolVar(f"i_l_j_r_active_{i}_{j}")
-            _equiv_and(i_l_j_r_active, [i_l_j_r, both_used])
-            overlap_l = _axis_overlap_len(
-                iy_start, iy_end, jy_start, jy_end, y_overlap_span, f"i_l_j_r_{i}_{j}"
-            )
-            i_l_j_r_len = model.NewIntVar(0, y_overlap_span, f"i_l_j_r_len_{i}_{j}")
-            model.Add(i_l_j_r_len == overlap_l).OnlyEnforceIf(i_l_j_r_active)
-            model.Add(i_l_j_r_len == 0).OnlyEnforceIf(i_l_j_r_active.Not())
-
-            i_r_j_l = model.NewBoolVar(f"i_r_j_l_{i}_{j}")
-            model.Add(ix_end == jx_start).OnlyEnforceIf(i_r_j_l)
-            model.Add(ix_end != jx_start).OnlyEnforceIf(i_r_j_l.Not())
-            i_r_j_l_active = model.NewBoolVar(f"i_r_j_l_active_{i}_{j}")
-            _equiv_and(i_r_j_l_active, [i_r_j_l, both_used])
-            overlap_r = _axis_overlap_len(
-                iy_start, iy_end, jy_start, jy_end, y_overlap_span, f"i_r_j_l_{i}_{j}"
-            )
-            i_r_j_l_len = model.NewIntVar(0, y_overlap_span, f"i_r_j_l_len_{i}_{j}")
-            model.Add(i_r_j_l_len == overlap_r).OnlyEnforceIf(i_r_j_l_active)
-            model.Add(i_r_j_l_len == 0).OnlyEnforceIf(i_r_j_l_active.Not())
-
-            i_t_j_b = model.NewBoolVar(f"i_t_j_b_{i}_{j}")
-            model.Add(iy_start == jy_end).OnlyEnforceIf(i_t_j_b)
-            model.Add(iy_start != jy_end).OnlyEnforceIf(i_t_j_b.Not())
-            i_t_j_b_active = model.NewBoolVar(f"i_t_j_b_active_{i}_{j}")
-            _equiv_and(i_t_j_b_active, [i_t_j_b, both_used])
-            overlap_t = _axis_overlap_len(
-                ix_start, ix_end, jx_start, jx_end, x_overlap_span, f"i_t_j_b_{i}_{j}"
-            )
-            i_t_j_b_len = model.NewIntVar(0, x_overlap_span, f"i_t_j_b_len_{i}_{j}")
-            model.Add(i_t_j_b_len == overlap_t).OnlyEnforceIf(i_t_j_b_active)
-            model.Add(i_t_j_b_len == 0).OnlyEnforceIf(i_t_j_b_active.Not())
-
-            i_b_j_t = model.NewBoolVar(f"i_b_j_t_{i}_{j}")
-            model.Add(iy_end == jy_start).OnlyEnforceIf(i_b_j_t)
-            model.Add(iy_end != jy_start).OnlyEnforceIf(i_b_j_t.Not())
-            i_b_j_t_active = model.NewBoolVar(f"i_b_j_t_active_{i}_{j}")
-            _equiv_and(i_b_j_t_active, [i_b_j_t, both_used])
-            overlap_b = _axis_overlap_len(
-                ix_start, ix_end, jx_start, jx_end, x_overlap_span, f"i_b_j_t_{i}_{j}"
-            )
-            i_b_j_t_len = model.NewIntVar(0, x_overlap_span, f"i_b_j_t_len_{i}_{j}")
-            model.Add(i_b_j_t_len == overlap_b).OnlyEnforceIf(i_b_j_t_active)
-            model.Add(i_b_j_t_len == 0).OnlyEnforceIf(i_b_j_t_active.Not())
-
-            photo_contact_lengths.extend(
-                [i_l_j_r_len, i_r_j_l_len, i_t_j_b_len, i_b_j_t_len]
-            )
-            photo_contact_bounds.extend(
-                [y_overlap_span, y_overlap_span, x_overlap_span, x_overlap_span]
-            )
 
             for fr in p2.face_rects_grid:
                 safe_r = fr.expanded(cfg.face_safe_grid)
@@ -2419,59 +2246,9 @@ def _solve_single_page_pool(
             model.Add(total_occluded <= overlap_limit).OnlyEnforceIf(use[j])
             model.Add(total_occluded == 0).OnlyEnforceIf(use[j].Not())
 
-    if optimize:
-        live_w = live_x2 - live_x1
-        live_h = live_y2 - live_y1
-        live_area = live_w * live_h
-        cell_covered_vars: list[Any] = []
-        for cell_y in range(live_y1, live_y2):
-            for cell_x in range(live_x1, live_x2):
-                per_photo_cover: list[Any] = []
-                for i, p in enumerate(photos):
-                    in_x_start = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_x_start")
-                    in_x_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_x_end")
-                    in_y_start = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_start")
-                    in_y_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_end")
-
-                    model.Add(x[i] <= cell_x).OnlyEnforceIf(in_x_start)
-                    model.Add(x[i] > cell_x).OnlyEnforceIf(in_x_start.Not())
-                    model.Add(
-                        x[i] + p.inner_w_grid > cell_x
-                    ).OnlyEnforceIf(in_x_end)
-                    model.Add(
-                        x[i] + p.inner_w_grid <= cell_x
-                    ).OnlyEnforceIf(in_x_end.Not())
-                    model.Add(y[i] <= cell_y).OnlyEnforceIf(in_y_start)
-                    model.Add(y[i] > cell_y).OnlyEnforceIf(in_y_start.Not())
-                    model.Add(
-                        y[i] + p.inner_h_grid > cell_y
-                    ).OnlyEnforceIf(in_y_end)
-                    model.Add(
-                        y[i] + p.inner_h_grid <= cell_y
-                    ).OnlyEnforceIf(in_y_end.Not())
-
-                    covers_cell = model.NewBoolVar(
-                        f"cell_{cell_x}_{cell_y}_p{i}_cover"
-                    )
-                    _equiv_and(
-                        covers_cell,
-                        [use[i], in_x_start, in_x_end, in_y_start, in_y_end],
-                    )
-                    per_photo_cover.append(covers_cell)
-
-                covered = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_covered")
-                model.AddBoolOr(per_photo_cover).OnlyEnforceIf(covered)
-                model.AddBoolAnd([p.Not() for p in per_photo_cover]).OnlyEnforceIf(
-                    covered.Not()
-                )
-                cell_covered_vars.append(covered)
-
-        coverage_score = model.NewIntVar(0, live_area, "cov_score_pool")
-        model.Add(coverage_score == sum(cell_covered_vars))
-
-        selected_count_var = model.NewIntVar(0, len(photos), "selected_count_pool")
-        model.Add(selected_count_var == sum(use))
-        model.Maximize(selected_count_var)
+    selected_count_var = model.NewIntVar(0, len(photos), "selected_count_pool")
+    model.Add(selected_count_var == sum(use))
+    model.Maximize(selected_count_var)
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = cfg.page_time
@@ -2583,7 +2360,6 @@ def plan_pages_for_photos(
                 lb_pages = solve_pages_lower_bound(
                     remaining,
                     cfg,
-                    seed=seed + solve_idx,
                     max_pages=1,
                 )
                 solve_idx += 1
@@ -2649,7 +2425,6 @@ def plan_pages_for_photos(
                     lb_fallback = solve_pages_lower_bound(
                         remaining,
                         cfg,
-                        seed=seed + solve_idx,
                         max_pages=1,
                     )
                     solve_idx += 1
@@ -2703,11 +2478,10 @@ def plan_pages_for_photos(
                         page_progress.refresh()
 
                     solve_start = time.perf_counter()
-                    solved = _solve_single_page_pool(
+                    solved = _solve_single_page_pool_fit_only(
                         solve_pool,
                         solve_cfg,
                         seed=seed + solve_attempt,
-                        optimize=True,
                         force_selected_ids=forced,
                         required_photo_ids=required_ids,
                         satisfy_photo_ids=optional_ids,
@@ -3588,7 +3362,6 @@ def _plan_regular_pages(
     return solve_pages_lower_bound(
         photos,
         cfg,
-        seed=seed,
         max_pages=max_pages,
     )
 
@@ -3616,16 +3389,28 @@ def main(argv: list[str]) -> int:
 
     if args.print_requirements:
         reqs = [
-            "numpy",
-            "opencv-python",
             "Pillow",
             "exifread",
-            "reportlab",
             "tqdm",
-            "insightface",
-            "onnxruntime-gpu",
             "ortools",
         ]
+        reqs.extend(
+            [
+                "# optional: faces",
+                "insightface",
+                "onnxruntime-gpu",
+                "nvidia-cudnn-cu12",
+                "cupy-cuda12x",
+            ]
+        )
+        reqs.extend(
+            [
+                "# optional: render",
+                "opencv-python",
+                "pynvjpeg",
+                "reportlab",
+            ]
+        )
         print("\n".join(reqs))
         return 0
 

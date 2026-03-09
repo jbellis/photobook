@@ -4,23 +4,28 @@ version = "0.1.0"
 description = "Command-line tool to lay out photos onto 11x14 inch pages in an overlapping collage style."
 requires-python = "==3.10.*"
 dependencies = [
-    "numpy",
-    "opencv-python",
     "Pillow",
     "exifread",
-    "reportlab",
     "tqdm",
+    "ortools>=9.15.6755",
+]
+
+[project.optional-dependencies]
+faces = [
     "insightface",
     "onnxruntime-gpu",
     "nvidia-cudnn-cu12",
     "cupy-cuda12x",
-    "pynvjpeg",
-    "ortools>=9.15.6755",
 ]
-
-[tool.uv.extra-build-dependencies]
-pynvjpeg = ["numpy"]
+render = [
+    "opencv-python",
+    "pynvjpeg",
+    "reportlab",
+]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["photobook"]

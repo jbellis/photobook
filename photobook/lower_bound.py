@@ -10,10 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from random import Random
-from typing import Any, Callable
-
-from photobook.rect import GridRect
+from typing import Any
 
 
 @dataclass
@@ -22,35 +19,7 @@ class LowerBoundPage:
 
     placements: list[Any]
     selected_ids: set[int]
-    all_required_placed: bool
     score: int
-
-
-def _ordered_photos(
-    photos: list[Any], order: str, seed: int
-) -> list[Any]:
-    ordered = list(photos)
-    if order == "natural":
-        return ordered
-    if order == "asc_area":
-        ordered.sort(key=lambda p: (p.outer_w_grid * p.outer_h_grid, p.id))
-        return ordered
-    if order == "desc_area":
-        ordered.sort(key=lambda p: (-(p.outer_w_grid * p.outer_h_grid), p.id))
-        return ordered
-    if order == "wide_first":
-        ordered.sort(key=lambda p: (-(p.outer_w_grid), p.outer_h_grid, p.id))
-        return ordered
-    if order == "narrow_first":
-        ordered.sort(key=lambda p: (p.outer_w_grid, -p.outer_h_grid, p.id))
-        return ordered
-    if order == "random":
-        rng = Random(seed)
-        rng.shuffle(ordered)
-        return ordered
-
-    # Fallback for unknown strategy names.
-    return ordered
 
 
 def _estimate_score(placements: list[Any]) -> int:
@@ -62,21 +31,14 @@ def _placement_valid_lower_bound(
 ) -> Any | tuple[None, str]:
     from photobook.collage import _placement_valid
 
-    originals = []
-    if photo.face_count == 0:
-        originals.append((photo, "face_count", photo.face_count))
-        photo.face_count = 1
-
-    for pl in page_state.placements:
-        if pl.face_count == 0:
-            originals.append((pl, "face_count", pl.face_count))
-            pl.face_count = 1
-
-    try:
-        return _placement_valid(photo, page_state, x, y, return_reason=return_reason)
-    finally:
-        for obj, attr, value in originals:
-            setattr(obj, attr, value)
+    return _placement_valid(
+        photo,
+        page_state,
+        x,
+        y,
+        return_reason=return_reason,
+        relax_faceless_overlap=True,
+    )
 
 
 def _first_photo_failure_debug(photo: Any, page_state: Any, cfg: Any) -> str:
@@ -158,7 +120,7 @@ def _first_photo_failure_debug(photo: Any, page_state: Any, cfg: Any) -> str:
 
 
 def _try_place_with_previous(
-    photo: Any, prev: Any, page_state: Any, cfg: Any, row_y: int
+    photo: Any, prev: Any, page_state: Any, row_y: int
 ) -> Any:
     """Place a photo with h-overlap guided by a previous photo.
 
@@ -170,8 +132,15 @@ def _try_place_with_previous(
     best_candidate = None
     best_score = (-1, -1)
 
-    candidate_ys = {row_y + dy for dy in range(-1, 2)}
-    candidate_ys.update({prev.outer.y + dy for dy in range(-1, 2)})
+    candidate_ys: list[int] = []
+    seen_ys: set[int] = set()
+    for base_y in (row_y, prev.outer.y):
+        for dy in range(-1, 2):
+            cand_y = base_y + dy
+            if cand_y in seen_ys:
+                continue
+            seen_ys.add(cand_y)
+            candidate_ys.append(cand_y)
 
     x_min = prev.outer.x2 - photo.outer_w_grid
     x_max = prev.outer.x2
@@ -207,7 +176,6 @@ def _try_place_row_start(
     photo: Any,
     y: int,
     page_state: Any,
-    cfg: Any,
     *,
     overlap_budget: int = 0,
     anchor_row: list[Any] | None = None,
@@ -259,7 +227,6 @@ def _try_place_row_start_scan_downward(
     photo: Any,
     start_y: int,
     page_state: Any,
-    cfg: Any,
     *,
     anchor_row: list[Any] | None = None,
 ) -> Any:
@@ -276,7 +243,6 @@ def _try_place_row_start_scan_downward(
             photo,
             cand_row_y,
             page_state,
-            cfg,
             overlap_budget=0,
             anchor_row=anchor_row,
         )
@@ -285,18 +251,13 @@ def _try_place_row_start_scan_downward(
     return None
 
 
-def _pack_one_page_with_order(
+def _pack_one_page(
     ordered_photos: list[Any],
     cfg: Any,
-    seed: int,
-    required_ids: frozenset[int],
-    force_ids: frozenset[int],
 ) -> LowerBoundPage:
     """Build a single page quickly for a fixed photo ordering."""
     from photobook.collage import PageState, add_placement_to_page
 
-    required = set(required_ids)
-    required.update(force_ids)
     page_state = PageState(cfg=cfg)
     placed: list[Any] = []
     selected_ids: set[int] = set()
@@ -309,7 +270,7 @@ def _pack_one_page_with_order(
         candidate = None
         if current_row:
             candidate = _try_place_with_previous(
-                photo, current_row[-1], page_state, cfg, current_row_y
+                photo, current_row[-1], page_state, current_row_y
             )
 
         if candidate is None and current_row:
@@ -318,7 +279,6 @@ def _pack_one_page_with_order(
                 photo,
                 row_y,
                 page_state,
-                cfg,
                 overlap_budget=1,
                 anchor_row=list(current_row),
             )
@@ -333,7 +293,6 @@ def _pack_one_page_with_order(
                 photo,
                 row_y,
                 page_state,
-                cfg,
                 overlap_budget=2,
             )
             if candidate is None:
@@ -341,7 +300,6 @@ def _pack_one_page_with_order(
                     photo,
                     row_y + 3,
                     page_state,
-                    cfg,
                 )
             if candidate is not None:
                 current_row = [candidate]
@@ -353,7 +311,6 @@ def _pack_one_page_with_order(
                 photo,
                 live.y,
                 page_state,
-                cfg,
             )
             if candidate is not None:
                 current_row_y = candidate.outer.y
@@ -366,8 +323,6 @@ def _pack_one_page_with_order(
                     "This is a bug.\n"
                     f"{debug_blob}"
                 )
-            if photo.id in required:
-                return LowerBoundPage([], set(), False, 0)
             break
 
         add_placement_to_page(page_state, candidate)
@@ -380,64 +335,29 @@ def _pack_one_page_with_order(
         if candidate.outer.x <= live.x:
             current_row = [candidate]
 
-    all_required_placed = required.issubset(selected_ids)
-    if required and not all_required_placed:
-        return LowerBoundPage([], set(), False, 0)
-
-    return LowerBoundPage(placed, selected_ids, True, _estimate_score(placed))
-
-
-def _solve_lower_bound_job(
-    photos: list[Any],
-    cfg: Any,
-    seed: int,
-    order: str,
-    required_ids: frozenset[int],
-    force_ids: frozenset[int],
-) -> LowerBoundPage:
-    # Keep the placement input order unchanged by construction.
-    _ = order
-    return _pack_one_page_with_order(
-        list(photos), cfg, seed, required_ids, force_ids
-    )
+    return LowerBoundPage(placed, selected_ids, _estimate_score(placed))
 
 
 def solve_lower_bound_page(
     photos: list[Any],
     cfg: Any,
-    *,
-    seed: int,
-    required_photo_ids: set[int] | None = None,
-    force_selected_ids: set[int] | None = None,
 ) -> LowerBoundPage:
     if not photos:
-        return LowerBoundPage([], set(), True, 0)
-
-    required_ids = frozenset((required_photo_ids or set()) | (force_selected_ids or set()))
-    force_ids = frozenset(force_selected_ids or set())
-    order = "natural"
-
-    result = _solve_lower_bound_job(list(photos), cfg, seed, order, required_ids, force_ids)
-    if required_ids and not result.all_required_placed:
-        return LowerBoundPage([], set(), False, 0)
-
-    return result
+        return LowerBoundPage([], set(), 0)
+    return _pack_one_page(list(photos), cfg)
 
 
 def solve_pages_lower_bound(
     photos: list[Any],
     cfg: Any,
     *,
-    seed: int,
     max_pages: int | None = None,
-    on_committed_page: Callable[[Any, int], None] | None = None,
 ) -> list[Any]:
     """Run the fast lower-bound planner across all photos page-by-page."""
     from photobook.collage import PageLayout
 
     remaining: list[Any] = list(photos)
     pages: list[Any] = []
-    page_no = 0
 
     if max_pages is not None and max_pages <= 0:
         return pages
@@ -446,19 +366,15 @@ def solve_pages_lower_bound(
         result = solve_lower_bound_page(
             remaining,
             cfg,
-            seed=seed + page_no,
         )
         if not result.placements:
             break
 
         page_layout = PageLayout(result.placements)
         pages.append(page_layout)
-        if on_committed_page is not None:
-            on_committed_page(page_layout, len(pages) - 1)
         selected_ids = result.selected_ids
         remaining = [photo for photo in remaining if photo.id not in selected_ids]
         if not selected_ids:
             break
-        page_no += 1
 
     return pages
