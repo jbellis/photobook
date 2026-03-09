@@ -1855,6 +1855,8 @@ def reflow_pages_with_page_time(
     if not pages:
         return pages
 
+    reflow_target_coverage = 0.99
+
     final_solve_time = cfg.page_time if page_time is None else page_time
     rough_solve_time = cfg.page_time if rough_time is None else rough_time
 
@@ -1923,7 +1925,7 @@ def reflow_pages_with_page_time(
         best_cover = first_cover
         best_layout = first_layout
         best_photos = page_photos
-        if first_cover < 1.0:
+        if first_cover < reflow_target_coverage:
             reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
             fixed_cover_for_reflow = first_cover
             if cfg.debug_ascii:
@@ -1960,10 +1962,11 @@ def reflow_pages_with_page_time(
 
             while True:
                 iteration += 1
-                if best_cover >= 0.99:
+                if best_cover >= reflow_target_coverage:
                     if cfg.debug_ascii:
+                        target_percent = int(round(reflow_target_coverage * 100))
                         print(
-                            f"Page {page_num}: iter {iteration}: stopping (99% target reached "
+                            f"Page {page_num}: iter {iteration}: stopping ({target_percent}% target reached "
                             f"at {best_cover:.3f})"
                         )
                     break

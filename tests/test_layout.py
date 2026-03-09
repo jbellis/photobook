@@ -936,6 +936,55 @@ class TestCoverageAndReflow:
         assert embiggen_calls["count"] >= 1
         assert len(result_pages) == 1
 
+    def test_reflow_skips_iterative_loop_when_first_pass_hits_target_coverage(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        photo = make_test_photo(1, outer_w_grid=20, outer_h_grid=16)
+        page = make_lb_page([photo])
+        photo_lookup = {photo.id: photo}
+
+        solve_calls = {"count": 0}
+        embiggen_calls = {"count": 0}
+
+        def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+            solve_calls["count"] += 1
+            return [page]
+
+        def fake_embiggen(
+            _photos: list[Photo],
+            _cfg: Config,
+            _covered_ratio: float,
+            debug: bool = False,
+            page_no: int = 0,
+            reverse_scale: float | None = None,
+            target_indices: set[int] | None = None,
+        ) -> tuple[list[Photo], bool]:
+            embiggen_calls["count"] += 1
+            return _photos, False
+
+        coverage_values = iter([0.95, 0.995])
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+        monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
+        monkeypatch.setattr(
+            collage,
+            "calculate_page_coverage",
+            lambda _page, _cfg: next(coverage_values),
+        )
+
+        try:
+            result_pages = reflow_pages_with_page_time(
+                [page], photo_lookup, cfg, reflow_terminal=True
+            )
+        finally:
+            monkeypatch.undo()
+
+        assert solve_calls["count"] == 2
+        assert embiggen_calls["count"] == 0
+        assert len(result_pages) == 1
+
     def test_reflow_scale_factor_uses_overlap_waste(self):
         cfg = Config()
         covered_ratio = 0.60
