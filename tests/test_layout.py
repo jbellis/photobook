@@ -324,6 +324,86 @@ def test_main_allows_non_grid_margin_value(capsys: pytest.CaptureFixture[str]):
     assert "--margin must be between 0.0 and 0.25 inches" not in capsys.readouterr().err
 
 
+def test_reflow_pages_with_page_time_emits_progress_bar_when_debug_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    cfg.debug_ascii = False
+    photo = make_test_photo(1)
+    page = make_lb_page([photo])
+    photo_lookup = {photo.id: photo}
+    created: list[Any] = []
+
+    class FakeTqdm:
+        def __init__(self, iterable, *args, **kwargs):
+            self.iterable = iterable
+            self.desc = kwargs.get("desc", "")
+            self.total = int(kwargs.get("total", 0))
+            self.closed = False
+            self.n = 0
+            created.append(self)
+
+        def __iter__(self):
+            return iter(self.iterable)
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        return [page]
+
+    monkeypatch.setattr(collage, "_tqdm", FakeTqdm)
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+
+    result = reflow_pages_with_page_time(
+        [page],
+        photo_lookup,
+        cfg,
+        reflow_terminal=True,
+        page_time=0.1,
+        rough_time=0.1,
+    )
+
+    assert len(result) == 1
+    assert len(created) == 1
+    assert created[0].desc == "Final reflow"
+    assert created[0].closed is True
+
+
+def test_reflow_pages_with_page_time_suppresses_progress_bar_when_debug_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    cfg.debug_ascii = True
+    photo = make_test_photo(1)
+    page = make_lb_page([photo])
+    photo_lookup = {photo.id: photo}
+
+    created: list[Any] = []
+
+    class FakeTqdm:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+            self.desc = kwargs.get("desc", "")
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        return [page]
+
+    monkeypatch.setattr(collage, "_tqdm", FakeTqdm)
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+
+    reflow_pages_with_page_time(
+        [page],
+        photo_lookup,
+        cfg,
+        reflow_terminal=True,
+        page_time=0.1,
+        rough_time=0.1,
+    )
+
+    assert len(created) == 0
+
+
 def test_parse_args_heros_flag_defaults_off():
     args = parse_args(["/tmp"])
     assert args.heros is False

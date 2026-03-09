@@ -100,7 +100,7 @@ import time
 from pathlib import Path
 import re
 import sys
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from tqdm import tqdm as _tqdm
 
@@ -114,8 +114,17 @@ from photobook.rect import (
 )
 
 
+_TQDM_ENABLED = True
+
+
+def set_tqdm_enabled(enabled: bool) -> None:
+    global _TQDM_ENABLED
+    _TQDM_ENABLED = bool(enabled)
+
+
 def tqdm(*args, **kwargs):
-    kwargs["disable"] = True
+    if "disable" not in kwargs:
+        kwargs["disable"] = not _TQDM_ENABLED
     return _tqdm(*args, **kwargs)
 
 
@@ -1805,7 +1814,19 @@ def reflow_pages_with_page_time(
             _emit(page)
         return pages
 
-    for page_num, page in enumerate(target_pages, start=1):
+    show_reflow_progress = not cfg.debug_ascii
+    reflow_progress = None
+    if show_reflow_progress:
+        reflow_progress = _tqdm(
+            target_pages,
+            desc="Final reflow",
+            unit="page",
+        )
+        iter_pages: Iterable[PageLayout] = reflow_progress
+    else:
+        iter_pages = target_pages
+
+    for page_num, page in enumerate(iter_pages, start=1):
         if not page.placements:
             _emit(page)
             continue
@@ -2000,6 +2021,9 @@ def reflow_pages_with_page_time(
                 best_layout = final_pass[0]
 
         _emit(best_layout)
+
+    if reflow_progress is not None:
+        reflow_progress.close()
 
     if not reflow_terminal and pages:
         _emit(pages[-1])
@@ -3663,6 +3687,9 @@ def main(argv: list[str]) -> int:
         return 1
 
     cfg.debug_ascii = args.debug
+    set_tqdm_enabled(not args.debug)
+    import photobook.photo as photo
+    photo.set_tqdm_enabled(not args.debug)
     cfg.debug_overlay = args.debug_overlay
     cfg.render = args.render
     cfg.checkpoint_dir = out_dir

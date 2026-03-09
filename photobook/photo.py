@@ -11,8 +11,17 @@ from tqdm import tqdm as _tqdm
 from photobook.rect import GridRect, Rect, grid_to_inches, inches_to_grid_ceil
 
 
+_TQDM_ENABLED = True
+
+
+def set_tqdm_enabled(enabled: bool) -> None:
+    global _TQDM_ENABLED
+    _TQDM_ENABLED = bool(enabled)
+
+
 def tqdm(*args, **kwargs):
-    kwargs["disable"] = True
+    if "disable" not in kwargs:
+        kwargs["disable"] = not _TQDM_ENABLED
     return _tqdm(*args, **kwargs)
 
 
