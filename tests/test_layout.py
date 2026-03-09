@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 from pathlib import Path
+from typing import Any, Callable
 
 import pytest
 import photobook.collage as collage
@@ -149,6 +150,9 @@ def test_build_day_chunks_caps_at_five_photos():
 
 
 def test_parse_args_time_flags():
+    args = parse_args(["/tmp"])
+    assert args.rough_time == 12.0
+
     args = parse_args(["/tmp", "--rough-time", "0.75"])
     assert args.rough_time == 0.75
 
@@ -224,6 +228,134 @@ def test_parse_args_resume_default_path_mode():
 def test_parse_args_resume_explicit_path():
     args = parse_args(["/tmp", "--resume", "saved.json"])
     assert args.resume == "saved.json"
+
+
+def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
+    resume_pages = [
+        PageLayout(
+            placements=[
+                Placement(
+                    photo_id=photo.id,
+                    path=photo.path,
+                    face_count=photo.face_count,
+                    outer=GridRect(18, 16, photo.outer_w_grid, photo.outer_h_grid),
+                    inner=GridRect(19, 17, photo.inner_w_grid, photo.inner_h_grid),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=photo.inner_w_grid * photo.inner_h_grid,
+                    occluded_area_est=0,
+                    inner_w_px=photo.inner_w_px,
+                    inner_h_px=photo.inner_h_px,
+                    crop_x=0,
+                    crop_y=0,
+                    crop_w=0,
+                    crop_h=0,
+                )
+            ]
+        )
+    ]
+    called: dict[str, Any] = {}
+
+    def fake_load_pages(path: Path, cfg: Config) -> list[PageLayout]:
+        called["load_path"] = path
+        return resume_pages
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        reflow_terminal: bool,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+    ) -> list[PageLayout]:
+        called["reflow_called"] = True
+        called["photo_lookup_size"] = len(photo_lookup)
+        called["page_time"] = page_time
+        called["rough_time"] = rough_time
+        called["reflow_terminal"] = reflow_terminal
+        called["cfg_dpi"] = cfg.dpi
+        return pages_arg
+
+    monkeypatch.setattr(collage, "load_pages_from_json", fake_load_pages)
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+
+    out_dir = tmp_path / "out"
+    resume_path = tmp_path / "resume.json"
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            str(resume_path),
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    assert called["reflow_called"] is True
+    assert called["photo_lookup_size"] == 1
+    assert called["reflow_terminal"] is True
+    assert called["page_time"] == 1.0
+    assert called["rough_time"] == 12.0
+    assert called["load_path"] == resume_path
+
+
+def test_main_with_resume_skips_final_reflow_when_final_time_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
+    resume_pages = [
+        PageLayout(
+            placements=[
+                Placement(
+                    photo_id=photo.id,
+                    path=photo.path,
+                    face_count=photo.face_count,
+                    outer=GridRect(18, 16, photo.outer_w_grid, photo.outer_h_grid),
+                    inner=GridRect(19, 17, photo.inner_w_grid, photo.inner_h_grid),
+                    face_rects_page=[],
+                    face_safe_rects_page=[],
+                    inner_area=photo.inner_w_grid * photo.inner_h_grid,
+                    occluded_area_est=0,
+                    inner_w_px=photo.inner_w_px,
+                    inner_h_px=photo.inner_h_px,
+                    crop_x=0,
+                    crop_y=0,
+                    crop_w=0,
+                    crop_h=0,
+                )
+            ]
+        )
+    ]
+    called: dict[str, bool] = {}
+
+    def fake_load_pages(path: Path, cfg: Config) -> list[PageLayout]:
+        return resume_pages
+
+    def fake_reflow(*_args: Any, **_kwargs: Any) -> list[PageLayout]:
+        called["reflow_called"] = True
+        return []
+
+    monkeypatch.setattr(collage, "load_pages_from_json", fake_load_pages)
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+
+    out_dir = tmp_path / "out"
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            str(tmp_path / "resume.json"),
+            "--final-time",
+            "0",
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    assert called.get("reflow_called", False) is False
 
 
 def test_resume_path_resolution_uses_out_dir_when_no_value():

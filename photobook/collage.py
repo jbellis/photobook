@@ -3219,6 +3219,52 @@ def _resume_path_from_args(resume_arg: Optional[str], out_dir: Path) -> Optional
     return Path(resume_arg)
 
 
+def _build_photo_lookup_from_pages(pages: list[PageLayout], cfg: Config) -> dict[int, Photo]:
+    """Rebuild a lightweight photo lookup from saved rough placements."""
+    photo_lookup: dict[int, Photo] = {}
+    dpi_scale = 300.0 / max(1, cfg.dpi)
+
+    for page in pages:
+        for pl in page.placements:
+            if pl.photo_id in photo_lookup:
+                continue
+
+            inner_w_px = pl.inner_w_px if pl.inner_w_px > 0 else grid_to_pixels(pl.inner.w, cfg.dpi)
+            inner_h_px = pl.inner_h_px if pl.inner_h_px > 0 else grid_to_pixels(pl.inner.h, cfg.dpi)
+
+            face_rects_grid = []
+            for fr in pl.face_rects_page:
+                x = max(0, fr.x - pl.inner.x)
+                y = max(0, fr.y - pl.inner.y)
+                w = min(fr.w, pl.inner.w - x)
+                h = min(fr.h, pl.inner.h - y)
+                if w > 0 and h > 0:
+                    face_rects_grid.append(GridRect(x, y, w, h))
+
+            photo_lookup[pl.photo_id] = Photo(
+                id=pl.photo_id,
+                path=pl.path,
+                capture_dt=dt.datetime(1970, 1, 1),
+                day=dt.date(1970, 1, 1),
+                w_px=max(1, int(round(inner_w_px * dpi_scale))),
+                h_px=max(1, int(round(inner_h_px * dpi_scale))),
+                face_count=pl.face_count,
+                inner_w_px=inner_w_px,
+                inner_h_px=inner_h_px,
+                inner_w_grid=pl.inner.w,
+                inner_h_grid=pl.inner.h,
+                outer_w_grid=pl.outer.w,
+                outer_h_grid=pl.outer.h,
+                face_rects_grid=face_rects_grid,
+                crop_x=pl.crop_x,
+                crop_y=pl.crop_y,
+                crop_w=pl.crop_w,
+                crop_h=pl.crop_h,
+            )
+
+    return photo_lookup
+
+
 def _apply_layout_metadata_to_config(cfg: Config, data: dict[str, Any]) -> None:
     if "page_w_in" in data:
         cfg.page_w_in = float(data["page_w_in"])
@@ -3344,6 +3390,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "Generate overlap-permissive photo collages into 11x14 pages at 300 DPI by default."
             " Output JPG (fast) and/or PDF (HQ)."
         ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("input_dir", type=str, help="Directory containing source photos")
     p.add_argument(
@@ -3358,7 +3405,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=str,
         choices=["jpg", "pdf", "both"],
         default="jpg",
-        help="Primary output format (default: jpg). Use 'both' for JPG and PDF.",
+        help="Primary output format. Use 'both' for JPG and PDF.",
     )
     p.add_argument(
         "--pages",
@@ -3370,10 +3417,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--heros",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Insert dedicated hero pages for high-face photos after normal planning (default: False)",
+        help="Insert dedicated hero pages for high-face photos after normal planning.",
     )
     p.add_argument(
-        "--dpi", type=int, default=300, help="DPI for layout/rendering (default: 300)"
+        "--dpi", type=int, default=300, help="DPI for layout/rendering."
     )
 
     p.add_argument(
@@ -3382,7 +3429,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=25.0,
         help=(
             "Max overlap as fraction or percent (for backward-compatibility). "
-            "Accepts 0.0-1.0 or 0-100 (default: 25%% / 0.25)."
+            "Accepts 0.0-1.0 or 0-100."
         ),
     )
     p.add_argument(
@@ -3395,23 +3442,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--margin",
         type=float,
         default=0.25,
-        help="White margin around each photo in inches (must be multiple of 0.25, default: 0.25)",
+        help="White margin around each photo in inches. Must be a multiple of 0.25.",
     )
     p.add_argument(
         "--page-margin",
         type=float,
         default=0.5,
-        help="Blank page margin in inches (must be multiple of 0.25, default: 0.5)",
+        help="Blank page margin in inches. Must be a multiple of 0.25.",
     )
 
     p.add_argument(
         "--rough-time",
         type=float,
-        default=1.0,
+        default=12.0,
         help=(
             "Time budget in seconds for each CP-SAT page solve during rough planning. "
-            "If both --rough-time and --final-time are 0, lower-bound heuristic-only mode is used. "
-            "(default: 1.0)"
+            "If both --rough-time and --final-time are 0, lower-bound heuristic-only mode is used."
         ),
     )
     p.add_argument(
@@ -3420,21 +3466,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=1.0,
         help=(
             "Time budget in seconds for each CP-SAT page solve during reflow/ refinement. "
-            "Set to 0 to skip reflow. (default: 1.0)"
+            "Set to 0 to skip reflow."
         ),
     )
     p.add_argument(
         "--threads",
         type=int,
         default=min(32, (os.cpu_count() or 8) * 2),
-        help="Thread pool size for photo metadata loading and EXIF parsing (default: min(32, cpu*2)).",
+        help="Thread pool size for photo metadata loading and EXIF parsing.",
     )
 
     p.add_argument(
         "--seed",
         type=int,
         default=1,
-        help="Random seed for deterministic tie-break behavior (default: 1).",
+        help="Random seed for deterministic tie-break behavior.",
     )
 
     p.add_argument(
@@ -3442,7 +3488,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=str,
         choices=["insightface", "none"],
         default="insightface",
-        help="Face detection backend: insightface (default) or none to skip face detection entirely.",
+        help="Face detection backend: insightface or none to skip face detection entirely.",
     )
     p.add_argument(
         "--gpus",
@@ -3454,7 +3500,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--det-size",
         type=int,
         default=1280,
-        help="InsightFace det_size input resolution (default: 1280).",
+        help="InsightFace det_size input resolution.",
     )
     p.add_argument(
         "--det-thresh",
@@ -3471,13 +3517,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--debug",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Print ASCII page previews during planning (default: False).",
+        help="Print ASCII page previews during planning.",
     )
     p.add_argument(
         "--render",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable image rendering to JPG/PDF after planning (default: True).",
+        help="Enable image rendering to JPG/PDF after planning.",
     )
     p.add_argument(
         "--layout-json",
@@ -3578,6 +3624,7 @@ def main(argv: list[str]) -> int:
     pages: list[PageLayout] = []
     heroes: list[Photo] = []
     regular_metas_set: list[Photo] = []
+    photo_map: dict[int, Photo] = {}
     insert_hero_pages = True
     stream_jpg_pages = False
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None
@@ -3594,6 +3641,7 @@ def main(argv: list[str]) -> int:
             f"(pages={len(pages)}, photos={sum(len(pg.placements) for pg in pages)})",
             file=sys.stderr,
         )
+        photo_map = _build_photo_lookup_from_pages(pages, cfg)
         insert_hero_pages = False
     else:
         input_dir = Path(args.input_dir)
@@ -3774,19 +3822,20 @@ def main(argv: list[str]) -> int:
                 on_committed_page=terminal_writer,
             )
 
-        if final_time > 0.0 and pages:
-            pages = reflow_pages_with_page_time(
-                pages,
-                photo_map,
-                cfg,
-                reflow_terminal=True,
-                page_time=final_time,
-                rough_time=rough_time,
-                on_committed_page=on_committed_page,
-            )
         if not pages and not (args.heros and heroes):
             print("No pages produced.", file=sys.stderr)
             return 1
+
+    if final_time > 0.0 and pages:
+        pages = reflow_pages_with_page_time(
+            pages,
+            photo_map,
+            cfg,
+            reflow_terminal=True,
+            page_time=final_time,
+            rough_time=rough_time,
+            on_committed_page=on_committed_page,
+        )
 
     # Cap regular pages first. Hero pages are inserted only after this.
     pages = _apply_page_limit(pages, args.pages)
