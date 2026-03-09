@@ -69,9 +69,9 @@ def test_lower_bound_row_strategy_uses_overlap_within_row():
         row_y=2,
     )
     assert candidate is not None
-    overlap = candidate.outer.intersection_area(page_state.placements[0].inner)
+    overlap = candidate.inner.intersection_area(page_state.placements[0].inner)
     assert overlap > 0
-    assert candidate.outer.intersection_area(page_state.placements[0].outer) > 0
+    assert candidate.inner.intersection_area(page_state.placements[0].inner) > 0
 
 
 def test_lower_bound_row_start_prefers_anchor_overlap():
@@ -86,14 +86,14 @@ def test_lower_bound_row_start_prefers_anchor_overlap():
 
     candidate = lower_bound._try_place_row_start(
         next_photo,
-        anchor.outer.y + anchor.outer.h,
+        anchor.outer.y + anchor.outer.h - 1,
         page_state,
         cfg,
         overlap_budget=2,
         anchor_row=[anchor],
     )
     assert candidate is not None
-    assert candidate.outer.intersection_area(anchor.inner) > 0
+    assert candidate.inner.intersection_area(anchor.inner) > 0
     # A non-overlapping first-x placement would start much earlier on the row.
     assert candidate.outer.x > 20
 
@@ -131,7 +131,7 @@ def test_lower_bound_faceless_photo_can_overlap_previous_row():
     assert len(result.placements) >= 2
     first = result.placements[0]
     second = result.placements[1]
-    assert second.outer.intersection_area(first.inner) > 0
+    assert second.inner.y <= first.inner.y2
 
 
 def test_solve_pages_lower_bound_keeps_unique_photo_ids_across_pages():

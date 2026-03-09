@@ -25,8 +25,8 @@ class TestConfigGridProperties:
 
     def test_margin_grid(self):
         cfg = Config()
-        # 0.25" = 1 grid unit
-        assert cfg.margin_grid == 1
+        # Layout border is disabled in planning.
+        assert cfg.margin_grid == 0
 
     def test_page_margin_grid(self):
         cfg = Config()

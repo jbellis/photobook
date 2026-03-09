@@ -28,66 +28,12 @@ def _manual_covered_grid_cells(page: PageLayout, cfg: Config) -> set[tuple[int, 
         cfg.page_h_grid - 2 * cfg.page_margin_grid,
     )
 
-    inner_cells: set[tuple[int, int]] = set()
+    covered_cells: set[tuple[int, int]] = set()
     for pl in page.placements:
         inner = pl.inner.intersection(live_rect)
         if inner is not None:
-            inner_cells.update(_iter_rect_cells(inner))
-
-    margin_by_photo: dict[int, set[tuple[int, int]]] = {}
-    for pl in page.placements:
-        outer = pl.outer.intersection(live_rect)
-        if outer is None:
-            continue
-
-        inner = pl.inner.intersection(live_rect)
-        margin_cells = _iter_rect_cells(outer)
-        if inner is not None:
-            margin_cells.difference_update(_iter_rect_cells(inner))
-        margin_by_photo[pl.photo_id] = margin_cells
-
-    margin_owner: dict[tuple[int, int], int] = {}
-    for photo_id, cells in margin_by_photo.items():
-        for cell in cells:
-            margin_owner[cell] = photo_id
-
-    visible_margin: set[tuple[int, int]] = set()
-    for photo_id, margin_cells in margin_by_photo.items():
-        for x, y in margin_cells:
-            if (
-                x == live_rect.x
-                or x == live_rect.x2 - 1
-                or y == live_rect.y
-                or y == live_rect.y2 - 1
-            ):
-                continue
-
-            touches_inner = any(
-                (x + dx, y + dy) in inner_cells
-                for dx, dy in (
-                    (1, 0),
-                    (-1, 0),
-                    (0, 1),
-                    (0, -1),
-                    (1, 1),
-                    (1, -1),
-                    (-1, 1),
-                    (-1, -1),
-                )
-            )
-            if not touches_inner:
-                continue
-
-            touches_other_margin = any(
-                margin_owner.get((x + dx, y + dy), photo_id) != photo_id
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
-            )
-            if touches_other_margin:
-                continue
-
-            visible_margin.add((x, y))
-
-    return inner_cells | visible_margin
+            covered_cells.update(_iter_rect_cells(inner))
+    return covered_cells
 
 
 def _live_rect(cfg: Config) -> GridRect:
@@ -111,7 +57,7 @@ def _coverage_ratio_for_page(page: PageLayout, cfg: Config) -> float:
 
 
 def _placement_for_photo(photo_id: int, outer: GridRect) -> Placement:
-    inner = GridRect(outer.x + 1, outer.y + 1, outer.w - 2, outer.h - 2)
+    inner = GridRect(outer.x, outer.y, outer.w, outer.h)
     return Placement(
         photo_id=photo_id,
         path=f"/mock/photo_{photo_id}.jpg",
@@ -245,9 +191,9 @@ def test_reflow_runs_two_rounds_for_incomplete_coverage(
 
     result_pages = reflow_pages_with_page_time([first], photo_lookup, cfg, reflow_terminal=True)
 
-    assert counts["solve"] == 5
-    assert counts["embiggen"] == 3
-    assert len(coverages) == 3
+    assert counts["solve"] == 4
+    assert counts["embiggen"] == 2
+    assert len(coverages) == 2
     expected_base_cover = calculate_page_coverage(first, cfg)
     for observed in coverages:
         assert observed == pytest.approx(expected_base_cover)
@@ -347,9 +293,8 @@ def test_reflow_debug_reports_two_round_coverage(
     reflow_pages_with_page_time([first], photo_lookup, cfg, reflow_terminal=True)
     out = capsys.readouterr().out
 
-    assert counts["solve"] == 5
+    assert counts["solve"] == 4
     assert "Page 1: reflow_iter loop start: fixed reverse_scale=" in out
     assert "Page 1: iter 1: solve=" in out
     assert f"Page 1: iter 1: solve={calculate_page_coverage(second, cfg):.3f}" in out
     assert f"Page 1: iter 2: solve={calculate_page_coverage(third, cfg):.3f}" in out
-    assert f"Page 1: iter 3: solve={calculate_page_coverage(third, cfg):.3f}" in out

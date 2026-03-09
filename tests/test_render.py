@@ -49,8 +49,8 @@ class TestComputeRenderOffset:
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(36, 10, 20, 16),  # x2=56 = page_w_grid
-            inner=GridRect(37, 11, 18, 14),
+            outer=GridRect(38, 11, 18, 14),  # x2=56 = page_w_grid
+            inner=GridRect(38, 11, 18, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
@@ -89,8 +89,8 @@ class TestComputeRenderOffset:
             photo_id=2,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(43, 10, 13, 16),  # x2=56 (page right boundary)
-            inner=GridRect(44, 11, 11, 14),
+            outer=GridRect(45, 11, 11, 14),  # x2=56 (page right boundary)
+            inner=GridRect(45, 11, 11, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=154,
@@ -121,8 +121,8 @@ class TestComputeRenderOffset:
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(10, 28, 20, 16),  # y2=44 = page_h_grid
-            inner=GridRect(11, 29, 18, 14),
+            outer=GridRect(11, 30, 18, 14),  # y2=44 = page_h_grid
+            inner=GridRect(11, 30, 18, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
@@ -190,8 +190,8 @@ class TestComputeRenderOffset:
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(36, 28, 20, 16),  # x2=56, y2=44
-            inner=GridRect(37, 29, 18, 14),
+            outer=GridRect(38, 30, 18, 14),  # x2=56, y2=44
+            inner=GridRect(38, 30, 18, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
@@ -257,8 +257,8 @@ class TestComputeRenderOffset:
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(36, 10, 20, 16),  # x2=56 (right boundary)
-            inner=GridRect(37, 11, inner_w_grid, 14),
+            outer=GridRect(38, 11, inner_w_grid, 14),  # x2=56 (right boundary)
+            inner=GridRect(38, 11, inner_w_grid, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=inner_w_grid * 14,
@@ -297,8 +297,8 @@ class TestComputeRenderOffset:
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(36, 28, 20, 16),  # Corner
-            inner=GridRect(37, 29, inner_w_grid, inner_h_grid),
+            outer=GridRect(38, 30, inner_w_grid, inner_h_grid),  # Corner
+            inner=GridRect(38, 30, inner_w_grid, inner_h_grid),
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=inner_w_grid * inner_h_grid,

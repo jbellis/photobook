@@ -183,8 +183,8 @@ class Photo:
 
         page_w = cfg.page_w_in
         page_h = cfg.page_h_in
-        max_inner_w = page_w + 2 * cfg.bleed_in - 2 * cfg.margin_in
-        max_inner_h = page_h + 2 * cfg.bleed_in - 2 * cfg.margin_in
+        max_inner_w = page_w + 2 * cfg.bleed_in
+        max_inner_h = page_h + 2 * cfg.bleed_in
 
         self.face_count = len(self.face_boxes_px)
 
@@ -261,13 +261,9 @@ class Photo:
             f"Photo {self.path} ({self.inner_w_grid}x{self.inner_h_grid}) exceeds page ({cfg.page_w_grid}x{cfg.page_h_grid})"
         )
 
-        # Outer dimensions include margin on all sides
-        # Robustly handle Config vs MockConfig
-        margin_grid = getattr(
-            cfg, "margin_grid", inches_to_grid_ceil(getattr(cfg, "margin_in", 0.25))
-        )
-        self.outer_w_grid = self.inner_w_grid + 2 * margin_grid
-        self.outer_h_grid = self.inner_h_grid + 2 * margin_grid
+        # Layout geometry has no planning border: outer == inner.
+        self.outer_w_grid = self.inner_w_grid
+        self.outer_h_grid = self.inner_h_grid
 
         # Convert face rects to grid units using ceiling for safety
         self.face_rects_grid = self._faces_to_grid(face_rects_in_temp)

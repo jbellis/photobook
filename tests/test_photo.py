@@ -139,19 +139,16 @@ class TestGridDimensions:
         assert grid_h_in - actual_h_in < 0.25
 
     def test_outer_is_inner_plus_margin_grid_units(self):
-        """Outer dimensions = inner + 2*margin grid units."""
+        """Outer dimensions match inner when layout border is disabled."""
         photo = make_photo(w_px=3000, h_px=2000)
-        from photobook.rect import inches_to_grid
-
         cfg = MockConfig()
         photo.populate_sizes(cfg)
 
-        margin_grid = inches_to_grid(cfg.margin_in)
-        assert photo.outer_w_grid == photo.inner_w_grid + 2 * margin_grid
-        assert photo.outer_h_grid == photo.inner_h_grid + 2 * margin_grid
+        assert photo.outer_w_grid == photo.inner_w_grid
+        assert photo.outer_h_grid == photo.inner_h_grid
 
     def test_outer_margin_is_half_inch(self):
-        """Outer - inner = 0.5 inches (0.25 margin on each side)."""
+        """Outer - inner is zero in planning geometry."""
         photo = make_photo(w_px=3000, h_px=2000)
         cfg = MockConfig()
         photo.populate_sizes(cfg)
@@ -159,8 +156,8 @@ class TestGridDimensions:
         margin_w = photo.outer_w_in - photo.inner_w_in
         margin_h = photo.outer_h_in - photo.inner_h_in
 
-        assert abs(margin_w - 0.5) < 0.001
-        assert abs(margin_h - 0.5) < 0.001
+        assert abs(margin_w) < 0.001
+        assert abs(margin_h) < 0.001
 
     def test_inch_properties_computed_from_grid(self):
         """The _in properties should return values computed from grid units."""
@@ -183,7 +180,7 @@ class TestGridDimensions:
 
         assert photo.inner_w_grid >= 1
         assert photo.inner_h_grid >= 1
-        assert photo.outer_w_grid >= 3  # inner + 2
+        assert photo.outer_w_grid >= 1
 
 
 class TestFaceRectConversion:

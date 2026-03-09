@@ -160,6 +160,29 @@ def test_parse_args_time_flags():
     assert args.final_time == 0.25
 
 
+def test_parse_args_margin_default_is_one_sixteenth_inch():
+    args = parse_args(["/tmp"])
+    assert args.margin == pytest.approx(0.0625)
+
+
+def test_parse_args_debug_and_debug_overlay_flags():
+    args = parse_args(["/tmp"])
+    assert args.debug is False
+    assert args.debug_overlay is False
+
+    args = parse_args(["/tmp", "--debug"])
+    assert args.debug is True
+    assert args.debug_overlay is False
+
+    args = parse_args(["/tmp", "--debug-overlay"])
+    assert args.debug_overlay is True
+    assert args.debug is False
+
+    args = parse_args(["/tmp", "--debug", "--debug-overlay"])
+    assert args.debug is True
+    assert args.debug_overlay is True
+
+
 def test_parse_args_pages_flag():
     args = parse_args(["/tmp", "--pages", "3"])
     assert args.pages == 3
@@ -199,6 +222,18 @@ def test_main_without_heros_still_plans_pages(tmp_path: Path):
     pages = load_pages_from_json(out_dir / "placements.json", Config())
     assert len(pages) == 1
     assert len(pages[0].placements) == 1
+
+
+def test_main_rejects_margin_over_one_quarter(capsys: pytest.CaptureFixture[str]):
+    rc = collage.main(["/tmp/does_not_matter", "--margin", "0.3", "--no-render"])
+    assert rc == 1
+    assert "--margin must be between 0.0 and 0.25 inches" in capsys.readouterr().err
+
+
+def test_main_allows_non_grid_margin_value(capsys: pytest.CaptureFixture[str]):
+    rc = collage.main(["/tmp/does_not_matter", "--margin", "0.1", "--no-render"])
+    assert rc == 2
+    assert "--margin must be between 0.0 and 0.25 inches" not in capsys.readouterr().err
 
 
 def test_parse_args_heros_flag_defaults_off():
@@ -792,7 +827,7 @@ class TestCoverageAndReflow:
         inner_expected = (pl.inner.w * pl.inner.h) / live_area
 
         assert coverage == pytest.approx(edge_expected)
-        assert coverage > inner_expected
+        assert coverage == pytest.approx(inner_expected)
 
     def test_calculate_page_coverage_excludes_border_cells_touching_other_photos_margins(
         self, default_config: Config
@@ -832,8 +867,7 @@ class TestCoverageAndReflow:
         coverage = calculate_page_coverage(page, cfg)
 
         covered_by_inner = 2 * (18 * 14)
-        covered_by_margin = 2 * (20 * 16 - 18 * 14 - 16)
-        expected = (covered_by_inner + covered_by_margin) / live_area
+        expected = covered_by_inner / live_area
         full_outer_area_ratio = (2 * 20 * 16) / live_area
 
         assert coverage == pytest.approx(expected)

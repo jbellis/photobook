@@ -9,7 +9,7 @@ Grid Unit System
 All layout calculations use a discrete grid system where:
 - 1 grid unit = 0.25 inches (GRID_INCHES constant in rect.py)
 - Page dimensions: 14" x 11" = 56 x 44 grid units
-- Photo margin: 0.25" = 1 grid unit on each side
+- Layout photo border: 0" (planning uses inner image bounds only)
 - Page margin (live area inset): 0.5" = 2 grid units
 - Face safety margin: 0.5" = 2 grid units
 
@@ -24,7 +24,7 @@ to create a bounding box. This means:
 Key behaviors (as requested):
 - Page size fixed at 11x14 inches.
 - Layout grid: 0.25 inch (1 grid unit).
-- Border (white margin) around each photo: 0.25 inch (1 grid unit, constant).
+- Border (white margin) around each photo is render-only, default 1/16 inch.
 - Face safety:
   - Faces must stay at least 0.5 inch (2 grid units) inside the page edge.
   - Higher-z photos must stay at least 0.5 inch away from faces of lower-z photos.
@@ -243,7 +243,7 @@ def _iter_rect_cells(rect: GridRect) -> set[tuple[int, int]]:
 
 
 def _covered_grid_cells_for_page(page: PageLayout, cfg: Config) -> set[tuple[int, int]]:
-    """Return covered grid cells in live area under the single area definition."""
+    """Return covered grid cells in live area (inner-union only)."""
 
     live_rect = GridRect(
         cfg.page_margin_grid,
@@ -252,67 +252,11 @@ def _covered_grid_cells_for_page(page: PageLayout, cfg: Config) -> set[tuple[int
         cfg.page_h_grid - 2 * cfg.page_margin_grid,
     )
 
-    inner_cells: set[tuple[int, int]] = set()
+    covered_cells: set[tuple[int, int]] = set()
     for pl in page.placements:
         inner = pl.inner.intersection(live_rect)
         if inner is not None:
-            inner_cells.update(_iter_rect_cells(inner))
-
-    margin_by_photo: dict[int, set[tuple[int, int]]] = {}
-    for pl in page.placements:
-        outer = pl.outer.intersection(live_rect)
-        if outer is None:
-            continue
-
-        inner = pl.inner.intersection(live_rect)
-        margin_cells = _iter_rect_cells(outer)
-        if inner is not None:
-            margin_cells.difference_update(_iter_rect_cells(inner))
-        margin_by_photo[pl.photo_id] = margin_cells
-
-    margin_owner: dict[tuple[int, int], int] = {}
-    for photo_id, cells in margin_by_photo.items():
-        for cell in cells:
-            margin_owner[cell] = photo_id
-
-    visible_margin: set[tuple[int, int]] = set()
-    for photo_id, margin_cells in margin_by_photo.items():
-        for x, y in margin_cells:
-            if (
-                x == live_rect.x
-                or x == live_rect.x2 - 1
-                or y == live_rect.y
-                or y == live_rect.y2 - 1
-            ):
-                continue
-
-            touches_inner = any(
-                (x + dx, y + dy) in inner_cells
-                for dx, dy in (
-                    (1, 0),
-                    (-1, 0),
-                    (0, 1),
-                    (0, -1),
-                    (1, 1),
-                    (1, -1),
-                    (-1, 1),
-                    (-1, -1),
-                )
-            )
-            if not touches_inner:
-                continue
-
-            touches_other_margin = any(
-                margin_owner.get((x + dx, y + dy), photo_id) != photo_id
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
-            )
-            if touches_other_margin:
-                continue
-
-            visible_margin.add((x, y))
-
-    covered_cells = set(inner_cells)
-    covered_cells.update(visible_margin)
+            covered_cells.update(_iter_rect_cells(inner))
     return covered_cells
 
 
@@ -341,8 +285,8 @@ class Config:
     dpi: int = 300
     grid_in: float = 0.25  # Reference: 1 grid unit = 0.25 inches
 
-    # Photo border (white margin around each photo)
-    margin_in: float = 0.25
+    # Render-only photo border (white margin around each photo)
+    margin_in: float = 0.0625
 
     # Blank page margin (kept clear; photos may extend under it and be cropped)
     page_margin_in: float = 0.5
@@ -359,6 +303,7 @@ class Config:
 
     # debug overlays
     debug_ascii: bool = False
+    debug_overlay: bool = False
     render: bool = True
     checkpoint_dir: Path | None = None
 
@@ -377,8 +322,8 @@ class Config:
 
     @property
     def margin_grid(self) -> int:
-        """Photo margin in grid units (0.25" = 1 grid unit)."""
-        return inches_to_grid(self.margin_in)
+        """Layout border in grid units. Planning keeps this fixed at zero."""
+        return 0
 
     @property
     def page_margin_grid(self) -> int:
@@ -514,19 +459,14 @@ def _placement_valid(
     page_bounds = page.page_rect()
 
     outer = GridRect(x, y, photo.outer_w_grid, photo.outer_h_grid)
-    inner = GridRect(
-        x + cfg.margin_grid,
-        y + cfg.margin_grid,
-        photo.inner_w_grid,
-        photo.inner_h_grid,
-    )
+    inner = GridRect(x, y, photo.inner_w_grid, photo.inner_h_grid)
 
     def fail(msg: str):
         return (None, msg) if return_reason else None
 
     # Must intersect the live area at least a bit (page margin stays blank)
-    if outer.intersection_area(live) <= 0:
-        return fail(f"Outer {outer} does not intersect live area {live}")
+    if inner.intersection_area(live) <= 0:
+        return fail(f"Inner {inner} does not intersect live area {live}")
 
     # Cropping by the page margin/frame counts against overlap_max.
     # If no faces, we are more conservative about what can be covered.
@@ -566,18 +506,18 @@ def _placement_valid(
             continue
 
         # If X.outer intersects Y.inner, we check against Y's core face rects.
-        if outer.intersects(pl.inner):
+        if inner.intersects(pl.inner):
             for i_f, fr_page in enumerate(pl.face_rects_page):
-                if outer.intersects(fr_page):
+                if inner.intersects(fr_page):
                     return fail(
-                        f"Outer {outer} occludes face {i_f} of existing photo {pl.path}"
+                        f"Inner {inner} occludes face {i_f} of existing photo {pl.path}"
                     )
 
         # Check against safety expansion zones of existing photos.
         for i_f, rs in enumerate(pl.face_safe_rects_page):
-            if outer.intersects(rs):
+            if inner.intersects(rs):
                 return fail(
-                    f"Outer {outer} violates safety zone of face {i_f} of photo {pl.path}"
+                    f"Inner {inner} violates safety zone of face {i_f} of photo {pl.path}"
                 )
 
     # Constraint 2: Occlusion by other photos
@@ -585,7 +525,7 @@ def _placement_valid(
     for pl in page.placements:
         if pl.photo_id == ignore_photo_id:
             continue
-        add_cov = outer.intersection_area(pl.inner)
+        add_cov = inner.intersection_area(pl.inner)
         overlap_allowed_existing = cfg.overlap_max * (
             0.2 if pl.face_count == 0 else 1.0
         )
@@ -617,7 +557,7 @@ def _placement_valid(
 def add_placement_to_page(page: PageState, placement: Placement) -> None:
     # Update occluded area for existing placements (in grid units squared)
     for pl in page.placements:
-        add_cov = placement.outer.intersection_area(pl.inner)
+        add_cov = placement.inner.intersection_area(pl.inner)
         pl.occluded_area_est += add_cov
 
     page.placements.append(placement)
@@ -656,8 +596,6 @@ class CPSatPlacer:
 
         page_w = self.page_w
         page_h = self.page_h
-        m = self.cfg.margin_grid
-
         def _overlap_length(start: Any, end: Any, span_limit: int, name: str) -> Any:
             # Positive overlap length with [0, span_limit] clipped.
             overlap_start = model.NewIntVar(0, span_limit, f"edge_{name}_start")
@@ -672,8 +610,8 @@ class CPSatPlacer:
 
         edge_lengths: list[Any] = []
         for i, photo in enumerate(self.photos):
-            inner_x0 = x[i] + m
-            inner_y0 = y[i] + m
+            inner_x0 = x[i]
+            inner_y0 = y[i]
             inner_x1 = inner_x0 + photo.inner_w_grid
             inner_y1 = inner_y0 + photo.inner_h_grid
 
@@ -824,27 +762,22 @@ class CPSatPlacer:
             return overlap
 
         for i, p1 in enumerate(self.photos):
-            # 1. Live area intersection (outer must touch the live rect)
+            # 1. Live area intersection (inner must touch the live rect)
             live_x1, live_y1 = self.lm, self.lm
             live_x2, live_y2 = self.page_w - self.lm, self.page_h - self.lm
 
-            # Intersection check: outer.x < live.x2 AND outer.x2 > live.x1 ...
             model.Add(x[i] < live_x2)
-            model.Add(x[i] + p1.outer_w_grid > live_x1)
+            model.Add(x[i] + p1.inner_w_grid > live_x1)
             model.Add(y[i] < live_y2)
-            model.Add(y[i] + p1.outer_h_grid > live_y1)
+            model.Add(y[i] + p1.inner_h_grid > live_y1)
 
             # 2. Visibility / Occlusion setup
             inner_w = p1.inner_w_grid
             inner_h = p1.inner_h_grid
             inner_area = inner_w * inner_h
-            outer_w = p1.outer_w_grid
-            outer_h = p1.outer_h_grid
-            outer_area = outer_w * outer_h
-
             # Inner rect start positions
-            ix_start = x[i] + cfg.margin_grid
-            iy_start = y[i] + cfg.margin_grid
+            ix_start = x[i]
+            iy_start = y[i]
             ix_end = ix_start + inner_w
             iy_end = iy_start + inner_h
 
@@ -918,13 +851,13 @@ class CPSatPlacer:
                 # 3. Face-safe zones & Z-order occlusion
                 # If i > j, i is on top of j.
                 if i > j:
-                    # 3b. Measure adjacency between i inner edges and j outer edges.
+                    # 3b. Measure adjacency between i and j inner edges.
                     jx_start = x[j]
                     jy_start = y[j]
-                    jx_end = jx_start + p2.outer_w_grid
-                    jy_end = jy_start + p2.outer_h_grid
-                    y_overlap_span = max(p1.inner_h_grid, p2.outer_h_grid)
-                    x_overlap_span = max(p1.inner_w_grid, p2.outer_w_grid)
+                    jx_end = jx_start + p2.inner_w_grid
+                    jy_end = jy_start + p2.inner_h_grid
+                    y_overlap_span = max(p1.inner_h_grid, p2.inner_h_grid)
+                    x_overlap_span = max(p1.inner_w_grid, p2.inner_w_grid)
 
                     i_l_j_r = model.NewBoolVar(f"i_l_j_r_{i}_{j}")
                     model.Add(ix_start == jx_end).OnlyEnforceIf(i_l_j_r)
@@ -1028,31 +961,30 @@ class CPSatPlacer:
                     # i (higher-z) cannot overlap faces of j (lower-z)
                     for fr in p2.face_rects_grid:
                         safe_r = fr.expanded(cfg.face_safe_grid)
-                        # i.outer must not overlap j.inner + safe_r
+                        # i.inner must not overlap j.inner + safe_r
                         b_left = model.NewBoolVar(f"fbl_{i}_{j}")
                         model.Add(
-                            x[i] + p1.outer_w_grid <= x[j] + cfg.margin_grid + safe_r.x
+                            x[i] + p1.inner_w_grid <= x[j] + safe_r.x
                         ).OnlyEnforceIf([same_page, b_left])
                         b_right = model.NewBoolVar(f"fbr_{i}_{j}")
                         model.Add(
-                            x[i] >= x[j] + cfg.margin_grid + safe_r.x2
+                            x[i] >= x[j] + safe_r.x2
                         ).OnlyEnforceIf([same_page, b_right])
                         b_top = model.NewBoolVar(f"fbt_{i}_{j}")
                         model.Add(
-                            y[i] + p1.outer_h_grid <= y[j] + cfg.margin_grid + safe_r.y
+                            y[i] + p1.inner_h_grid <= y[j] + safe_r.y
                         ).OnlyEnforceIf([same_page, b_top])
                         b_bottom = model.NewBoolVar(f"fbb_{i}_{j}")
                         model.Add(
-                            y[i] >= y[j] + cfg.margin_grid + safe_r.y2
+                            y[i] >= y[j] + safe_r.y2
                         ).OnlyEnforceIf([same_page, b_bottom])
                         model.AddBoolOr(
                             [b_left, b_right, b_top, b_bottom]
                         ).OnlyEnforceIf(same_page)
 
-                    # 4. Z-order overlap limits: area(i.outer intersect j.inner) <= limit
-                    # Calculate intersection of i.outer and j.inner
-                    ix2_start = x[j] + cfg.margin_grid
-                    iy2_start = y[j] + cfg.margin_grid
+                    # 4. Z-order overlap limits: area(i.inner intersect j.inner) <= limit
+                    ix2_start = x[j]
+                    iy2_start = y[j]
 
                     ij_x_start = model.NewIntVar(
                         -self.m, self.page_w + self.m, f"ijx_s_{i}_{j}"
@@ -1069,11 +1001,11 @@ class CPSatPlacer:
 
                     model.AddMaxEquality(ij_x_start, [x[i], ix2_start])
                     model.AddMinEquality(
-                        ij_x_end, [x[i] + p1.outer_w_grid, ix2_start + p2.inner_w_grid]
+                        ij_x_end, [x[i] + p1.inner_w_grid, ix2_start + p2.inner_w_grid]
                     )
                     model.AddMaxEquality(ij_y_start, [y[i], iy2_start])
                     model.AddMinEquality(
-                        ij_y_end, [y[i] + p1.outer_h_grid, iy2_start + p2.inner_h_grid]
+                        ij_y_end, [y[i] + p1.inner_h_grid, iy2_start + p2.inner_h_grid]
                     )
 
                     ij_w = model.NewIntVar(0, p2.inner_w_grid, f"ijw_{i}_{j}")
@@ -1117,7 +1049,7 @@ class CPSatPlacer:
                 model.Add(total_occluded == sum(relevant_occlusions))
                 model.Add(total_occluded <= overlap_limit)
 
-        max_possible_area = sum(p.outer_w_grid * p.outer_h_grid for p in self.photos)
+        max_possible_area = sum(p.inner_w_grid * p.inner_h_grid for p in self.photos)
         max_occlusion_area = max_possible_area * max(1, len(self.photos) - 1)
         total_ij_occlusion = model.NewIntVar(0, max_occlusion_area, "total_ij_occlusion")
         if ij_areas:
@@ -1148,8 +1080,8 @@ class CPSatPlacer:
                             )
                             in_y_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_end")
 
-                            inner_x0 = x[i] + cfg.margin_grid
-                            inner_y0 = y[i] + cfg.margin_grid
+                            inner_x0 = x[i]
+                            inner_y0 = y[i]
                             model.Add(inner_x0 <= cell_x).OnlyEnforceIf(in_x_start)
                             model.Add(inner_x0 > cell_x).OnlyEnforceIf(in_x_start.Not())
                             model.Add(
@@ -1281,8 +1213,8 @@ def create_hero_page(photo: Photo, cfg: Config) -> PageLayout:
     from photobook.rect import inches_to_grid_ceil
 
     page_aspect = cfg.page_w_in / cfg.page_h_in  # 14/11 ≈ 1.273
-    live_w_in = cfg.page_w_in - 2 * cfg.margin_in  # 13.5"
-    live_h_in = cfg.page_h_in - 2 * cfg.margin_in  # 10.5"
+    live_w_in = cfg.page_w_in
+    live_h_in = cfg.page_h_in
 
     # Start with original photo dimensions in inches
     orig_w_in = photo.w_px / cfg.dpi
@@ -1349,14 +1281,14 @@ def create_hero_page(photo: Photo, cfg: Config) -> PageLayout:
     inner_h_px = int(round(inner_h_in * cfg.dpi))
     inner_w_grid = inches_to_grid_ceil(inner_w_in)
     inner_h_grid = inches_to_grid_ceil(inner_h_in)
-    outer_w_grid = inner_w_grid + 2 * cfg.margin_grid
-    outer_h_grid = inner_h_grid + 2 * cfg.margin_grid
+    outer_w_grid = inner_w_grid
+    outer_h_grid = inner_h_grid
 
     # Center on page
     outer_x = (cfg.page_w_grid - outer_w_grid) // 2
     outer_y = (cfg.page_h_grid - outer_h_grid) // 2
-    inner_x = outer_x + cfg.margin_grid
-    inner_y = outer_y + cfg.margin_grid
+    inner_x = outer_x
+    inner_y = outer_y
 
     outer = GridRect(outer_x, outer_y, outer_w_grid, outer_h_grid)
     inner = GridRect(inner_x, inner_y, inner_w_grid, inner_h_grid)
@@ -1598,8 +1530,8 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
     inner_h_in = scaled.inner_h_px / cfg.dpi
 
     # Keep within page-safe bounds (same as populate_sizes).
-    max_inner_w = cfg.page_w_in + 2 * cfg.bleed_in - 2 * cfg.margin_in
-    max_inner_h = cfg.page_h_in + 2 * cfg.bleed_in - 2 * cfg.margin_in
+    max_inner_w = cfg.page_w_in + 2 * cfg.bleed_in
+    max_inner_h = cfg.page_h_in + 2 * cfg.bleed_in
     grid_safe_w = cfg.page_w_in - 0.001
     grid_safe_h = cfg.page_h_in - 0.001
     scale_back = min(
@@ -1659,8 +1591,8 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
 
     scaled.inner_w_grid = inches_to_grid_ceil(scaled.inner_w_px / cfg.dpi)
     scaled.inner_h_grid = inches_to_grid_ceil(scaled.inner_h_px / cfg.dpi)
-    scaled.outer_w_grid = scaled.inner_w_grid + 2 * cfg.margin_grid
-    scaled.outer_h_grid = scaled.inner_h_grid + 2 * cfg.margin_grid
+    scaled.outer_w_grid = scaled.inner_w_grid
+    scaled.outer_h_grid = scaled.inner_h_grid
     scaled.face_rects_grid = scaled._faces_to_grid(face_rects_in_temp)
 
     return scaled
@@ -2201,10 +2133,9 @@ def _solve_single_page_pool(
             return clipped
 
         edge_lengths: list[Any] = []
-        mg = cfg.margin_grid
         for i, p in enumerate(photos):
-            inner_x0 = x[i] + mg
-            inner_y0 = y[i] + mg
+            inner_x0 = x[i]
+            inner_y0 = y[i]
             inner_x1 = inner_x0 + p.inner_w_grid
             inner_y1 = inner_y0 + p.inner_h_grid
 
@@ -2289,15 +2220,15 @@ def _solve_single_page_pool(
     live_x2, live_y2 = page_w - lm, page_h - lm
     for i, p1 in enumerate(photos):
         model.Add(x[i] < live_x2).OnlyEnforceIf(use[i])
-        model.Add(x[i] + p1.outer_w_grid > live_x1).OnlyEnforceIf(use[i])
+        model.Add(x[i] + p1.inner_w_grid > live_x1).OnlyEnforceIf(use[i])
         model.Add(y[i] < live_y2).OnlyEnforceIf(use[i])
-        model.Add(y[i] + p1.outer_h_grid > live_y1).OnlyEnforceIf(use[i])
+        model.Add(y[i] + p1.inner_h_grid > live_y1).OnlyEnforceIf(use[i])
 
         inner_w = p1.inner_w_grid
         inner_h = p1.inner_h_grid
         inner_area = inner_w * inner_h
-        ix_start = x[i] + cfg.margin_grid
-        iy_start = y[i] + cfg.margin_grid
+        ix_start = x[i]
+        iy_start = y[i]
         ix_end = ix_start + inner_w
         iy_end = iy_start + inner_h
 
@@ -2337,10 +2268,10 @@ def _solve_single_page_pool(
 
             jx_start = x[j]
             jy_start = y[j]
-            jx_end = jx_start + p2.outer_w_grid
-            jy_end = jy_start + p2.outer_h_grid
-            y_overlap_span = max(p1.inner_h_grid, p2.outer_h_grid)
-            x_overlap_span = max(p1.inner_w_grid, p2.outer_w_grid)
+            jx_end = jx_start + p2.inner_w_grid
+            jy_end = jy_start + p2.inner_h_grid
+            y_overlap_span = max(p1.inner_h_grid, p2.inner_h_grid)
+            x_overlap_span = max(p1.inner_w_grid, p2.inner_w_grid)
 
             i_l_j_r = model.NewBoolVar(f"i_l_j_r_{i}_{j}")
             model.Add(ix_start == jx_end).OnlyEnforceIf(i_l_j_r)
@@ -2401,37 +2332,37 @@ def _solve_single_page_pool(
                 safe_r = fr.expanded(cfg.face_safe_grid)
                 b_left = model.NewBoolVar(f"fbl_{i}_{j}")
                 model.Add(
-                    x[i] + p1.outer_w_grid <= x[j] + cfg.margin_grid + safe_r.x
+                    x[i] + p1.inner_w_grid <= x[j] + safe_r.x
                 ).OnlyEnforceIf([both_used, b_left])
                 b_right = model.NewBoolVar(f"fbr_{i}_{j}")
-                model.Add(x[i] >= x[j] + cfg.margin_grid + safe_r.x2).OnlyEnforceIf(
+                model.Add(x[i] >= x[j] + safe_r.x2).OnlyEnforceIf(
                     [both_used, b_right]
                 )
                 b_top = model.NewBoolVar(f"fbt_{i}_{j}")
                 model.Add(
-                    y[i] + p1.outer_h_grid <= y[j] + cfg.margin_grid + safe_r.y
+                    y[i] + p1.inner_h_grid <= y[j] + safe_r.y
                 ).OnlyEnforceIf([both_used, b_top])
                 b_bottom = model.NewBoolVar(f"fbb_{i}_{j}")
-                model.Add(y[i] >= y[j] + cfg.margin_grid + safe_r.y2).OnlyEnforceIf(
+                model.Add(y[i] >= y[j] + safe_r.y2).OnlyEnforceIf(
                     [both_used, b_bottom]
                 )
                 model.AddBoolOr([b_left, b_right, b_top, b_bottom]).OnlyEnforceIf(
                     both_used
                 )
 
-            ix2_start = x[j] + cfg.margin_grid
-            iy2_start = y[j] + cfg.margin_grid
+            ix2_start = x[j]
+            iy2_start = y[j]
             ij_x_start = model.NewIntVar(-m, page_w + m, f"ijx_s_{i}_{j}")
             ij_x_end = model.NewIntVar(-m, page_w + m, f"ijx_e_{i}_{j}")
             ij_y_start = model.NewIntVar(-m, page_h + m, f"ijy_s_{i}_{j}")
             ij_y_end = model.NewIntVar(-m, page_h + m, f"ijy_e_{i}_{j}")
             model.AddMaxEquality(ij_x_start, [x[i], ix2_start])
             model.AddMinEquality(
-                ij_x_end, [x[i] + p1.outer_w_grid, ix2_start + p2.inner_w_grid]
+                ij_x_end, [x[i] + p1.inner_w_grid, ix2_start + p2.inner_w_grid]
             )
             model.AddMaxEquality(ij_y_start, [y[i], iy2_start])
             model.AddMinEquality(
-                ij_y_end, [y[i] + p1.outer_h_grid, iy2_start + p2.inner_h_grid]
+                ij_y_end, [y[i] + p1.inner_h_grid, iy2_start + p2.inner_h_grid]
             )
 
             ij_w = model.NewIntVar(0, p2.inner_w_grid, f"ijw_{i}_{j}")
@@ -2478,21 +2409,21 @@ def _solve_single_page_pool(
                     in_y_start = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_start")
                     in_y_end = model.NewBoolVar(f"cell_{cell_x}_{cell_y}_p{i}_y_end")
 
-                    model.Add(x[i] + cfg.margin_grid <= cell_x).OnlyEnforceIf(in_x_start)
-                    model.Add(x[i] + cfg.margin_grid > cell_x).OnlyEnforceIf(in_x_start.Not())
+                    model.Add(x[i] <= cell_x).OnlyEnforceIf(in_x_start)
+                    model.Add(x[i] > cell_x).OnlyEnforceIf(in_x_start.Not())
                     model.Add(
-                        x[i] + cfg.margin_grid + p.inner_w_grid > cell_x
+                        x[i] + p.inner_w_grid > cell_x
                     ).OnlyEnforceIf(in_x_end)
                     model.Add(
-                        x[i] + cfg.margin_grid + p.inner_w_grid <= cell_x
+                        x[i] + p.inner_w_grid <= cell_x
                     ).OnlyEnforceIf(in_x_end.Not())
-                    model.Add(y[i] + cfg.margin_grid <= cell_y).OnlyEnforceIf(in_y_start)
-                    model.Add(y[i] + cfg.margin_grid > cell_y).OnlyEnforceIf(in_y_start.Not())
+                    model.Add(y[i] <= cell_y).OnlyEnforceIf(in_y_start)
+                    model.Add(y[i] > cell_y).OnlyEnforceIf(in_y_start.Not())
                     model.Add(
-                        y[i] + cfg.margin_grid + p.inner_h_grid > cell_y
+                        y[i] + p.inner_h_grid > cell_y
                     ).OnlyEnforceIf(in_y_end)
                     model.Add(
-                        y[i] + cfg.margin_grid + p.inner_h_grid <= cell_y
+                        y[i] + p.inner_h_grid <= cell_y
                     ).OnlyEnforceIf(in_y_end.Not())
 
                     covers_cell = model.NewBoolVar(
@@ -2862,15 +2793,15 @@ def compute_render_offset(
     grid_inner_w_px = grid_to_pixels(placement.inner.w, dpi)
     grid_inner_h_px = grid_to_pixels(placement.inner.h, dpi)
 
-    # If right edge of outer rect is at page boundary, shift photo right
+    # If right edge of inner rect is at page boundary, shift photo right
     # so its actual right edge aligns with the page right edge
-    if placement.outer.x2 == page_w_grid:
+    if placement.inner.x2 == page_w_grid:
         # The slack is the difference between grid size and actual size
         offset_x_px = grid_inner_w_px - actual_inner_w_px
 
-    # If bottom edge of outer rect is at page boundary, shift photo down
+    # If bottom edge of inner rect is at page boundary, shift photo down
     # so its actual bottom edge aligns with the page bottom edge
-    if placement.outer.y2 == page_h_grid:
+    if placement.inner.y2 == page_h_grid:
         offset_y_px = grid_inner_h_px - actual_inner_h_px
 
     return (offset_x_px, offset_y_px)
@@ -2895,16 +2826,18 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
             pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
         )
 
-        ox = grid_to_pixels(pl.outer.x, cfg.dpi) + edge_offset_x
-        oy = grid_to_pixels(pl.outer.y, cfg.dpi) + edge_offset_y
-        ox_px = int(ox + 0.5)
-        oy_px = int(oy + 0.5)
-        margin_px = grid_to_pixels(cfg.margin_grid, cfg.dpi)
-        ow = iw_px + 2 * margin_px
-        oh = ih_px + 2 * margin_px
+        ix = grid_to_pixels(pl.inner.x, cfg.dpi) + edge_offset_x
+        iy = grid_to_pixels(pl.inner.y, cfg.dpi) + edge_offset_y
+        ix_px = int(ix + 0.5)
+        iy_px = int(iy + 0.5)
+        render_margin_px = cfg.margin_in * cfg.dpi
+        box_left_px = int(ix - render_margin_px + 0.5)
+        box_top_px = int(iy - render_margin_px + 0.5)
+        box_right_px = int(ix + iw_px + render_margin_px + 0.5)
+        box_bottom_px = int(iy + ih_px + render_margin_px + 0.5)
 
-        box_y1, box_y2 = max(0, oy_px), min(Hpx, oy_px + oh)
-        box_x1, box_x2 = max(0, ox_px), min(Wpx, ox_px + ow)
+        box_y1, box_y2 = max(0, box_top_px), min(Hpx, box_bottom_px)
+        box_x1, box_x2 = max(0, box_left_px), min(Wpx, box_right_px)
         if box_y2 > box_y1 and box_x2 > box_x1:
             canvas[box_y1:box_y2, box_x1:box_x2] = 255
 
@@ -2918,11 +2851,6 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
 
         im = im.resize((iw_px, ih_px), resample=Image.Resampling.BILINEAR)
         img_resized_gpu = cp.asarray(im)
-
-        ix = grid_to_pixels(pl.inner.x, cfg.dpi) + edge_offset_x
-        iy = grid_to_pixels(pl.inner.y, cfg.dpi) + edge_offset_y
-        ix_px = int(ix + 0.5)
-        iy_px = int(iy + 0.5)
 
         y1, y2 = max(0, iy_px), min(Hpx, iy_px + ih_px)
         x1, x2 = max(0, ix_px), min(Wpx, ix_px + iw_px)
@@ -2939,7 +2867,7 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
         canvas[:, :pm_px] = 255
         canvas[:, Wpx - pm_px :] = 255
 
-    if cfg.debug_ascii:
+    if cfg.debug_overlay:
         face_fill = cp.array([128, 0, 128], dtype=cp.uint8)
         for pl in pg.placements:
             iw_px = pl.inner_w_px if pl.inner_w_px > 0 else grid_to_pixels(pl.inner.w, cfg.dpi)
@@ -3444,8 +3372,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--margin",
         type=float,
-        default=0.25,
-        help="White margin around each photo in inches. Must be a multiple of 0.25.",
+        default=0.0625,
+        help="Render-only white border around each photo in inches (0.0 to 0.25).",
     )
     p.add_argument(
         "--page-margin",
@@ -3652,7 +3580,6 @@ def main(argv: list[str]) -> int:
     for name, val in [
         ("page-width", cfg.page_w_in),
         ("page-height", cfg.page_h_in),
-        ("margin", cfg.margin_in),
         ("page-margin", cfg.page_margin_in),
     ]:
         if abs(val % GRID_INCHES) > 1e-5:
@@ -3661,8 +3588,15 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 1
+    if cfg.margin_in < 0.0 or cfg.margin_in > 0.25:
+        print(
+            f"Error: --margin must be between 0.0 and 0.25 inches (got {cfg.margin_in})",
+            file=sys.stderr,
+        )
+        return 1
 
     cfg.debug_ascii = args.debug
+    cfg.debug_overlay = args.debug_overlay
     cfg.render = args.render
     cfg.checkpoint_dir = out_dir
     if args.pages is not None and args.pages < 1:

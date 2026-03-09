@@ -114,8 +114,8 @@ def _try_place_with_previous(
             )
             if isinstance(candidate, tuple):
                 continue
-            overlap = candidate.outer.intersection_area(prev_inner)
-            visible = candidate.outer.intersection_area(live)
+            overlap = candidate.inner.intersection_area(prev_inner)
+            visible = candidate.inner.intersection_area(live)
             score = (overlap, visible)
             if score > best_score:
                 best_candidate = candidate
@@ -162,12 +162,12 @@ def _try_place_row_start(
             overlap = 0
             if anchor_row:
                 overlap = max(
-                    candidate.outer.intersection_area(pl.inner) for pl in anchor_row
+                    candidate.inner.intersection_area(pl.inner) for pl in anchor_row
                 )
                 has_overlap = overlap > 0
             else:
                 has_overlap = True
-            visible = candidate.outer.intersection_area(live)
+            visible = candidate.inner.intersection_area(live)
             score = (has_overlap, -candidate.outer.x, visible)
             if score > best_score:
                 best_candidate = candidate
