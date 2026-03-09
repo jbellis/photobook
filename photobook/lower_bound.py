@@ -255,6 +255,36 @@ def _try_place_row_start(
     return best_candidate
 
 
+def _try_place_row_start_scan_downward(
+    photo: Any,
+    start_y: int,
+    page_state: Any,
+    cfg: Any,
+    *,
+    anchor_row: list[Any] | None = None,
+) -> Any:
+    """Scan row starts downward until a valid row-start placement is found."""
+
+    live = page_state.live_rect()
+    max_y = live.y2 - photo.outer_h_grid
+    row_y = max(start_y, live.y)
+    if row_y > max_y:
+        return None
+
+    for cand_row_y in range(row_y, max_y + 1):
+        candidate = _try_place_row_start(
+            photo,
+            cand_row_y,
+            page_state,
+            cfg,
+            overlap_budget=0,
+            anchor_row=anchor_row,
+        )
+        if candidate is not None:
+            return candidate
+    return None
+
+
 def _pack_one_page_with_order(
     ordered_photos: list[Any],
     cfg: Any,
@@ -306,13 +336,25 @@ def _pack_one_page_with_order(
                 cfg,
                 overlap_budget=2,
             )
+            if candidate is None:
+                candidate = _try_place_row_start_scan_downward(
+                    photo,
+                    row_y + 3,
+                    page_state,
+                    cfg,
+                )
             if candidate is not None:
                 current_row = [candidate]
                 current_row_y = candidate.outer.y
                 current_row_bottom = max(current_row_bottom, candidate.outer.y + candidate.outer.h)
 
         if candidate is None and not current_row:
-            candidate = _try_place_row_start(photo, live.y, page_state, cfg)
+            candidate = _try_place_row_start_scan_downward(
+                photo,
+                live.y,
+                page_state,
+                cfg,
+            )
             if candidate is not None:
                 current_row_y = candidate.outer.y
 
