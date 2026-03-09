@@ -399,7 +399,6 @@ def test_reflow_pages_with_page_time_emits_progress_bar_when_debug_disabled(
         [page],
         photo_lookup,
         cfg,
-        reflow_terminal=True,
         page_time=0.1,
         rough_time=0.1,
     )
@@ -436,7 +435,6 @@ def test_reflow_pages_with_page_time_suppresses_progress_bar_when_debug_enabled(
         [page],
         photo_lookup,
         cfg,
-        reflow_terminal=True,
         page_time=0.1,
         rough_time=0.1,
     )
@@ -508,7 +506,6 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
         pages_arg: list[PageLayout],
         photo_lookup: dict[int, Photo],
         cfg: Config,
-        reflow_terminal: bool,
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
@@ -517,7 +514,6 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
         called["photo_lookup_size"] = len(photo_lookup)
         called["page_time"] = page_time
         called["rough_time"] = rough_time
-        called["reflow_terminal"] = reflow_terminal
         called["cfg_dpi"] = cfg.dpi
         return pages_arg
 
@@ -540,7 +536,6 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
     assert rc == 0
     assert called["reflow_called"] is True
     assert called["photo_lookup_size"] == 1
-    assert called["reflow_terminal"] is True
     assert called["page_time"] == 1.0
     assert called["rough_time"] == 12.0
     assert called["load_path"] == resume_path
@@ -680,7 +675,6 @@ def test_main_writes_jpg_after_final_reflow_for_regular_planning(
         pages_arg: list[PageLayout],
         photo_lookup: dict[int, Photo],
         cfg: Config,
-        reflow_terminal: bool,
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
@@ -745,7 +739,6 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
         pages_arg: list[PageLayout],
         photo_lookup: dict[int, Photo],
         cfg: Config,
-        reflow_terminal: bool,
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
@@ -1169,7 +1162,7 @@ class TestCoverageAndReflow:
 
         try:
             result_pages = reflow_pages_with_page_time(
-                [original_page], photo_lookup, cfg, reflow_terminal=True
+                [original_page], photo_lookup, cfg
             )
         finally:
             monkeypatch.undo()
@@ -1218,7 +1211,7 @@ class TestCoverageAndReflow:
 
         try:
             result_pages = reflow_pages_with_page_time(
-                [page], photo_lookup, cfg, reflow_terminal=True
+                [page], photo_lookup, cfg
             )
         finally:
             monkeypatch.undo()
@@ -1226,6 +1219,70 @@ class TestCoverageAndReflow:
         assert solve_calls["count"] == 2
         assert embiggen_calls["count"] == 0
         assert len(result_pages) == 1
+
+    def test_reflow_continues_with_incoming_layout_when_first_rough_solve_fails(
+        self, default_config: Config
+    ):
+        cfg = default_config
+        photo = make_test_photo(1, outer_w_grid=20, outer_h_grid=16)
+        incoming_page = make_lb_page([photo])
+        improved_page = make_lb_page([photo])
+        final_page = make_lb_page([photo])
+        photo_lookup = {photo.id: photo}
+
+        solve_calls = {"count": 0}
+        embiggen_calls = {"count": 0}
+
+        def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+            solve_calls["count"] += 1
+            if solve_calls["count"] == 1:
+                return []
+            if solve_calls["count"] == 2:
+                return [improved_page]
+            return [final_page]
+
+        def fake_embiggen(
+            photos_input: list[Photo],
+            _cfg: Config,
+            _covered_ratio: float,
+            debug: bool = False,
+            page_no: int = 0,
+            reverse_scale: float | None = None,
+            target_indices: set[int] | None = None,
+        ) -> tuple[list[Photo], bool]:
+            embiggen_calls["count"] += 1
+            if embiggen_calls["count"] == 1:
+                return photos_input, True
+            return photos_input, False
+
+        def fake_coverage(page: PageLayout, _cfg: Config) -> float:
+            if page is incoming_page:
+                return 0.50
+            if page is improved_page:
+                return 0.70
+            return 0.70
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+        monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
+        monkeypatch.setattr(collage, "calculate_page_coverage", fake_coverage)
+        monkeypatch.setattr(
+            collage,
+            "_max_scale_to_keep_300_dpi",
+            lambda _photo, _cfg: 2.0,
+        )
+
+        try:
+            result_pages = reflow_pages_with_page_time(
+                [incoming_page], photo_lookup, cfg
+            )
+        finally:
+            monkeypatch.undo()
+
+        assert solve_calls["count"] == 3
+        assert embiggen_calls["count"] == 2
+        assert len(result_pages) == 1
+        assert result_pages[0] is final_page
 
     def test_reflow_scale_factor_uses_overlap_waste(self):
         cfg = Config()

@@ -136,9 +136,7 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_s
     monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
     monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
 
-    result_pages = reflow_pages_with_page_time(
-        [mock_page], photo_lookup, cfg, reflow_terminal=True
-    )
+    result_pages = reflow_pages_with_page_time([mock_page], photo_lookup, cfg)
 
     assert solver_calls["solve"] == 2
     assert solver_calls["embiggen"] == 1
@@ -189,7 +187,7 @@ def test_reflow_runs_two_rounds_for_incomplete_coverage(
     monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
     monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
 
-    result_pages = reflow_pages_with_page_time([first], photo_lookup, cfg, reflow_terminal=True)
+    result_pages = reflow_pages_with_page_time([first], photo_lookup, cfg)
 
     assert counts["solve"] == 4
     assert counts["embiggen"] == 2
@@ -243,9 +241,7 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_c
     monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
     monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
 
-    result_pages = reflow_pages_with_page_time(
-        [mock_page], photo_lookup, cfg, reflow_terminal=True
-    )
+    result_pages = reflow_pages_with_page_time([mock_page], photo_lookup, cfg)
 
     assert solver_calls["solve"] == 2
     assert solver_calls["embiggen"] == 1
@@ -290,7 +286,7 @@ def test_reflow_debug_reports_two_round_coverage(
     monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
     monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
 
-    reflow_pages_with_page_time([first], photo_lookup, cfg, reflow_terminal=True)
+    reflow_pages_with_page_time([first], photo_lookup, cfg)
     out = capsys.readouterr().out
 
     assert counts["solve"] == 4

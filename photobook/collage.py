@@ -1897,7 +1897,6 @@ def reflow_pages_with_page_time(
     pages: list[PageLayout],
     photo_lookup: dict[int, Photo],
     cfg: Config,
-    reflow_terminal: bool,
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
     page_time: float | None = None,
     rough_time: float | None = None,
@@ -1911,7 +1910,7 @@ def reflow_pages_with_page_time(
     final_solve_time = cfg.page_time if page_time is None else page_time
     rough_solve_time = cfg.page_time if rough_time is None else rough_time
 
-    target_pages = pages if reflow_terminal else pages[:-1]
+    target_pages = pages
     refined: list[PageLayout] = []
 
     def _emit(page: PageLayout) -> None:
@@ -1961,19 +1960,21 @@ def reflow_pages_with_page_time(
         final_solve_cfg = copy.copy(cfg)
         final_solve_cfg.page_time = final_solve_time
 
+        live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
+            cfg.page_h_in - 2 * cfg.page_margin_in
+        )
         first_pass = _solve_single_page_with_budget(page_photos, rough_solve_cfg)
-        if not first_pass:
-            _emit(page)
-            continue
+        if first_pass:
+            first_layout = first_pass[0]
+            first_cover = calculate_page_coverage(first_layout, cfg)
+        else:
+            # Keep the incoming page as the rough baseline if the first
+            # local rough solve fails, then continue iterative + final passes.
+            first_layout = page
+            first_cover = incoming_cover
 
-        first_layout = first_pass[0]
-        first_cover = calculate_page_coverage(first_layout, cfg)
-
-        if cfg.debug_ascii:
+        if cfg.debug_ascii and first_pass:
             uncovered_ratio = clamp(1.0 - first_cover, 0.0, 1.0)
-            live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
-                cfg.page_h_in - 2 * cfg.page_margin_in
-            )
             uncovered_sq = uncovered_ratio * live_area
             inc_uncovered_sq = (1.0 - incoming_cover) * live_area
             print(
@@ -1983,6 +1984,12 @@ def reflow_pages_with_page_time(
                 f"(Δ{first_cover - incoming_cover:+.3f} / {live_area * (first_cover - incoming_cover):.2f} sq in), "
                 f"iter1_uncovered={uncovered_ratio:.3f} ({uncovered_sq:.2f}/{live_area:.2f} sq in), "
                 f"iter0_uncovered={1.0 - incoming_cover:.3f} ({inc_uncovered_sq:.2f}/{live_area:.2f} sq in)"
+            )
+        elif cfg.debug_ascii:
+            print(
+                f"Reflow page {page_num}: "
+                f"iter0_incoming_coverage={incoming_cover:.3f}, "
+                "iter1_local_solve=FAILED (using incoming layout as rough baseline)"
             )
 
         best_cover = first_cover
@@ -2134,9 +2141,6 @@ def reflow_pages_with_page_time(
 
     if reflow_progress is not None:
         reflow_progress.close()
-
-    if not reflow_terminal and pages:
-        _emit(pages[-1])
 
     return refined
 
@@ -3719,7 +3723,6 @@ def main(argv: list[str]) -> int:
             pages,
             photo_map,
             cfg,
-            reflow_terminal=True,
             page_time=final_time,
             rough_time=rough_time,
         )
