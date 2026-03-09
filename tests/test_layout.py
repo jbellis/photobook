@@ -149,6 +149,94 @@ def test_build_day_chunks_caps_at_five_photos():
     assert all(len({p.day for p in chunk}) == 1 for chunk in chunks)
 
 
+def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import photobook.lower_bound as lower_bound
+
+    cfg = Config()
+    cfg.debug_ascii = False
+    photos = [make_test_photo(0), make_test_photo(1)]
+    created: list[Any] = []
+
+    class FakeTqdm:
+        def __init__(self, *args: Any, **kwargs: Any):
+            _ = args
+            self.total = int(kwargs.get("total", 0))
+            self.desc = kwargs.get("desc", "")
+            self.leave = bool(kwargs.get("leave", True))
+            self.n = 0
+            self.closed = False
+            self.postfix_updates: list[dict[str, Any]] = []
+            created.append(self)
+
+        def set_postfix(self, **kwargs: Any) -> None:
+            self.postfix_updates.append(dict(kwargs))
+
+        def refresh(self) -> None:
+            return None
+
+        def update(self, n: int = 1) -> None:
+            self.n += n
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fake_solve_pages_lower_bound(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        seed: int,
+        max_pages: int | None = None,
+        on_committed_page: Callable[[Any, int], None] | None = None,
+    ) -> list[Any]:
+        _ = (cfg_arg, seed, max_pages, on_committed_page)
+        return [make_lb_page([photos_arg[0]])]
+
+    def fake_solve_single_page_pool(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        optimize: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+        satisfy_photo_ids: set[int] | None = None,
+    ) -> collage._SinglePagePoolSolveResult:
+        _ = (
+            cfg_arg,
+            seed,
+            require_all,
+            optimize,
+            force_selected_ids,
+            required_photo_ids,
+            satisfy_photo_ids,
+        )
+        return collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg),
+            selected_photo_ids={photo.id for photo in photos_arg},
+        )
+
+    monkeypatch.setattr(collage, "_tqdm", FakeTqdm)
+    monkeypatch.setattr(lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound)
+    monkeypatch.setattr(collage, "_solve_single_page_pool", fake_solve_single_page_pool)
+
+    pages = plan_pages_for_photos(photos, cfg, seed=7)
+
+    assert len(pages) == 1
+    assert len(created) == 2
+    overall = [bar for bar in created if bar.leave]
+    per_page = [bar for bar in created if not bar.leave]
+    assert len(overall) == 1
+    assert len(per_page) == 1
+    assert overall[0].total == len(photos)
+    assert overall[0].n == len(photos)
+    assert overall[0].closed is True
+    assert per_page[0].closed is True
+    assert any("solve_attempt" in p for p in per_page[0].postfix_updates)
+
+
 def test_parse_args_time_flags():
     args = parse_args(["/tmp"])
     assert args.rough_time == 12.0

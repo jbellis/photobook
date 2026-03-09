@@ -2528,226 +2528,293 @@ def plan_pages_for_photos(
     pages: list[PageLayout] = []
     pinned_remaining = set(pinned_photo_ids or set())
     solve_idx = 0
+    progress_enabled = not cfg.debug_ascii
+    overall_progress = None
 
     _debug_pool_progress(cfg, f"start planning: photos={len(remaining)}")
 
-    while remaining and (max_pages is None or len(pages) < max_pages):
-        page_no = len(pages) + 1
-        lb_pages = solve_pages_lower_bound(
-            remaining,
-            cfg,
-            seed=seed + solve_idx,
-            max_pages=1,
+    if progress_enabled:
+        overall_progress = _tqdm(
+            total=len(remaining),
+            desc="Rough plan: photos remaining",
+            unit="photo",
         )
-        solve_idx += 1
+        overall_progress.set_postfix(page=0, page_selected=0, remaining=len(remaining))
 
-        assert lb_pages, (
-            f"page {page_no}: lower bound produced no page "
-            f"(remaining={len(remaining)}, first_photo_id={remaining[0].id})"
-        )
+    try:
+        while remaining and (max_pages is None or len(pages) < max_pages):
+            page_no = len(pages) + 1
+            page_progress = None
+            if progress_enabled:
+                page_progress = _tqdm(
+                    total=0,
+                    desc=f"Rough plan: page {page_no}",
+                    unit="photo",
+                    leave=False,
+                )
+                page_progress.set_postfix(
+                    solve_attempt=0,
+                    selected=0,
+                    pool=0,
+                    remaining=len(remaining),
+                )
+            try:
+                lb_pages = solve_pages_lower_bound(
+                    remaining,
+                    cfg,
+                    seed=seed + solve_idx,
+                    max_pages=1,
+                )
+                solve_idx += 1
 
-        lb_ids = {pl.photo_id for pl in lb_pages[0].placements}
-        assert lb_ids, (
-            f"page {page_no}: lower bound selected no photos "
-            f"(remaining={len(remaining)}, first_photo_id={remaining[0].id})"
-        )
-
-        day_chunks = _build_day_chunks(remaining, max_photos_per_day=5)
-        fully_covered_end = -1
-        optional_idx = -1
-        for idx, chunk in enumerate(day_chunks):
-            if not chunk:
-                continue
-
-            chunk_ids = {p.id for p in chunk}
-            lb_hits = lb_ids.intersection(chunk_ids)
-            if not lb_hits:
-                break
-            if lb_hits == chunk_ids:
-                fully_covered_end = idx
-            else:
-                optional_idx = idx
-                break
-
-        assert fully_covered_end >= 0 or optional_idx >= 0, (
-            f"page {page_no}: lower bound did not intersect first day chunk "
-            f"(lb_selected={len(lb_ids)}, "
-            f"first_chunk_size={len(day_chunks[0]) if day_chunks else 0}, "
-            f"first_chunk_ids={[p.id for p in day_chunks[0]] if day_chunks else []}, "
-            f"lb_ids_sample={sorted(lb_ids)[:20]})"
-        )
-
-        if optional_idx < 0:
-            optional_idx = fully_covered_end + 1
-
-        required_end = fully_covered_end
-        lb_end = (
-            optional_idx + 1 if optional_idx >= 0 else fully_covered_end + 1
-        )
-        _debug_pool_progress(
-            cfg,
-            (
-                f"page {page_no}: lower-bound spans chunks 1..{lb_end} "
-                f"({len(lb_ids)} selected), required_chunks={required_end + 1}, "
-                f"optional_chunk={optional_idx + 1}"
-            ),
-        )
-
-        forced = pinned_remaining if not pages and pinned_remaining else None
-        solved = None
-        best_solved: _SinglePagePoolSolveResult | None = None
-
-        def _lower_bound_fallback() -> _SinglePagePoolSolveResult:
-            nonlocal solve_idx
-            lb_fallback = solve_pages_lower_bound(
-                remaining,
-                cfg,
-                seed=seed + solve_idx,
-                max_pages=1,
-            )
-            solve_idx += 1
-            if not lb_fallback:
-                raise RuntimeError(
-                    "Page solver failed to find a feasible page and "
-                    "lower-bound fallback is unavailable"
+                assert lb_pages, (
+                    f"page {page_no}: lower bound produced no page "
+                    f"(remaining={len(remaining)}, first_photo_id={remaining[0].id})"
                 )
 
-            lb_page = lb_fallback[0]
-            lb_selected_ids = {p.photo_id for p in lb_page.placements}
-            if not lb_selected_ids:
-                raise RuntimeError(
-                    "Page solver failed and lower-bound fallback selected no photos"
-                )
-            return _SinglePagePoolSolveResult(
-                page=lb_page,
-                selected_photo_ids=lb_selected_ids,
-            )
-
-        while True:
-            optional_idx = required_end + 1
-            required_pool = [photo for chunk in day_chunks[: required_end + 1] for photo in chunk]
-            optional_pool: list[Photo] = []
-            if optional_idx < len(day_chunks):
-                optional_pool = day_chunks[optional_idx]
-
-            solve_pool = required_pool + optional_pool
-            required_ids = {p.id for p in required_pool}
-            optional_ids = {p.id for p in optional_pool}
-            solve_cfg = cfg
-            solve_attempt = solve_idx
-            _debug_pool_progress(
-                cfg,
-                (
-                    f"page {page_no} solve attempt #{solve_attempt}: "
-                    f"required_chunks={required_end + 1} "
-                    f"optional_chunks={[optional_idx + 1] if optional_pool else []} "
-                    f"required={len(required_ids)} optional={len(optional_pool)} "
-                    f"forced={len(forced) if forced is not None else 0} "
-                    f"solver_time={solve_cfg.page_time:.3f} "
-                    f"seed={seed + solve_attempt}"
-                ),
-            )
-
-            solve_start = time.perf_counter()
-            solved = _solve_single_page_pool(
-                solve_pool,
-                solve_cfg,
-                seed=seed + solve_attempt,
-                optimize=True,
-                force_selected_ids=forced,
-                required_photo_ids=required_ids,
-                satisfy_photo_ids=optional_ids,
-            )
-            solve_duration = time.perf_counter() - solve_start
-            solve_idx += 1
-            if solved is not None and rough_pass_records is not None:
-                rough_pass_records.append(
-                    {
-                        "ts": dt.datetime.utcnow().isoformat() + "Z",
-                        "page_no": page_no,
-                        "solve_attempt": solve_attempt,
-                        "seed": seed + solve_attempt,
-                        "required_chunks": required_end + 1,
-                        "optional_chunks": [optional_idx + 1] if optional_pool else [],
-                        "required_count": len(required_ids),
-                        "optional_count": len(optional_pool),
-                        "forced_count": len(forced) if forced is not None else 0,
-                        "page_time": solve_cfg.page_time,
-                        "duration_s": solve_duration,
-                        "selected_count": 0,
-                    }
+                lb_ids = {pl.photo_id for pl in lb_pages[0].placements}
+                assert lb_ids, (
+                    f"page {page_no}: lower bound selected no photos "
+                    f"(remaining={len(remaining)}, first_photo_id={remaining[0].id})"
                 )
 
-            if solved is None:
+                day_chunks = _build_day_chunks(remaining, max_photos_per_day=5)
+                fully_covered_end = -1
+                optional_idx = -1
+                for idx, chunk in enumerate(day_chunks):
+                    if not chunk:
+                        continue
+
+                    chunk_ids = {p.id for p in chunk}
+                    lb_hits = lb_ids.intersection(chunk_ids)
+                    if not lb_hits:
+                        break
+                    if lb_hits == chunk_ids:
+                        fully_covered_end = idx
+                    else:
+                        optional_idx = idx
+                        break
+
+                assert fully_covered_end >= 0 or optional_idx >= 0, (
+                    f"page {page_no}: lower bound did not intersect first day chunk "
+                    f"(lb_selected={len(lb_ids)}, "
+                    f"first_chunk_size={len(day_chunks[0]) if day_chunks else 0}, "
+                    f"first_chunk_ids={[p.id for p in day_chunks[0]] if day_chunks else []}, "
+                    f"lb_ids_sample={sorted(lb_ids)[:20]})"
+                )
+
+                if optional_idx < 0:
+                    optional_idx = fully_covered_end + 1
+
+                required_end = fully_covered_end
+                lb_end = (
+                    optional_idx + 1 if optional_idx >= 0 else fully_covered_end + 1
+                )
                 _debug_pool_progress(
                     cfg,
-                    f"solver failed: page={page_no} pool_size={len(solve_pool)}",
+                    (
+                        f"page {page_no}: lower-bound spans chunks 1..{lb_end} "
+                        f"({len(lb_ids)} selected), required_chunks={required_end + 1}, "
+                        f"optional_chunk={optional_idx + 1}"
+                    ),
                 )
-                if best_solved is not None:
+
+                forced = pinned_remaining if not pages and pinned_remaining else None
+                solved = None
+                best_solved: _SinglePagePoolSolveResult | None = None
+
+                def _lower_bound_fallback() -> _SinglePagePoolSolveResult:
+                    nonlocal solve_idx
+                    lb_fallback = solve_pages_lower_bound(
+                        remaining,
+                        cfg,
+                        seed=seed + solve_idx,
+                        max_pages=1,
+                    )
+                    solve_idx += 1
+                    if not lb_fallback:
+                        raise RuntimeError(
+                            "Page solver failed to find a feasible page and "
+                            "lower-bound fallback is unavailable"
+                        )
+
+                    lb_page = lb_fallback[0]
+                    lb_selected_ids = {p.photo_id for p in lb_page.placements}
+                    if not lb_selected_ids:
+                        raise RuntimeError(
+                            "Page solver failed and lower-bound fallback selected no photos"
+                        )
+                    return _SinglePagePoolSolveResult(
+                        page=lb_page,
+                        selected_photo_ids=lb_selected_ids,
+                    )
+
+                while True:
+                    optional_idx = required_end + 1
+                    required_pool = [photo for chunk in day_chunks[: required_end + 1] for photo in chunk]
+                    optional_pool: list[Photo] = []
+                    if optional_idx < len(day_chunks):
+                        optional_pool = day_chunks[optional_idx]
+
+                    solve_pool = required_pool + optional_pool
+                    required_ids = {p.id for p in required_pool}
+                    optional_ids = {p.id for p in optional_pool}
+                    solve_cfg = cfg
+                    solve_attempt = solve_idx
                     _debug_pool_progress(
                         cfg,
-                        f"page {page_no}: reusing best prior solve after failure",
+                        (
+                            f"page {page_no} solve attempt #{solve_attempt}: "
+                            f"required_chunks={required_end + 1} "
+                            f"optional_chunks={[optional_idx + 1] if optional_pool else []} "
+                            f"required={len(required_ids)} optional={len(optional_pool)} "
+                            f"forced={len(forced) if forced is not None else 0} "
+                            f"solver_time={solve_cfg.page_time:.3f} "
+                            f"seed={seed + solve_attempt}"
+                        ),
                     )
-                    solved = best_solved
-                else:
-                    solved = _lower_bound_fallback()
-                break
+                    if page_progress is not None:
+                        page_progress.total = len(solve_pool)
+                        page_progress.set_postfix(
+                            solve_attempt=solve_attempt,
+                            selected=page_progress.n,
+                            pool=len(solve_pool),
+                            remaining=len(remaining),
+                        )
+                        page_progress.refresh()
 
-            selected_ids = solved.selected_photo_ids
-            if not selected_ids:
-                raise RuntimeError("Page solver produced empty selection")
-            if rough_pass_records is not None and rough_pass_records:
-                rough_pass_records[-1]["selected_count"] = len(selected_ids)
-            best_solved = solved
+                    solve_start = time.perf_counter()
+                    solved = _solve_single_page_pool(
+                        solve_pool,
+                        solve_cfg,
+                        seed=seed + solve_attempt,
+                        optimize=True,
+                        force_selected_ids=forced,
+                        required_photo_ids=required_ids,
+                        satisfy_photo_ids=optional_ids,
+                    )
+                    solve_duration = time.perf_counter() - solve_start
+                    solve_idx += 1
+                    if solved is not None and rough_pass_records is not None:
+                        rough_pass_records.append(
+                            {
+                                "ts": dt.datetime.utcnow().isoformat() + "Z",
+                                "page_no": page_no,
+                                "solve_attempt": solve_attempt,
+                                "seed": seed + solve_attempt,
+                                "required_chunks": required_end + 1,
+                                "optional_chunks": [optional_idx + 1] if optional_pool else [],
+                                "required_count": len(required_ids),
+                                "optional_count": len(optional_pool),
+                                "forced_count": len(forced) if forced is not None else 0,
+                                "page_time": solve_cfg.page_time,
+                                "duration_s": solve_duration,
+                                "selected_count": 0,
+                            }
+                        )
 
-            optional_placed = (
-                not optional_pool
-                or all(photo.id in selected_ids for photo in optional_pool)
-            )
-            if optional_pool and optional_placed:
+                    if solved is None:
+                        _debug_pool_progress(
+                            cfg,
+                            f"solver failed: page={page_no} pool_size={len(solve_pool)}",
+                        )
+                        if best_solved is not None:
+                            _debug_pool_progress(
+                                cfg,
+                                f"page {page_no}: reusing best prior solve after failure",
+                            )
+                            solved = best_solved
+                        else:
+                            solved = _lower_bound_fallback()
+                        break
+
+                    selected_ids = solved.selected_photo_ids
+                    if not selected_ids:
+                        raise RuntimeError("Page solver produced empty selection")
+                    if rough_pass_records is not None and rough_pass_records:
+                        rough_pass_records[-1]["selected_count"] = len(selected_ids)
+                    best_solved = solved
+                    if page_progress is not None:
+                        selected_count = len(selected_ids)
+                        if selected_count > page_progress.total:
+                            page_progress.total = selected_count
+                        if selected_count > page_progress.n:
+                            page_progress.update(selected_count - page_progress.n)
+                        page_progress.set_postfix(
+                            solve_attempt=solve_attempt,
+                            selected=selected_count,
+                            pool=len(solve_pool),
+                            remaining=len(remaining),
+                        )
+
+                    optional_placed = (
+                        not optional_pool
+                        or all(photo.id in selected_ids for photo in optional_pool)
+                    )
+                    if optional_pool and optional_placed:
+                        _debug_pool_progress(
+                            cfg,
+                            (
+                                f"page {page_no}: optional block {optional_idx + 1} "
+                                f"fully placed (size={len(optional_pool)}); "
+                                "expanding window"
+                            ),
+                        )
+                    elif optional_pool:
+                        placed = sum(1 for photo in optional_pool if photo.id in selected_ids)
+                        _debug_pool_progress(
+                            cfg,
+                            (
+                                f"page {page_no}: optional block {optional_idx + 1} "
+                                f"partially placed ({placed}/{len(optional_pool)}); "
+                                "carrying remaining to next page"
+                            ),
+                        )
+                    if optional_pool and optional_placed and (optional_idx + 1 < len(day_chunks)):
+                        required_end += 1
+                        continue
+                    break
+
+                if solved is None:
+                    raise RuntimeError("Page solver produced no result")
+
+                pages.append(solved.page)
+                selected_ids = solved.selected_photo_ids
+                if on_committed_page is not None:
+                    on_committed_page(solved.page, len(pages) - 1)
                 _debug_pool_progress(
                     cfg,
                     (
-                        f"page {page_no}: optional block {optional_idx + 1} "
-                        f"fully placed (size={len(optional_pool)}); "
-                        "expanding window"
+                        f"committed page {page_no}: selected={len(selected_ids)} "
+                        f"required_chunks={required_end + 1}"
                     ),
                 )
-            elif optional_pool:
-                placed = sum(1 for photo in optional_pool if photo.id in selected_ids)
+                pinned_remaining.difference_update(selected_ids)
+                remaining = [photo for photo in remaining if photo.id not in selected_ids]
                 _debug_pool_progress(
                     cfg,
-                    (
-                        f"page {page_no}: optional block {optional_idx + 1} "
-                        f"partially placed ({placed}/{len(optional_pool)}); "
-                        "carrying remaining to next page"
-                    ),
+                    f"remaining after page {page_no}: {len(remaining)} photos",
                 )
-            if optional_pool and optional_placed and (optional_idx + 1 < len(day_chunks)):
-                required_end += 1
-                continue
-            break
-
-        if solved is None:
-            raise RuntimeError("Page solver produced no result")
-
-        pages.append(solved.page)
-        selected_ids = solved.selected_photo_ids
-        if on_committed_page is not None:
-            on_committed_page(solved.page, len(pages) - 1)
-        _debug_pool_progress(
-            cfg,
-            (
-                f"committed page {page_no}: selected={len(selected_ids)} "
-                f"required_chunks={required_end + 1}"
-            ),
-        )
-        pinned_remaining.difference_update(selected_ids)
-        remaining = [photo for photo in remaining if photo.id not in selected_ids]
-        _debug_pool_progress(
-            cfg,
-            f"remaining after page {page_no}: {len(remaining)} photos",
-        )
+                if page_progress is not None:
+                    page_progress.set_postfix(
+                        solve_attempt=solve_idx - 1,
+                        selected=len(selected_ids),
+                        pool=max(page_progress.total, len(selected_ids)),
+                        remaining=len(remaining),
+                    )
+                if overall_progress is not None:
+                    overall_progress.update(len(selected_ids))
+                    overall_progress.set_postfix(
+                        page=page_no,
+                        page_selected=len(selected_ids),
+                        remaining=len(remaining),
+                    )
+            finally:
+                if page_progress is not None:
+                    page_progress.close()
+    finally:
+        if overall_progress is not None:
+            overall_progress.close()
 
     return pages
 
