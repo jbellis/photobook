@@ -234,7 +234,7 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
     assert overall[0].n == len(photos)
     assert overall[0].closed is True
     assert per_page[0].closed is True
-    assert any("solve_attempt" in p for p in per_page[0].postfix_updates)
+    assert any("attempt" in p for p in per_page[0].postfix_updates)
 
 
 def test_parse_args_time_flags():

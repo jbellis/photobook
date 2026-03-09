@@ -2560,10 +2560,9 @@ def plan_pages_for_photos(
     if progress_enabled:
         overall_progress = _tqdm(
             total=len(remaining),
-            desc="Rough plan: photos remaining",
+            desc="Photos Planned",
             unit="photo",
         )
-        overall_progress.set_postfix(page=0, page_selected=0, remaining=len(remaining))
 
     try:
         while remaining and (max_pages is None or len(pages) < max_pages):
@@ -2572,16 +2571,14 @@ def plan_pages_for_photos(
             if progress_enabled:
                 page_progress = _tqdm(
                     total=0,
-                    desc=f"Rough plan: page {page_no}",
+                    desc=f"Page {page_no}",
                     unit="photo",
                     leave=False,
                 )
                 page_progress.set_postfix(
-                    solve_attempt=0,
-                    selected=0,
-                    pool=0,
-                    remaining=len(remaining),
+                    attempt=0,
                 )
+                page_attempt = 0
             try:
                 lb_pages = solve_pages_lower_bound(
                     remaining,
@@ -2684,11 +2681,12 @@ def plan_pages_for_photos(
                     required_ids = {p.id for p in required_pool}
                     optional_ids = {p.id for p in optional_pool}
                     solve_cfg = cfg
+                    page_attempt += 1
                     solve_attempt = solve_idx
                     _debug_pool_progress(
                         cfg,
                         (
-                            f"page {page_no} solve attempt #{solve_attempt}: "
+                            f"page {page_no} solve attempt #{page_attempt}: "
                             f"required_chunks={required_end + 1} "
                             f"optional_chunks={[optional_idx + 1] if optional_pool else []} "
                             f"required={len(required_ids)} optional={len(optional_pool)} "
@@ -2700,10 +2698,7 @@ def plan_pages_for_photos(
                     if page_progress is not None:
                         page_progress.total = len(solve_pool)
                         page_progress.set_postfix(
-                            solve_attempt=solve_attempt,
-                            selected=page_progress.n,
-                            pool=len(solve_pool),
-                            remaining=len(remaining),
+                            attempt=page_attempt,
                         )
                         page_progress.refresh()
 
@@ -2765,10 +2760,7 @@ def plan_pages_for_photos(
                         if selected_count > page_progress.n:
                             page_progress.update(selected_count - page_progress.n)
                         page_progress.set_postfix(
-                            solve_attempt=solve_attempt,
-                            selected=selected_count,
-                            pool=len(solve_pool),
-                            remaining=len(remaining),
+                            attempt=page_attempt,
                         )
 
                     optional_placed = (
@@ -2821,18 +2813,10 @@ def plan_pages_for_photos(
                 )
                 if page_progress is not None:
                     page_progress.set_postfix(
-                        solve_attempt=solve_idx - 1,
-                        selected=len(selected_ids),
-                        pool=max(page_progress.total, len(selected_ids)),
-                        remaining=len(remaining),
+                        attempt=page_attempt,
                     )
                 if overall_progress is not None:
                     overall_progress.update(len(selected_ids))
-                    overall_progress.set_postfix(
-                        page=page_no,
-                        page_selected=len(selected_ids),
-                        remaining=len(remaining),
-                    )
             finally:
                 if page_progress is not None:
                     page_progress.close()
