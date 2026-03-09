@@ -8,6 +8,7 @@ existing placement constraints. It is used for baseline-estimation and for the n
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from random import Random
 from typing import Any, Callable
@@ -76,6 +77,84 @@ def _placement_valid_lower_bound(
     finally:
         for obj, attr, value in originals:
             setattr(obj, attr, value)
+
+
+def _first_photo_failure_debug(photo: Any, page_state: Any, cfg: Any) -> str:
+    """Gather exhaustive diagnostics when the first photo cannot be placed."""
+    live = page_state.live_rect()
+    candidate = page_state.candidate_rect()
+
+    x_min = candidate.x
+    x_max = candidate.x2 - photo.outer_w_grid
+    y_min = candidate.y
+    y_max = candidate.y2 - photo.outer_h_grid
+
+    header = [
+        "lower-bound first-photo placement diagnostics",
+        f"photo_id={photo.id}",
+        f"path={photo.path}",
+        f"capture_dt={photo.capture_dt.isoformat()} day={photo.day}",
+        f"face_count={photo.face_count}",
+        (
+            "outer_grid="
+            f"{photo.outer_w_grid}x{photo.outer_h_grid} "
+            f"inner_grid={photo.inner_w_grid}x{photo.inner_h_grid}"
+        ),
+        f"pixel_size={photo.w_px}x{photo.h_px}",
+        (
+            "cfg="
+            f"page={cfg.page_w_grid}x{cfg.page_h_grid} "
+            f"live={live} candidate={candidate} "
+            f"overlap_max={cfg.overlap_max:.3f} "
+            f"face_safe_grid={cfg.face_safe_grid} "
+            f"page_margin_grid={cfg.page_margin_grid}"
+        ),
+        f"search_ranges=x[{x_min},{x_max}] y[{y_min},{y_max}]",
+    ]
+
+    if x_min > x_max or y_min > y_max:
+        header.append("candidate range is empty for this photo size")
+        return "\n".join(header)
+
+    reason_counts: Counter[str] = Counter()
+    reason_examples: dict[str, tuple[int, int]] = {}
+    valid_examples: list[tuple[int, int]] = []
+    valid_count = 0
+    checked = 0
+
+    for y in range(y_min, y_max + 1):
+        for x in range(x_min, x_max + 1):
+            checked += 1
+            result = _placement_valid_lower_bound(
+                photo,
+                page_state,
+                x,
+                y,
+                return_reason=True,
+            )
+            if isinstance(result, tuple):
+                _, reason = result
+                reason_counts[reason] += 1
+                if reason not in reason_examples:
+                    reason_examples[reason] = (x, y)
+            else:
+                valid_count += 1
+                if len(valid_examples) < 10:
+                    valid_examples.append((x, y))
+
+    header.append(f"positions_checked={checked} valid_positions={valid_count}")
+    if valid_examples:
+        header.append(
+            "found valid placements but heuristic did not place first photo; "
+            f"sample_valid_positions={valid_examples}"
+        )
+        return "\n".join(header)
+
+    header.append("no valid placements found; top failure reasons:")
+    for reason, count in reason_counts.most_common(10):
+        ex_x, ex_y = reason_examples[reason]
+        header.append(f"- {count}x at ({ex_x},{ex_y}): {reason}")
+    return "\n".join(header)
 
 
 def _try_place_with_previous(
@@ -196,7 +275,7 @@ def _pack_one_page_with_order(
     current_row_y = cfg.page_margin_grid
 
     live = page_state.live_rect()
-    for photo in ordered_photos:
+    for idx, photo in enumerate(ordered_photos):
         candidate = None
         if current_row:
             candidate = _try_place_with_previous(
@@ -238,6 +317,13 @@ def _pack_one_page_with_order(
                 current_row_y = candidate.outer.y
 
         if candidate is None:
+            if idx == 0:
+                debug_blob = _first_photo_failure_debug(photo, page_state, cfg)
+                raise RuntimeError(
+                    "Lower-bound planner could not place the first photo. "
+                    "This is a bug.\n"
+                    f"{debug_blob}"
+                )
             if photo.id in required:
                 return LowerBoundPage([], set(), False, 0)
             break

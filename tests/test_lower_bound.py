@@ -36,21 +36,6 @@ def test_lower_bound_page_is_reconstructable_and_self_consistent(default_config:
     assert result.all_required_placed
 
 
-def test_lower_bound_page_fails_when_required_photo_is_unplaceable():
-    cfg = Config(page_w_in=2.0, page_h_in=2.0, margin_in=0.25, page_margin_in=0.25)
-    photos = [make_test_photo(0, outer_w_grid=9, outer_h_grid=40)]
-    result = lower_bound.solve_lower_bound_page(
-        photos,
-        cfg,
-        seed=1,
-        required_photo_ids={photos[0].id},
-    )
-
-    assert result.placements == []
-    assert not result.all_required_placed
-    assert result.selected_ids == set()
-
-
 def test_lower_bound_row_strategy_uses_overlap_within_row():
     cfg = Config(page_w_in=20.0, page_h_in=10.0, overlap_max=1.0)
     prev = make_test_photo(0, outer_w_grid=14, outer_h_grid=8, face_count=1)

@@ -2541,17 +2541,16 @@ def plan_pages_for_photos(
         )
         solve_idx += 1
 
-        if not lb_pages:
-            _debug_pool_progress(cfg, f"page {page_no}: lower bound produced no page")
-            break
+        assert lb_pages, (
+            f"page {page_no}: lower bound produced no page "
+            f"(remaining={len(remaining)}, first_photo_id={remaining[0].id})"
+        )
 
         lb_ids = {pl.photo_id for pl in lb_pages[0].placements}
-        if not lb_ids:
-            _debug_pool_progress(
-                cfg,
-                f"page {page_no}: lower bound produced no selected photos",
-            )
-            break
+        assert lb_ids, (
+            f"page {page_no}: lower bound selected no photos "
+            f"(remaining={len(remaining)}, first_photo_id={remaining[0].id})"
+        )
 
         day_chunks = _build_day_chunks(remaining, max_photos_per_day=5)
         fully_covered_end = -1
@@ -2570,12 +2569,13 @@ def plan_pages_for_photos(
                 optional_idx = idx
                 break
 
-        if fully_covered_end < 0 and optional_idx < 0:
-            _debug_pool_progress(
-                cfg,
-                f"page {page_no}: lower bound did not match any remaining day chunk",
-            )
-            break
+        assert fully_covered_end >= 0 or optional_idx >= 0, (
+            f"page {page_no}: lower bound did not intersect first day chunk "
+            f"(lb_selected={len(lb_ids)}, "
+            f"first_chunk_size={len(day_chunks[0]) if day_chunks else 0}, "
+            f"first_chunk_ids={[p.id for p in day_chunks[0]] if day_chunks else []}, "
+            f"lb_ids_sample={sorted(lb_ids)[:20]})"
+        )
 
         if optional_idx < 0:
             optional_idx = fully_covered_end + 1
