@@ -6,6 +6,7 @@ requires-python = "==3.10.*"
 dependencies = [
     "Pillow",
     "exifread",
+    "google-genai",
     "tqdm",
     "ortools>=9.15.6755",
 ]

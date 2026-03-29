@@ -13,13 +13,13 @@ import multiprocessing as mp
 import os
 import re
 import sys
-from urllib.error import HTTPError
-import urllib.request
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
+from google import genai
+from google.genai import types
 from tqdm import tqdm as _tqdm
 
 from photobook.photo import Photo
@@ -28,7 +28,8 @@ from photobook.photo import Photo
 SUPPORTED_EXTS = {".jpg", ".jpeg"}
 DEFAULT_THREADS = 20
 FACE_PAD_FRACTION = 0.10
-CACHE_VERSION = 2
+CACHE_VERSION = 5
+GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
 DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / f"bbox-v{CACHE_VERSION}"
 
 
@@ -276,6 +277,10 @@ def _load_score_cache(path: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+def load_score_cache(path: Path) -> dict[str, dict[str, Any]]:
+    return _load_score_cache(path)
+
+
 def _append_score_cache_record(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fp:
@@ -290,17 +295,24 @@ def _default_cache_base(input_dir: Path) -> Path:
     return Path("~/.cache/photobook").expanduser() / project_key
 
 
+def default_cache_base(input_dir: Path) -> Path:
+    return _default_cache_base(input_dir)
+
+
 def _versioned_cache_name(stem: str, suffix: str) -> str:
     return f"{stem}.v{CACHE_VERSION}{suffix}"
 
 
-def _migrate_cache_file(cache_base: Path, old_name: str, new_name: str) -> Path:
-    old_path = cache_base / old_name
-    new_path = cache_base / new_name
-    if new_path.exists() or not old_path.exists():
-        return new_path
-    old_path.rename(new_path)
-    return new_path
+def versioned_cache_name(stem: str, suffix: str) -> str:
+    return _versioned_cache_name(stem, suffix)
+
+
+def face_cache_path(cache_base: Path) -> Path:
+    return cache_base / _versioned_cache_name("faces", ".json")
+
+
+def score_cache_path(cache_base: Path) -> Path:
+    return cache_base / _versioned_cache_name("faces_scores", ".jsonl")
 
 
 def discover_images(input_dir: Path) -> list[Path]:
@@ -322,6 +334,8 @@ def _build_score_payload(num_faces: int) -> str:
         "You are reviewing a face detector output for a single JPEG image.\n"
         f"There are exactly {num_faces} proposed face boxes. They are numbered from 1 to {num_faces} "
         "with each number drawn in the upper-left outside each box.\n"
+        "The image also has horizontal and vertical center axis lines dividing it into quadrants.\n"
+        "Quadrant labels are: Q1 = upper-left, Q2 = upper-right, Q3 = lower-right, Q4 = lower-left.\n"
         "Classify each numbered proposal as:\n"
         "- 0: not a face\n"
         "- 1: background face\n"
@@ -330,7 +344,8 @@ def _build_score_payload(num_faces: int) -> str:
         f"You must return exactly {num_faces} detection classifications, one for every box number 1 through {num_faces}. "
         "Do not omit any numbered box. Do not invent additional box numbers.\n\n"
         "Then inspect the image and identify any real faces that were not proposed. "
-        "Return those as a list called missing_faces with tuple values [description, class]. "
+        "Return those as a list called missing_faces with tuple values [quadrant_label, class]. "
+        "Use only quadrant labels Q1, Q2, Q3, or Q4, based on which quadrant contains the missing face. "
         "Class must be 1, 2, or 3.\n\n"
         "Return ONLY this exact JSON shape and no markdown:\n"
         "{\n"
@@ -339,7 +354,7 @@ def _build_score_payload(num_faces: int) -> str:
         "    ...\n"
         "  ],\n"
         '  "missing_faces": [\n'
-        '    ["description", 2],\n'
+        '    ["Q3", 2],\n'
         "    ...\n"
         "  ]\n"
         "}\n"
@@ -383,6 +398,13 @@ def _safe_float(v: Any, name: str) -> float:
     return as_float
 
 
+def _normalize_quadrant_label(value: Any) -> str:
+    label = str(value).strip().upper()
+    if label not in {"Q1", "Q2", "Q3", "Q4"}:
+        raise ValueError(f"Invalid quadrant label {value!r}; expected Q1/Q2/Q3/Q4")
+    return label
+
+
 def _parse_gemini_response(
     text: str, num_faces: int
 ) -> tuple[dict[int, int], list[tuple[str, int]]]:
@@ -410,20 +432,13 @@ def _parse_gemini_response(
     for item in missing_raw:
         if not isinstance(item, (list, tuple)) or len(item) != 2:
             raise ValueError(f"Invalid missing_faces item: {item!r}")
-        desc = str(item[0]).strip()
+        desc = _normalize_quadrant_label(item[0])
         cls = int(_safe_float(item[1], "missing_faces classification"))
         if cls < 1 or cls > 3:
             raise ValueError(f"Invalid missing face classification {cls} for {desc!r}")
         missing.append((desc, cls))
 
     return detections, missing
-
-
-def _candidate_gemini_models(model_name: str) -> list[str]:
-    if model_name.endswith("-latest"):
-        return [model_name]
-
-    return [model_name, f"{model_name}-latest"]
 
 
 def _score_from_classes(
@@ -450,6 +465,175 @@ def _detector_padding(w_px: int, h_px: int) -> tuple[int, int]:
     return pad_x, pad_y
 
 
+def quadrant_box(w_px: int, h_px: int, quadrant: str) -> tuple[float, float, float, float]:
+    mid_x = w_px / 2.0
+    mid_y = h_px / 2.0
+    normalized = _normalize_quadrant_label(quadrant)
+    if normalized == "Q1":
+        return (0.0, 0.0, mid_x, mid_y)
+    if normalized == "Q2":
+        return (mid_x, 0.0, float(w_px), mid_y)
+    if normalized == "Q3":
+        return (mid_x, mid_y, float(w_px), float(h_px))
+    return (0.0, mid_y, mid_x, float(h_px))
+
+
+def curate_face_boxes(
+    raw_boxes_px: list[tuple[float, float, float, float]],
+    *,
+    w_px: int,
+    h_px: int,
+    detections: list[dict[str, Any]] | dict[int, int],
+    missing_faces: list[list[Any]] | list[tuple[str, int]],
+    min_face_score: int = 1,
+) -> list[tuple[float, float, float, float]]:
+    if min_face_score < 1 or min_face_score > 3:
+        raise ValueError(
+            f"min_face_score must be between 1 and 3 inclusive (got {min_face_score})"
+        )
+    if isinstance(detections, dict):
+        detection_map = {int(k): int(v) for k, v in detections.items()}
+    else:
+        detection_map = {
+            int(item["id"]): int(item["classification"])
+            for item in detections
+        }
+
+    curated: list[tuple[float, float, float, float]] = []
+    for idx, box in enumerate(raw_boxes_px, start=1):
+        if detection_map.get(idx, 0) < min_face_score:
+            continue
+        curated.append(tuple(map(float, box)))
+
+    quadrants_to_add = {
+        _normalize_quadrant_label(item[0])
+        for item in missing_faces
+        if int(item[1]) >= min_face_score
+    }
+    for quadrant in sorted(quadrants_to_add):
+        curated.append(quadrant_box(w_px, h_px, quadrant))
+    return curated
+
+
+def curate_face_boxes_from_record(
+    raw_boxes_px: list[tuple[float, float, float, float]],
+    *,
+    w_px: int,
+    h_px: int,
+    score_record: dict[str, Any],
+    min_face_score: int = 1,
+) -> list[tuple[float, float, float, float]]:
+    return curate_face_boxes(
+        raw_boxes_px,
+        w_px=w_px,
+        h_px=h_px,
+        detections=score_record.get("detections", []),
+        missing_faces=score_record.get("missing_faces", []),
+        min_face_score=min_face_score,
+    )
+
+
+def apply_flash_curation(
+    photos: list[Photo],
+    score_cache: dict[str, dict[str, Any]],
+    *,
+    det_size: int,
+    det_thresh: float,
+    min_face_score: int,
+) -> int:
+    applied = 0
+    for photo in photos:
+        key = _face_cache_key(photo.path, det_size, det_thresh)
+        score_record = score_cache.get(key)
+        if not score_record:
+            continue
+        if score_record.get("signature") != _score_signature(photo, det_size, det_thresh):
+            continue
+        photo.face_boxes_px = curate_face_boxes_from_record(
+            list(photo.face_boxes_px),
+            w_px=photo.w_px,
+            h_px=photo.h_px,
+            score_record=score_record,
+            min_face_score=min_face_score,
+        )
+        applied += 1
+    return applied
+
+
+def resolve_gemini_api_key() -> str:
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise ValueError(
+            "Gemini API key missing. Set GEMINI_API_KEY or GOOGLE_API_KEY."
+        )
+    return api_key
+
+
+def ensure_flash_scores(
+    photos: list[Photo],
+    *,
+    cache_base: Path,
+    det_size: int,
+    det_thresh: float,
+    threads: int,
+) -> dict[str, dict[str, Any]]:
+    score_path = score_cache_path(cache_base)
+    scored_cache = _load_score_cache(score_path)
+    api_key = resolve_gemini_api_key()
+
+    to_score: list[Photo] = []
+    for photo in photos:
+        key = _face_cache_key(photo.path, det_size, det_thresh)
+        cached = scored_cache.get(key)
+        signature = _score_signature(photo, det_size, det_thresh)
+        if cached and cached.get("signature") == signature:
+            continue
+        to_score.append(photo)
+
+    if to_score:
+        with tqdm(total=len(to_score), desc="Faces: score", unit="img") as pbar:
+            with ThreadPoolExecutor(max_workers=int(threads)) as ex:
+                futures = {
+                    ex.submit(
+                        _score_photo,
+                        photo,
+                        det_size,
+                        det_thresh,
+                        api_key,
+                        GEMINI_MODEL,
+                    ): photo
+                    for photo in to_score
+                }
+                for fut in as_completed(futures):
+                    photo = futures[fut]
+                    record = fut.result()
+                    bbox_bytes = base64.b64decode(record.pop("bbox_bytes_b64"))
+                    bbox_path = Path(record["bbox_path"])
+                    try:
+                        _write_bbox_overlay(photo, bbox_bytes)
+                        scored_cache[record["cache_key"]] = record
+                        _append_score_cache_record(score_path, record)
+                    except Exception:
+                        if bbox_path.exists():
+                            bbox_path.unlink()
+                        raise
+                    pbar.update(1)
+
+    missing_paths: list[str] = []
+    for photo in photos:
+        key = _face_cache_key(photo.path, det_size, det_thresh)
+        cached = scored_cache.get(key)
+        signature = _score_signature(photo, det_size, det_thresh)
+        if not cached or cached.get("signature") != signature:
+            missing_paths.append(photo.path)
+    if missing_paths:
+        sample = ", ".join(missing_paths[:5])
+        raise ValueError(
+            f"Flash curation missing for {len(missing_paths)} photos. Sample: {sample}"
+        )
+    return scored_cache
+
+
 def _build_overlay_bytes(photo: Photo) -> bytes:
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -474,11 +658,35 @@ def _build_overlay_bytes(photo: Photo) -> bytes:
 
     draw = ImageDraw.Draw(im)
     line_width = max(1, round(scale))
-    font_size = max(24, int(round(24 * max(1.0, scale))))
+    font_size = max(48, int(round(48 * max(1.0, scale))))
     try:
         font = ImageFont.truetype("DejaVuSans-Bold.ttf", size=font_size)
     except OSError:
         font = ImageFont.load_default()
+
+    center_x = int(round((pad_x + (w_px / 2.0)) * scale))
+    center_y = int(round((pad_y + (h_px / 2.0)) * scale))
+    draw.line([(center_x, 0), (center_x, out_h)], fill=(0, 255, 255), width=line_width)
+    draw.line([(0, center_y), (out_w, center_y)], fill=(0, 255, 255), width=line_width)
+
+    quadrant_positions = {
+        "Q1": (center_x // 2, center_y // 2),
+        "Q2": ((center_x + out_w) // 2, center_y // 2),
+        "Q3": ((center_x + out_w) // 2, (center_y + out_h) // 2),
+        "Q4": (center_x // 2, (center_y + out_h) // 2),
+    }
+    for quadrant, (qx, qy) in quadrant_positions.items():
+        text_box = draw.textbbox((0, 0), quadrant, font=font)
+        text_w = text_box[2] - text_box[0]
+        text_h = text_box[3] - text_box[1]
+        label_x = max(0, min(out_w - text_w - 4, qx - (text_w // 2)))
+        label_y = max(0, min(out_h - text_h - 4, qy - (text_h // 2)))
+        draw.rectangle(
+            [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
+            fill=(255, 255, 255),
+            outline=(0, 0, 0),
+        )
+        draw.text((label_x, label_y), quadrant, fill=(0, 0, 0), font=font)
 
     for idx, (x1, y1, x2, y2) in enumerate(photo.face_boxes_px, start=1):
         sx1 = int(round((x1 + pad_x) * scale))
@@ -540,6 +748,55 @@ def _followup_score_payload(num_faces: int, missing_ids: list[int], detections: 
     )
 
 
+def _gemini_block_reason_name(value: Any) -> str | None:
+    if value is None:
+        return None
+    name = getattr(value, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _extract_gemini_text(response: Any) -> str:
+    prompt_feedback = getattr(response, "prompt_feedback", None)
+    if _gemini_block_reason_name(getattr(prompt_feedback, "block_reason", None)) == "PROHIBITED_CONTENT":
+        raise ProhibitedContentError("Gemini blocked the request with PROHIBITED_CONTENT.")
+
+    candidates = getattr(response, "candidates", []) or []
+    for candidate in candidates:
+        if _gemini_block_reason_name(getattr(candidate, "finish_reason", None)) == "PROHIBITED_CONTENT":
+            raise ProhibitedContentError("Gemini blocked the request with PROHIBITED_CONTENT.")
+
+    try:
+        text = response.text
+    except ValueError:
+        finish_reasons = [getattr(candidate, "finish_reason", None) for candidate in candidates]
+        raise ValueError(
+            f"Gemini response did not contain text content. finishReason={finish_reasons!r}"
+        ) from None
+    if not isinstance(text, str) or not text:
+        finish_reasons = [getattr(candidate, "finish_reason", None) for candidate in candidates]
+        raise ValueError(
+            f"Gemini response did not contain text content. finishReason={finish_reasons!r}"
+        )
+    return text
+
+
+def _gemini_generate_content(
+    api_key: str,
+    model: str,
+    contents: list[types.Content],
+) -> Any:
+    client = genai.Client(api_key=api_key)
+    return client.models.generate_content(
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(temperature=0.0),
+    )
+
+
 def _call_gemini_flash(
     api_key: str,
     model: str,
@@ -547,57 +804,27 @@ def _call_gemini_flash(
     detections: list[tuple[float, float, float, float]],
 ) -> tuple[dict[int, int], list[tuple[str, int]], bytes]:
     image_bytes = _build_overlay_bytes(photo)
-    contents: list[dict[str, Any]] = [
-        {
-            "role": "user",
-            "parts": [
-                {"text": _build_score_payload(len(detections))},
-                {
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": base64.b64encode(image_bytes).decode("ascii"),
-                    }
-                },
-            ],
-        }
+    contents: list[types.Content] = [
+        types.UserContent(
+            parts=[
+                types.Part.from_text(text=_build_score_payload(len(detections))),
+                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+            ]
+        )
     ]
 
     all_detections: dict[int, int] = {}
     missing_faces: list[tuple[str, int]] = []
     empty_response_retries = 0
     for attempt in range(1, 4):
-        payload = {"contents": contents, "generationConfig": {"temperature": 0.0}}
-
-        data: dict[str, Any] | None = None
-        last_error: Exception | None = None
-        for model_name in _candidate_gemini_models(model):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            request = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=120) as fp:
-                    data = json.loads(fp.read().decode("utf-8"))
-                break
-            except HTTPError as e:
-                last_error = e
-                if e.code == 404:
-                    continue
-                raise
-
-        if data is None:
-            raise RuntimeError(
-                f"Gemini model not found for candidates: {_candidate_gemini_models(model)}"
-            ) from last_error
-
-        if "error" in data:
-            raise ValueError(data["error"])
+        response = _gemini_generate_content(
+            api_key=api_key,
+            model=model,
+            contents=contents,
+        )
 
         try:
-            output_text = _extract_gemini_text(data)
+            output_text = _extract_gemini_text(response)
         except ProhibitedContentError:
             raise
         except ValueError:
@@ -611,7 +838,7 @@ def _call_gemini_flash(
         if attempt == 1:
             missing_faces = parsed_missing
 
-        contents.append({"role": "model", "parts": [{"text": output_text}]})
+        contents.append(types.ModelContent(parts=[types.Part.from_text(text=output_text)]))
         missing_ids = _missing_box_ids(all_detections, len(detections))
         if not missing_ids:
             return all_detections, missing_faces, image_bytes
@@ -622,16 +849,15 @@ def _call_gemini_flash(
             )
 
         contents.append(
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "text": _followup_score_payload(
+            types.UserContent(
+                parts=[
+                    types.Part.from_text(
+                        text=_followup_score_payload(
                             len(detections), missing_ids, all_detections
                         )
-                    }
-                ],
-            }
+                    )
+                ]
+            )
         )
 
     raise AssertionError("unreachable")
@@ -654,14 +880,21 @@ def _score_photo(
     api_key: str,
     model: str,
 ) -> dict[str, Any]:
-    detections, missing, image_bytes = _call_gemini_flash(
-        api_key=api_key,
-        model=model,
-        photo=photo,
-        detections=photo.face_boxes_px,
-    )
+    used_raw_fd = False
+    try:
+        detections, missing, image_bytes = _call_gemini_flash(
+            api_key=api_key,
+            model=model,
+            photo=photo,
+            detections=photo.face_boxes_px,
+        )
+    except ProhibitedContentError:
+        used_raw_fd = True
+        detections = {idx: 2 for idx, _box in enumerate(photo.face_boxes_px, start=1)}
+        missing = []
+        image_bytes = _build_overlay_bytes(photo)
     m2, m3, fn2, fn3, fp0, score = _score_from_classes(detections, missing)
-    return {
+    record = {
         "cache_key": _face_cache_key(photo.path, det_size, det_thresh),
         "path": str(Path(photo.path).resolve()),
         "signature": _score_signature(photo, det_size, det_thresh),
@@ -678,6 +911,10 @@ def _score_photo(
         "bbox_path": str(_bbox_output_path(photo)),
         "bbox_bytes_b64": base64.b64encode(image_bytes).decode("ascii"),
     }
+    if used_raw_fd:
+        record["flash_block_reason"] = "PROHIBITED_CONTENT"
+        record["used_raw_fd"] = True
+    return record
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -709,7 +946,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--det-size",
         type=int,
-        default=1280,
+        default=1024,
         help="InsightFace det_size input resolution.",
     )
     parser.add_argument(
@@ -717,18 +954,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=float,
         default=0.2,
         help="InsightFace det_thresh; lower values increase recall and may add false positives.",
-    )
-    parser.add_argument(
-        "--gemini-model",
-        type=str,
-        default="gemini-1.5-flash-latest",
-        help="Gemini model name.",
-    )
-    parser.add_argument(
-        "--gemini-api-key",
-        type=str,
-        default=None,
-        help="Gemini API key (defaults to GEMINI_API_KEY or GOOGLE_API_KEY).",
     )
     parser.add_argument(
         "--cache-dir",
@@ -761,16 +986,8 @@ def main(argv: list[str]) -> int:
     cache_base = Path(args.cache_dir).expanduser() if args.cache_dir else _default_cache_base(input_dir)
     cache_base.mkdir(parents=True, exist_ok=True)
     meta_cache_path = cache_base / "meta.json"
-    face_cache_path = _migrate_cache_file(
-        cache_base,
-        "faces.json",
-        _versioned_cache_name("faces", ".json"),
-    )
-    score_cache_path = _migrate_cache_file(
-        cache_base,
-        "faces_scores.jsonl",
-        _versioned_cache_name("faces_scores", ".jsonl"),
-    )
+    face_cache_path = cache_base / _versioned_cache_name("faces", ".json")
+    score_cache_path = cache_base / _versioned_cache_name("faces_scores", ".jsonl")
 
     meta_cache, meta_mtime = _load_json_cache(meta_cache_path)
     face_cache, face_mtime = _load_json_cache(face_cache_path)
@@ -802,14 +1019,11 @@ def main(argv: list[str]) -> int:
     _save_json_cache(meta_cache_path, meta_cache)
     _save_json_cache(face_cache_path, face_cache)
 
-    api_key = (
-        args.gemini_api_key
-        or os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("GOOGLE_API_KEY")
-    )
-    if not api_key:
+    try:
+        api_key = resolve_gemini_api_key()
+    except ValueError:
         print(
-            "Error: Gemini API key missing. Set --gemini-api-key or GEMINI_API_KEY / GOOGLE_API_KEY.",
+            "Error: Gemini API key missing. Set GEMINI_API_KEY or GOOGLE_API_KEY.",
             file=sys.stderr,
         )
         return 2
@@ -846,7 +1060,6 @@ def main(argv: list[str]) -> int:
     total_fn3 = sum(int(record["FN3"]) for record in run_records)
     total_fn = total_fn2 + total_fn3
     total_score = sum(int(record["score"]) for record in run_records)
-    total_skipped = 0
 
     with tqdm(total=len(to_score), desc="Faces: score", unit="img") as pbar:
         with ThreadPoolExecutor(max_workers=int(args.threads)) as ex:
@@ -857,22 +1070,13 @@ def main(argv: list[str]) -> int:
                     det_size_valid,
                     det_thresh,
                     api_key,
-                    args.gemini_model,
+                    GEMINI_MODEL,
                 ): photo
                 for photo in to_score
             }
             for fut in as_completed(futures):
                 photo = futures[fut]
-                try:
-                    record = fut.result()
-                except ProhibitedContentError:
-                    total_skipped += 1
-                    pbar.update(1)
-                    print(
-                        f"{photo.path} skipped: Gemini returned PROHIBITED_CONTENT",
-                        file=sys.stderr,
-                    )
-                    continue
+                record = fut.result()
                 bbox_bytes = base64.b64decode(record.pop("bbox_bytes_b64"))
                 bbox_path = Path(record["bbox_path"])
                 try:
@@ -898,7 +1102,7 @@ def main(argv: list[str]) -> int:
                 )
 
     print(
-        f"Totals: scored={total_scored} skipped={total_skipped} "
+        f"Totals: scored={total_scored} skipped=0 "
         f"FP0={total_fp0} FN2={total_fn2} FN3={total_fn3} FN={total_fn} score={total_score}",
         file=sys.stderr,
     )

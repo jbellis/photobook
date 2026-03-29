@@ -3267,6 +3267,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="InsightFace det_thresh; lower values increase recall and may add false positives.",
     )
     p.add_argument(
+        "--min-face-score",
+        type=int,
+        default=1,
+        help="Only keep Flash-scored faces with classification >= this value for downstream layout.",
+    )
+    p.add_argument(
         "--debug-overlay",
         action="store_true",
         help="Enable face/safety-zone debug overlays during render output.",
@@ -3467,20 +3473,23 @@ def main(argv: list[str]) -> int:
         if not input_dir.exists():
             print(f"Input directory does not exist: {input_dir}", file=sys.stderr)
             return 2
+        if int(args.min_face_score) < 1 or int(args.min_face_score) > 3:
+            print(
+                f"Error: --min-face-score must be between 1 and 3 (got {args.min_face_score})",
+                file=sys.stderr,
+            )
+            return 2
 
         paths = discover_images(input_dir)
         if not paths:
             print("No supported images found.", file=sys.stderr)
             return 1
 
-        # Create a readable key by replacing filesystem-unfriendly chars with underscores
-        abs_input = str(input_dir.resolve())
-        project_key = "".join([c if c.isalnum() else "_" for c in abs_input]).strip("_")
-        cache_base = Path("~/.cache/photobook").expanduser() / project_key
+        cache_base = faces.default_cache_base(input_dir)
         cache_base.mkdir(parents=True, exist_ok=True)
 
         meta_cache_path = cache_base / "meta.json"
-        cv_cache_path = Path("~/.cache/photobook/faces.json").expanduser()
+        cv_cache_path = faces.face_cache_path(cache_base)
 
         meta_cache, meta_mtime = load_cache(meta_cache_path)
         cv_cache, cv_mtime = load_cache(cv_cache_path)
@@ -3506,6 +3515,32 @@ def main(argv: list[str]) -> int:
                 except ValueError as e:
                     print(f"Error: {e}", file=sys.stderr)
                     return 1
+            det_size_valid = (int(args.det_size) // 32) * 32
+            try:
+                score_cache = faces.ensure_flash_scores(
+                    metas,
+                    cache_base=cache_base,
+                    det_size=det_size_valid,
+                    det_thresh=float(args.det_thresh),
+                    threads=int(args.threads),
+                )
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+            curated_count = faces.apply_flash_curation(
+                metas,
+                score_cache,
+                det_size=det_size_valid,
+                det_thresh=float(args.det_thresh),
+                min_face_score=int(args.min_face_score),
+            )
+            assert curated_count == len(metas), (
+                f"Flash curation expected for all photos, got {curated_count}/{len(metas)}"
+            )
+            print(
+                f"Applied Flash curation to {curated_count} photos",
+                file=sys.stderr,
+            )
         else:
             from PIL import Image, ImageOps
 
