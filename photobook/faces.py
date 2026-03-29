@@ -13,13 +13,15 @@ import multiprocessing as mp
 import os
 import re
 import sys
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
 from google import genai
+from google.genai import errors
 from google.genai import types
+import httpx
 from tqdm import tqdm as _tqdm
 
 from photobook.photo import Photo
@@ -28,7 +30,7 @@ from photobook.photo import Photo
 SUPPORTED_EXTS = {".jpg", ".jpeg"}
 DEFAULT_THREADS = 20
 FACE_PAD_FRACTION = 0.10
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
 FLASH_TIMEOUT_SECONDS = 20
 DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / f"bbox-v{CACHE_VERSION}"
@@ -339,8 +341,6 @@ def _build_score_payload(num_faces: int) -> str:
         "You are reviewing a face detector output for a single JPEG image.\n"
         f"There are exactly {num_faces} proposed face boxes. They are numbered from 1 to {num_faces} "
         "with each number drawn in the upper-left outside each box.\n"
-        "The image also has horizontal and vertical center axis lines dividing it into quadrants.\n"
-        "Quadrant labels are: Q1 = upper-left, Q2 = upper-right, Q3 = lower-right, Q4 = lower-left.\n"
         "Classify each numbered proposal as:\n"
         "- 0: not a face\n"
         "- 1: background face\n"
@@ -349,9 +349,9 @@ def _build_score_payload(num_faces: int) -> str:
         f"You must return exactly {num_faces} detection classifications, one for every box number 1 through {num_faces}. "
         "Do not omit any numbered box. Do not invent additional box numbers.\n\n"
         "Then inspect the image and identify any real faces that were not proposed. "
-        "Return those as a list called missing_faces with tuple values [quadrant_label, class]. "
-        "Use only quadrant labels Q1, Q2, Q3, or Q4, based on which quadrant contains the missing face. "
-        "Class must be 1, 2, or 3.\n\n"
+        "Return those as a list called missing_faces with tuple values [description, class]. "
+        "Each description must be a short visual description that would let you identify the same face in a second pass. "
+        "Do not use quadrant labels in the description. Class must be 1, 2, or 3.\n\n"
         "Return ONLY this exact JSON shape and no markdown:\n"
         "{\n"
         '  "detections": [\n'
@@ -359,7 +359,7 @@ def _build_score_payload(num_faces: int) -> str:
         "    ...\n"
         "  ],\n"
         '  "missing_faces": [\n'
-        '    ["Q3", 2],\n'
+        '    ["woman in red hat near stroller", 2],\n'
         "    ...\n"
         "  ]\n"
         "}\n"
@@ -410,9 +410,16 @@ def _normalize_quadrant_label(value: Any) -> str:
     return label
 
 
-def _parse_gemini_response(
+def _normalize_missing_face_description(value: Any) -> str:
+    description = str(value).strip()
+    if not description:
+        raise ValueError("Missing face description must be a non-empty string")
+    return description
+
+
+def _parse_gemini_score_response(
     text: str, num_faces: int
-) -> tuple[dict[int, int], list[tuple[str, int]]]:
+) -> tuple[dict[int, int], list[dict[str, Any]]]:
     payload = _extract_json(text)
     detections_raw = payload.get("detections", [])
     missing_raw = payload.get("missing_faces", [])
@@ -433,27 +440,35 @@ def _parse_gemini_response(
             raise ValueError(f"Detection id {det_id} out of range 1..{num_faces}")
         detections[det_id] = cls
 
-    missing: list[tuple[str, int]] = []
+    missing: list[dict[str, Any]] = []
     for item in missing_raw:
         if not isinstance(item, (list, tuple)) or len(item) != 2:
             raise ValueError(f"Invalid missing_faces item: {item!r}")
-        desc = _normalize_quadrant_label(item[0])
+        desc = _normalize_missing_face_description(item[0])
         cls = int(_safe_float(item[1], "missing_faces classification"))
         if cls < 1 or cls > 3:
             raise ValueError(f"Invalid missing face classification {cls} for {desc!r}")
-        missing.append((desc, cls))
+        missing.append({"description": desc, "classification": cls, "quadrant": ""})
 
     return detections, missing
 
 
 def _score_from_classes(
-    detections: dict[int, int], missing: list[tuple[str, int]]
+    detections: dict[int, int], missing: list[dict[str, Any]]
 ) -> tuple[int, int, int, int, int, int]:
     m2 = sum(1 for c in detections.values() if c == 2)
     m3 = sum(1 for c in detections.values() if c == 3)
     fp0 = sum(1 for c in detections.values() if c == 0)
-    fn2 = sum(1 for _desc, c in missing if c == 2)
-    fn3 = sum(1 for _desc, c in missing if c == 3)
+    fn2 = sum(
+        1
+        for item in missing
+        if int(item["classification"]) == 2 and str(item.get("quadrant", "")).strip()
+    )
+    fn3 = sum(
+        1
+        for item in missing
+        if int(item["classification"]) == 3 and str(item.get("quadrant", "")).strip()
+    )
     score = m2 + (2 * m3) - (2 * fn2) - (4 * fn3) - fp0
     return m2, m3, fn2, fn3, fp0, score
 
@@ -489,7 +504,7 @@ def curate_face_boxes(
     w_px: int,
     h_px: int,
     detections: list[dict[str, Any]] | dict[int, int],
-    missing_faces: list[list[Any]] | list[tuple[str, int]],
+    missing_faces: list[dict[str, Any]] | list[list[Any]] | list[tuple[str, int]],
     min_face_score: int = 1,
 ) -> list[tuple[float, float, float, float]]:
     if min_face_score < 1 or min_face_score > 3:
@@ -510,11 +525,18 @@ def curate_face_boxes(
             continue
         curated.append(tuple(map(float, box)))
 
-    quadrants_to_add = {
-        _normalize_quadrant_label(item[0])
-        for item in missing_faces
-        if int(item[1]) >= min_face_score
-    }
+    quadrants_to_add: set[str] = set()
+    for item in missing_faces:
+        if isinstance(item, dict):
+            quadrant = str(item.get("quadrant", "")).strip()
+            if not quadrant:
+                continue
+            if int(item["classification"]) < min_face_score:
+                continue
+            quadrants_to_add.add(_normalize_quadrant_label(quadrant))
+            continue
+        if int(item[1]) >= min_face_score:
+            quadrants_to_add.add(_normalize_quadrant_label(item[0]))
     for quadrant in sorted(quadrants_to_add):
         curated.append(quadrant_box(w_px, h_px, quadrant))
     return curated
@@ -639,7 +661,12 @@ def ensure_flash_scores(
     return scored_cache
 
 
-def _build_overlay_bytes(photo: Photo) -> bytes:
+def _build_overlay_bytes(
+    photo: Photo,
+    *,
+    include_boxes: bool,
+    include_quadrants: bool,
+) -> bytes:
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -647,19 +674,13 @@ def _build_overlay_bytes(photo: Photo) -> bytes:
         im = ImageOps.exif_transpose(raw).convert("RGB")
 
     w_px, h_px = im.size
-    pad_x, pad_y = _detector_padding(w_px, h_px)
-    padded_rgb = np.pad(
-        np.array(im),
-        ((pad_y, pad_y), (pad_x, pad_x), (0, 0)),
-        mode="reflect",
+    assert w_px > 0 and h_px > 0
+    scale = 2048.0 / max(w_px, h_px)
+    out_w = int(round(w_px * scale))
+    out_h = int(round(h_px * scale))
+    im = Image.fromarray(np.array(im), mode="RGB").resize(
+        (out_w, out_h), Image.Resampling.LANCZOS
     )
-    padded_im = Image.fromarray(padded_rgb, mode="RGB")
-
-    padded_w, padded_h = padded_im.size
-    scale = 2048.0 / max(padded_w, padded_h)
-    out_w = int(round(padded_w * scale))
-    out_h = int(round(padded_h * scale))
-    im = padded_im.resize((out_w, out_h), Image.Resampling.LANCZOS)
 
     draw = ImageDraw.Draw(im)
     line_width = max(1, round(scale))
@@ -669,56 +690,58 @@ def _build_overlay_bytes(photo: Photo) -> bytes:
     except OSError:
         font = ImageFont.load_default()
 
-    center_x = int(round((pad_x + (w_px / 2.0)) * scale))
-    center_y = int(round((pad_y + (h_px / 2.0)) * scale))
-    draw.line([(center_x, 0), (center_x, out_h)], fill=(0, 255, 255), width=line_width)
-    draw.line([(0, center_y), (out_w, center_y)], fill=(0, 255, 255), width=line_width)
+    if include_quadrants:
+        center_x = int(round((w_px / 2.0) * scale))
+        center_y = int(round((h_px / 2.0) * scale))
+        draw.line([(center_x, 0), (center_x, out_h)], fill=(0, 255, 255), width=line_width)
+        draw.line([(0, center_y), (out_w, center_y)], fill=(0, 255, 255), width=line_width)
 
-    quadrant_positions = {
-        "Q1": (center_x // 2, center_y // 2),
-        "Q2": ((center_x + out_w) // 2, center_y // 2),
-        "Q3": ((center_x + out_w) // 2, (center_y + out_h) // 2),
-        "Q4": (center_x // 2, (center_y + out_h) // 2),
-    }
-    for quadrant, (qx, qy) in quadrant_positions.items():
-        text_box = draw.textbbox((0, 0), quadrant, font=font)
-        text_w = text_box[2] - text_box[0]
-        text_h = text_box[3] - text_box[1]
-        label_x = max(0, min(out_w - text_w - 4, qx - (text_w // 2)))
-        label_y = max(0, min(out_h - text_h - 4, qy - (text_h // 2)))
-        draw.rectangle(
-            [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
-            fill=(255, 255, 255),
-            outline=(0, 0, 0),
-        )
-        draw.text((label_x, label_y), quadrant, fill=(0, 0, 0), font=font)
+        quadrant_positions = {
+            "Q1": (center_x // 2, center_y // 2),
+            "Q2": ((center_x + out_w) // 2, center_y // 2),
+            "Q3": ((center_x + out_w) // 2, (center_y + out_h) // 2),
+            "Q4": (center_x // 2, (center_y + out_h) // 2),
+        }
+        for quadrant, (qx, qy) in quadrant_positions.items():
+            text_box = draw.textbbox((0, 0), quadrant, font=font)
+            text_w = text_box[2] - text_box[0]
+            text_h = text_box[3] - text_box[1]
+            label_x = max(0, min(out_w - text_w - 4, qx - (text_w // 2)))
+            label_y = max(0, min(out_h - text_h - 4, qy - (text_h // 2)))
+            draw.rectangle(
+                [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
+                fill=(255, 255, 255),
+                outline=(0, 0, 0),
+            )
+            draw.text((label_x, label_y), quadrant, fill=(0, 0, 0), font=font)
 
-    for idx, (x1, y1, x2, y2) in enumerate(photo.face_boxes_px, start=1):
-        sx1 = int(round((x1 + pad_x) * scale))
-        sy1 = int(round((y1 + pad_y) * scale))
-        sx2 = int(round((x2 + pad_x) * scale))
-        sy2 = int(round((y2 + pad_y) * scale))
-        draw.rectangle([sx1, sy1, sx2, sy2], outline=(255, 0, 0), width=line_width)
+    if include_boxes:
+        for idx, (x1, y1, x2, y2) in enumerate(photo.face_boxes_px, start=1):
+            sx1 = int(round(x1 * scale))
+            sy1 = int(round(y1 * scale))
+            sx2 = int(round(x2 * scale))
+            sy2 = int(round(y2 * scale))
+            draw.rectangle([sx1, sy1, sx2, sy2], outline=(255, 0, 0), width=line_width)
 
-        label = str(idx)
-        text_box = draw.textbbox((0, 0), label, font=font)
-        text_w = text_box[2] - text_box[0]
-        text_h = text_box[3] - text_box[1]
-        label_x = sx1 + 2
-        label_y = sy1 - text_h - 4
-        if label_y < 0:
-            label_y = sy2 + 2
-            if label_y + text_h > out_h:
-                label_y = max(0, out_h - text_h)
-        if label_x + text_w > out_w:
-            label_x = max(0, out_w - text_w - 2)
+            label = str(idx)
+            text_box = draw.textbbox((0, 0), label, font=font)
+            text_w = text_box[2] - text_box[0]
+            text_h = text_box[3] - text_box[1]
+            label_x = sx1 + 2
+            label_y = sy1 - text_h - 4
+            if label_y < 0:
+                label_y = sy2 + 2
+                if label_y + text_h > out_h:
+                    label_y = max(0, out_h - text_h)
+            if label_x + text_w > out_w:
+                label_x = max(0, out_w - text_w - 2)
 
-        draw.rectangle(
-            [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
-            fill=(255, 255, 255),
-            outline=(0, 0, 0),
-        )
-        draw.text((label_x, label_y), label, fill=(0, 0, 0), font=font)
+            draw.rectangle(
+                [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
+                fill=(255, 255, 255),
+                outline=(0, 0, 0),
+            )
+            draw.text((label_x, label_y), label, fill=(0, 0, 0), font=font)
 
     out = io.BytesIO()
     im.save(out, format="JPEG", quality=90)
@@ -751,6 +774,58 @@ def _followup_score_payload(num_faces: int, missing_ids: list[int], detections: 
         "  ]\n"
         "}\n"
     )
+
+
+def _build_quadrant_payload(missing_faces: list[dict[str, Any]]) -> str:
+    count = len(missing_faces)
+    descriptions = ", ".join(
+        f'"{item["description"]}" (class {int(item["classification"])})'
+        for item in missing_faces
+    )
+    return (
+        "You are reviewing the same JPEG image again, now with quadrant guides overlaid.\n"
+        "Quadrant labels are: Q1 = upper-left, Q2 = upper-right, Q3 = lower-right, Q4 = lower-left.\n"
+        f"Map each of these {count} missing-face descriptions to exactly one quadrant: {descriptions}.\n"
+        'If a description should not be included after all, return an empty string for "quadrant".\n'
+        "Return ONLY JSON in this shape and no markdown:\n"
+        "{\n"
+        '  "localized_missing_faces": [\n'
+        '    {"description": "woman in red hat near stroller", "quadrant": "Q3"},\n'
+        '    {"description": "man in far background", "quadrant": ""}\n'
+        "  ]\n"
+        "}\n"
+    )
+
+
+def _parse_quadrant_response(
+    text: str,
+    missing_faces: list[dict[str, Any]],
+) -> dict[str, str]:
+    payload = _extract_json(text)
+    localized_raw = payload.get("localized_missing_faces", [])
+    if not isinstance(localized_raw, list):
+        raise ValueError(
+            f"Expected localized_missing_faces list, got {type(localized_raw).__name__}"
+        )
+
+    expected = {str(item["description"]): "" for item in missing_faces}
+    localized: dict[str, str] = {}
+    for item in localized_raw:
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid localized_missing_faces entry: {item!r}")
+        description = _normalize_missing_face_description(item.get("description"))
+        if description not in expected:
+            raise ValueError(f"Unexpected missing face description {description!r}")
+        quadrant_value = str(item.get("quadrant", "")).strip()
+        quadrant = "" if not quadrant_value else _normalize_quadrant_label(quadrant_value)
+        localized[description] = quadrant
+
+    if set(localized) != set(expected):
+        missing_descriptions = sorted(set(expected) - set(localized))
+        raise ValueError(
+            f"Missing localized quadrants for descriptions: {missing_descriptions!r}"
+        )
+    return localized
 
 
 def _gemini_block_reason_name(value: Any) -> str | None:
@@ -794,22 +869,26 @@ def _gemini_generate_content(
     model: str,
     contents: list[types.Content],
 ) -> Any:
-    def _run() -> Any:
-        client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=FLASH_TIMEOUT_SECONDS * 1000),
+    )
+    try:
         return client.models.generate_content(
             model=model,
             contents=contents,
             config=types.GenerateContentConfig(temperature=0.0),
         )
-
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        fut = ex.submit(_run)
-        try:
-            return fut.result(timeout=FLASH_TIMEOUT_SECONDS)
-        except FutureTimeoutError as e:
+    except httpx.TimeoutException as e:
+        raise FlashTimeoutError(
+            f"Gemini timed out after {FLASH_TIMEOUT_SECONDS}s for model {model}"
+        ) from e
+    except errors.ServerError as e:
+        if e.code == 504 or e.status == "DEADLINE_EXCEEDED":
             raise FlashTimeoutError(
                 f"Gemini timed out after {FLASH_TIMEOUT_SECONDS}s for model {model}"
             ) from e
+        raise
 
 
 def _call_gemini_flash(
@@ -817,8 +896,12 @@ def _call_gemini_flash(
     model: str,
     photo: Photo,
     detections: list[tuple[float, float, float, float]],
-) -> tuple[dict[int, int], list[tuple[str, int]], bytes]:
-    image_bytes = _build_overlay_bytes(photo)
+) -> tuple[dict[int, int], list[dict[str, Any]], bytes]:
+    image_bytes = _build_overlay_bytes(
+        photo,
+        include_boxes=True,
+        include_quadrants=False,
+    )
     contents: list[types.Content] = [
         types.UserContent(
             parts=[
@@ -829,7 +912,7 @@ def _call_gemini_flash(
     ]
 
     all_detections: dict[int, int] = {}
-    missing_faces: list[tuple[str, int]] = []
+    missing_faces: list[dict[str, Any]] = []
     empty_response_retries = 0
     for attempt in range(1, 4):
         response = _gemini_generate_content(
@@ -847,7 +930,9 @@ def _call_gemini_flash(
             if empty_response_retries >= 3:
                 raise
             continue
-        parsed_detections, parsed_missing = _parse_gemini_response(output_text, len(detections))
+        parsed_detections, parsed_missing = _parse_gemini_score_response(
+            output_text, len(detections)
+        )
         for det_id, cls in parsed_detections.items():
             all_detections.setdefault(det_id, cls)
         if attempt == 1:
@@ -873,9 +958,47 @@ def _call_gemini_flash(
                     )
                 ]
             )
-        )
+    )
 
     raise AssertionError("unreachable")
+
+
+def _localize_missing_faces(
+    api_key: str,
+    model: str,
+    photo: Photo,
+    missing_faces: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    to_localize = [item for item in missing_faces if int(item["classification"]) >= 2]
+    if not to_localize:
+        return missing_faces
+
+    image_bytes = _build_overlay_bytes(
+        photo,
+        include_boxes=False,
+        include_quadrants=True,
+    )
+    response = _gemini_generate_content(
+        api_key=api_key,
+        model=model,
+        contents=[
+            types.UserContent(
+                parts=[
+                    types.Part.from_text(text=_build_quadrant_payload(to_localize)),
+                    types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                ]
+            )
+        ],
+    )
+    localized = _parse_quadrant_response(_extract_gemini_text(response), to_localize)
+    out: list[dict[str, Any]] = []
+    for item in missing_faces:
+        updated = dict(item)
+        description = str(item["description"])
+        if description in localized:
+            updated["quadrant"] = localized[description]
+        out.append(updated)
+    return out
 
 
 def _score_signature(photo: Photo, det_size: int, det_thresh: float) -> dict[str, Any]:
@@ -903,6 +1026,12 @@ def _score_photo(
             photo=photo,
             detections=photo.face_boxes_px,
         )
+        missing = _localize_missing_faces(
+            api_key=api_key,
+            model=model,
+            photo=photo,
+            missing_faces=missing,
+        )
     except (ProhibitedContentError, FlashTimeoutError) as e:
         used_raw_fd = True
         failure_reason = (
@@ -910,7 +1039,11 @@ def _score_photo(
         )
         detections = {idx: 2 for idx, _box in enumerate(photo.face_boxes_px, start=1)}
         missing = []
-        image_bytes = _build_overlay_bytes(photo)
+        image_bytes = _build_overlay_bytes(
+            photo,
+            include_boxes=True,
+            include_quadrants=False,
+        )
     m2, m3, fn2, fn3, fp0, score = _score_from_classes(detections, missing)
     record = {
         "cache_key": _face_cache_key(photo.path, det_size, det_thresh),
@@ -919,7 +1052,7 @@ def _score_photo(
         "detections": [
             {"id": i, "classification": c} for i, c in sorted(detections.items(), key=lambda item: item[0])
         ],
-        "missing_faces": [[desc, cls] for desc, cls in missing],
+        "missing_faces": missing,
         "M2": m2,
         "M3": m3,
         "FN2": fn2,

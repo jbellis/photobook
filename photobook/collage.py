@@ -3652,7 +3652,7 @@ def main(argv: list[str]) -> int:
 
     _render_requested_outputs(pages, cfg, args.format, out_dir)
 
-    print(f"Done. Pages: {len(pages)}. Output: {out_dir}")
+    print(f"{len(all_placements)} photos, {len(pages)} pages. Output: {out_dir.name}")
     return 0
 
 

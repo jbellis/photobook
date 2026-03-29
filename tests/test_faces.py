@@ -1,5 +1,6 @@
 import datetime as dt
 
+import httpx
 import pytest
 
 from photobook import faces
@@ -33,7 +34,11 @@ def test_curate_face_boxes_filters_by_min_face_score() -> None:
             {"id": 2, "classification": 2},
             {"id": 3, "classification": 3},
         ],
-        missing_faces=[["Q1", 1], ["Q2", 2], ["Q3", 3]],
+        missing_faces=[
+            {"description": "background", "classification": 1, "quadrant": ""},
+            {"description": "kid on right", "classification": 2, "quadrant": "Q2"},
+            {"description": "main face lower right", "classification": 3, "quadrant": "Q3"},
+        ],
         min_face_score=2,
     )
 
@@ -56,7 +61,11 @@ def test_score_photo_falls_back_to_raw_fd_for_prohibited_content(
         raise faces.ProhibitedContentError("blocked")
 
     monkeypatch.setattr(faces, "_call_gemini_flash", fake_call_gemini_flash)
-    monkeypatch.setattr(faces, "_build_overlay_bytes", lambda _photo: b"overlay")
+    monkeypatch.setattr(
+        faces,
+        "_build_overlay_bytes",
+        lambda _photo, **_kwargs: b"overlay",
+    )
     monkeypatch.setattr(faces, "_bbox_output_path", lambda _photo: faces.Path("/tmp/bbox.jpg"))
 
     record = faces._score_photo(
@@ -93,7 +102,11 @@ def test_score_photo_falls_back_to_raw_fd_for_timeout(
         raise faces.FlashTimeoutError("timed out")
 
     monkeypatch.setattr(faces, "_call_gemini_flash", fake_call_gemini_flash)
-    monkeypatch.setattr(faces, "_build_overlay_bytes", lambda _photo: b"overlay")
+    monkeypatch.setattr(
+        faces,
+        "_build_overlay_bytes",
+        lambda _photo, **_kwargs: b"overlay",
+    )
     monkeypatch.setattr(faces, "_bbox_output_path", lambda _photo: faces.Path("/tmp/bbox.jpg"))
 
     record = faces._score_photo(
@@ -119,6 +132,37 @@ def test_score_photo_falls_back_to_raw_fd_for_timeout(
     assert record["score"] == 2
 
 
+def test_gemini_generate_content_maps_deadline_exceeded_to_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeModels:
+        def generate_content(self, **_kwargs):
+            raise faces.errors.ServerError(
+                504,
+                {
+                    "error": {
+                        "code": 504,
+                        "message": "Deadline expired before operation could complete.",
+                        "status": "DEADLINE_EXCEEDED",
+                    }
+                },
+                httpx.Response(status_code=504, request=httpx.Request("POST", "https://example.com")),
+            )
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(faces.genai, "Client", FakeClient)
+
+    with pytest.raises(faces.FlashTimeoutError):
+        faces._gemini_generate_content(
+            api_key="test",
+            model="model",
+            contents=[],
+        )
+
+
 def test_apply_flash_curation_uses_min_face_score() -> None:
     photo = make_photo(
         path="/tmp/apply.jpg",
@@ -131,7 +175,9 @@ def test_apply_flash_curation_uses_min_face_score() -> None:
                 {"id": 1, "classification": 1},
                 {"id": 2, "classification": 3},
             ],
-            "missing_faces": [["Q4", 2]],
+            "missing_faces": [
+                {"description": "person bottom left", "classification": 2, "quadrant": "Q4"}
+            ],
         }
     }
 
@@ -150,17 +196,38 @@ def test_apply_flash_curation_uses_min_face_score() -> None:
     ]
 
 
-def test_call_gemini_flash_retries_timeout(
+def test_call_gemini_flash_runs_localization_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     photo = make_photo(face_boxes_px=[(0, 0, 10, 10)])
+
     class FakeResponse:
         prompt_feedback = None
         candidates = []
-        text = '{"detections":[{"id":1,"classification":2}],"missing_faces":[]}'
 
-    monkeypatch.setattr(faces, "_build_overlay_bytes", lambda _photo: b"overlay")
-    monkeypatch.setattr(faces, "_gemini_generate_content", lambda **_kwargs: FakeResponse())
+        def __init__(self, text: str):
+            self.text = text
+
+    monkeypatch.setattr(
+        faces,
+        "_build_overlay_bytes",
+        lambda _photo, **kwargs: b"score" if kwargs["include_boxes"] else b"quadrants",
+    )
+    responses = iter(
+        [
+            FakeResponse(
+                '{"detections":[{"id":1,"classification":2}],"missing_faces":[["kid on right",2],["tiny face in crowd",1]]}'
+            ),
+            FakeResponse(
+                '{"localized_missing_faces":[{"description":"kid on right","quadrant":"Q3"}]}'
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        faces,
+        "_gemini_generate_content",
+        lambda **_kwargs: next(responses),
+    )
 
     detections, missing, image_bytes = faces._call_gemini_flash(
         api_key="test",
@@ -170,5 +237,32 @@ def test_call_gemini_flash_retries_timeout(
     )
 
     assert detections == {1: 2}
-    assert missing == []
-    assert image_bytes == b"overlay"
+    assert missing == [
+        {"description": "kid on right", "classification": 2, "quadrant": ""},
+        {"description": "tiny face in crowd", "classification": 1, "quadrant": ""},
+    ]
+    assert image_bytes == b"score"
+
+    localized = faces._localize_missing_faces(
+        api_key="test",
+        model="model",
+        photo=photo,
+        missing_faces=missing,
+    )
+
+    assert localized == [
+        {"description": "kid on right", "classification": 2, "quadrant": "Q3"},
+        {"description": "tiny face in crowd", "classification": 1, "quadrant": ""},
+    ]
+
+
+def test_score_from_classes_ignores_unlocalized_missing_faces() -> None:
+    m2, m3, fn2, fn3, fp0, score = faces._score_from_classes(
+        {1: 2, 2: 3},
+        [
+            {"description": "localized secondary", "classification": 2, "quadrant": "Q2"},
+            {"description": "never mind", "classification": 3, "quadrant": ""},
+        ],
+    )
+
+    assert (m2, m3, fn2, fn3, fp0, score) == (1, 1, 1, 0, 0, 1)
