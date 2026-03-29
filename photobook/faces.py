@@ -13,7 +13,7 @@ import multiprocessing as mp
 import os
 import re
 import sys
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ DEFAULT_THREADS = 20
 FACE_PAD_FRACTION = 0.10
 CACHE_VERSION = 5
 GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
+FLASH_TIMEOUT_SECONDS = 20
 DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / f"bbox-v{CACHE_VERSION}"
 
 
@@ -38,6 +39,10 @@ def tqdm(*args, **kwargs):
 
 
 class ProhibitedContentError(RuntimeError):
+    pass
+
+
+class FlashTimeoutError(RuntimeError):
     pass
 
 
@@ -789,12 +794,22 @@ def _gemini_generate_content(
     model: str,
     contents: list[types.Content],
 ) -> Any:
-    client = genai.Client(api_key=api_key)
-    return client.models.generate_content(
-        model=model,
-        contents=contents,
-        config=types.GenerateContentConfig(temperature=0.0),
-    )
+    def _run() -> Any:
+        client = genai.Client(api_key=api_key)
+        return client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=types.GenerateContentConfig(temperature=0.0),
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(_run)
+        try:
+            return fut.result(timeout=FLASH_TIMEOUT_SECONDS)
+        except FutureTimeoutError as e:
+            raise FlashTimeoutError(
+                f"Gemini timed out after {FLASH_TIMEOUT_SECONDS}s for model {model}"
+            ) from e
 
 
 def _call_gemini_flash(
@@ -888,8 +903,11 @@ def _score_photo(
             photo=photo,
             detections=photo.face_boxes_px,
         )
-    except ProhibitedContentError:
+    except (ProhibitedContentError, FlashTimeoutError) as e:
         used_raw_fd = True
+        failure_reason = (
+            "PROHIBITED_CONTENT" if isinstance(e, ProhibitedContentError) else "TIMEOUT"
+        )
         detections = {idx: 2 for idx, _box in enumerate(photo.face_boxes_px, start=1)}
         missing = []
         image_bytes = _build_overlay_bytes(photo)
@@ -912,7 +930,7 @@ def _score_photo(
         "bbox_bytes_b64": base64.b64encode(image_bytes).decode("ascii"),
     }
     if used_raw_fd:
-        record["flash_block_reason"] = "PROHIBITED_CONTENT"
+        record["flash_block_reason"] = failure_reason
         record["used_raw_fd"] = True
     return record
 

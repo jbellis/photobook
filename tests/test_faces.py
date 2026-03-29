@@ -82,6 +82,43 @@ def test_score_photo_falls_back_to_raw_fd_for_prohibited_content(
     assert record["score"] == 2
 
 
+def test_score_photo_falls_back_to_raw_fd_for_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    photo = make_photo(
+        face_boxes_px=[(1, 2, 3, 4), (5, 6, 7, 8)],
+    )
+
+    def fake_call_gemini_flash(**_kwargs):
+        raise faces.FlashTimeoutError("timed out")
+
+    monkeypatch.setattr(faces, "_call_gemini_flash", fake_call_gemini_flash)
+    monkeypatch.setattr(faces, "_build_overlay_bytes", lambda _photo: b"overlay")
+    monkeypatch.setattr(faces, "_bbox_output_path", lambda _photo: faces.Path("/tmp/bbox.jpg"))
+
+    record = faces._score_photo(
+        photo,
+        det_size=1024,
+        det_thresh=0.2,
+        api_key="test",
+        model="model",
+    )
+
+    assert record["used_raw_fd"] is True
+    assert record["flash_block_reason"] == "TIMEOUT"
+    assert record["detections"] == [
+        {"id": 1, "classification": 2},
+        {"id": 2, "classification": 2},
+    ]
+    assert record["missing_faces"] == []
+    assert record["M2"] == 2
+    assert record["M3"] == 0
+    assert record["FN2"] == 0
+    assert record["FN3"] == 0
+    assert record["FP0"] == 0
+    assert record["score"] == 2
+
+
 def test_apply_flash_curation_uses_min_face_score() -> None:
     photo = make_photo(
         path="/tmp/apply.jpg",
