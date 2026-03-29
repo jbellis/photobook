@@ -27,7 +27,8 @@ from photobook.photo import Photo
 
 SUPPORTED_EXTS = {".jpg", ".jpeg"}
 DEFAULT_THREADS = 20
-DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / "bbox"
+CACHE_VERSION = 1
+DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / f"bbox-v{CACHE_VERSION}"
 
 
 def tqdm(*args, **kwargs):
@@ -267,6 +268,19 @@ def _default_cache_base(input_dir: Path) -> Path:
     if not project_key:
         project_key = "photobook_faces"
     return Path("~/.cache/photobook").expanduser() / project_key
+
+
+def _versioned_cache_name(stem: str, suffix: str) -> str:
+    return f"{stem}.v{CACHE_VERSION}{suffix}"
+
+
+def _migrate_cache_file(cache_base: Path, old_name: str, new_name: str) -> Path:
+    old_path = cache_base / old_name
+    new_path = cache_base / new_name
+    if new_path.exists() or not old_path.exists():
+        return new_path
+    old_path.rename(new_path)
+    return new_path
 
 
 def discover_images(input_dir: Path) -> list[Path]:
@@ -711,8 +725,16 @@ def main(argv: list[str]) -> int:
     cache_base = Path(args.cache_dir).expanduser() if args.cache_dir else _default_cache_base(input_dir)
     cache_base.mkdir(parents=True, exist_ok=True)
     meta_cache_path = cache_base / "meta.json"
-    face_cache_path = cache_base / "faces.json"
-    score_cache_path = cache_base / "faces_scores.jsonl"
+    face_cache_path = _migrate_cache_file(
+        cache_base,
+        "faces.json",
+        _versioned_cache_name("faces", ".json"),
+    )
+    score_cache_path = _migrate_cache_file(
+        cache_base,
+        "faces_scores.jsonl",
+        _versioned_cache_name("faces_scores", ".jsonl"),
+    )
 
     meta_cache, meta_mtime = _load_json_cache(meta_cache_path)
     face_cache, face_mtime = _load_json_cache(face_cache_path)
