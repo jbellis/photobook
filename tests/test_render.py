@@ -33,33 +33,29 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=1350,
             actual_inner_h_px=1050,
-            page_w_grid=cfg.page_w_grid,  # 56
-            page_h_grid=cfg.page_h_grid,  # 44
+            page_number=1,
             dpi=cfg.dpi,
         )
 
         assert offset_x == 0
         assert offset_y == 0
 
-    def test_right_boundary_returns_positive_x_offset(self):
-        """Photo at right boundary should have positive x offset."""
+    def test_even_page_right_justifies_with_positive_x_offset(self):
+        """Even pages should right-justify within the grid box."""
         cfg = Config()
-        # Page is 56 grid units wide. Outer at x=36, w=20 means x2=56 (at boundary)
         pl = Placement(
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(38, 11, 18, 14),  # x2=56 = page_w_grid
+            outer=GridRect(20, 11, 18, 14),
             inner=GridRect(38, 11, 18, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
             occluded_area_est=0,
-            inner_w_px=1300,  # Actual is smaller than grid-based (18 * 75 = 1350)
+            inner_w_px=1300,
             inner_h_px=1050,
         )
-
-        # Grid inner width in pixels: 18 * 0.25 * 300 = 1350
         grid_inner_w_px = grid_to_pixels(18, cfg.dpi)
         actual_inner_w_px = 1300
 
@@ -67,8 +63,7 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=actual_inner_w_px,
             actual_inner_h_px=1050,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=2,
             dpi=cfg.dpi,
         )
 
@@ -78,18 +73,17 @@ class TestComputeRenderOffset:
         assert offset_x == 50  # 1350 - 1300
         assert offset_y == 0
 
-    def test_right_boundary_fractional_offset_for_half_grid(self):
-        """Right boundary should preserve a half-grid offset when actual width is 0.5 grid short."""
+    def test_even_page_preserves_fractional_right_justification(self):
+        """Even pages should preserve fractional horizontal slack."""
         cfg = Config()
         one_grid_px = grid_to_pixels(1, cfg.dpi)
         actual_inner_w_px = grid_to_pixels(11, cfg.dpi) - 0.5 * one_grid_px
 
-        # Outer is at the right boundary; 11-grid-unit inner snaps to 10.5 units actual
         pl = Placement(
             photo_id=2,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(45, 11, 11, 14),  # x2=56 (page right boundary)
+            outer=GridRect(20, 11, 11, 14),
             inner=GridRect(45, 11, 11, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
@@ -103,8 +97,7 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=actual_inner_w_px,
             actual_inner_h_px=1050,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=2,
             dpi=cfg.dpi,
         )
 
@@ -113,15 +106,14 @@ class TestComputeRenderOffset:
         assert offset_x / one_grid_px == 0.5
         assert offset_y == 0
 
-    def test_bottom_boundary_returns_positive_y_offset(self):
-        """Photo at bottom boundary should have positive y offset."""
+    def test_lower_justifies_with_positive_y_offset(self):
+        """All pages should bottom-justify within the grid box."""
         cfg = Config()
-        # Page is 44 grid units tall. Outer at y=28, h=16 means y2=44 (at boundary)
         pl = Placement(
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(11, 30, 18, 14),  # y2=44 = page_h_grid
+            outer=GridRect(11, 10, 18, 14),
             inner=GridRect(11, 30, 18, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
@@ -138,8 +130,7 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=1350,
             actual_inner_h_px=actual_inner_h_px,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=1,
             dpi=cfg.dpi,
         )
 
@@ -148,8 +139,8 @@ class TestComputeRenderOffset:
         assert offset_y == expected_offset_y
         assert offset_y == 50  # 1050 - 1000
 
-    def test_bottom_boundary_fractional_offset_for_half_grid(self):
-        """Bottom boundary should preserve a half-grid offset when actual height is 0.5 grid short."""
+    def test_lower_justification_preserves_fractional_y_offset(self):
+        """Bottom justification should preserve fractional vertical slack."""
         cfg = Config()
         one_grid_px = grid_to_pixels(1, cfg.dpi)
         actual_inner_h_px = grid_to_pixels(11, cfg.dpi) - 0.5 * one_grid_px
@@ -158,7 +149,7 @@ class TestComputeRenderOffset:
             photo_id=3,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(10, 32, 16, 12),  # y2=44 (page bottom boundary)
+            outer=GridRect(10, 20, 16, 12),
             inner=GridRect(11, 33, 18, 11),
             face_rects_page=[],
             face_safe_rects_page=[],
@@ -172,8 +163,7 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=1350,
             actual_inner_h_px=actual_inner_h_px,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=1,
             dpi=cfg.dpi,
         )
 
@@ -182,15 +172,14 @@ class TestComputeRenderOffset:
         assert offset_y == expected_offset_y
         assert offset_y / one_grid_px == 0.5
 
-    def test_corner_boundary_returns_both_offsets(self):
-        """Photo at bottom-right corner should have both offsets."""
+    def test_even_page_returns_both_offsets(self):
+        """Even pages should right-justify and bottom-justify."""
         cfg = Config()
-        # Bottom-right corner: x2=56, y2=44
         pl = Placement(
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(38, 30, 18, 14),  # x2=56, y2=44
+            outer=GridRect(10, 10, 18, 14),
             inner=GridRect(38, 30, 18, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
@@ -207,23 +196,21 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=1300,
             actual_inner_h_px=1000,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=2,
             dpi=cfg.dpi,
         )
 
         assert offset_x == grid_inner_w_px - 1300  # 50
         assert offset_y == grid_inner_h_px - 1000  # 50
 
-    def test_left_top_boundary_no_offset(self):
-        """Photo at left/top boundary should have zero offset (grid-snap aligns)."""
+    def test_odd_page_left_justifies_but_still_bottom_justifies(self):
+        """Odd pages should keep horizontal slack on the right and vertical slack on top."""
         cfg = Config()
-        # Top-left corner: x=0, y=0 (but outer starts at 0, not x2 at boundary)
         pl = Placement(
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(0, 0, 20, 16),  # At origin, not at right/bottom boundary
+            outer=GridRect(0, 0, 20, 16),
             inner=GridRect(1, 1, 18, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
@@ -237,27 +224,24 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=1300,
             actual_inner_h_px=1000,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=1,
             dpi=cfg.dpi,
         )
 
-        # Left/top doesn't need offset - grid snap already aligns
         assert offset_x == 0
-        assert offset_y == 0
+        assert offset_y == 50
 
     def test_offset_magnitude_formula(self):
-        """Test that offset magnitude equals (grid_size - actual_size)."""
+        """Even-page horizontal offset magnitude should equal horizontal slack."""
         cfg = Config()
-        # At right boundary
         inner_w_grid = 18
-        actual_inner_w_px = 1280  # Arbitrary actual size
+        actual_inner_w_px = 1280
 
         pl = Placement(
             photo_id=1,
             path="/test/photo.jpg",
             face_count=0,
-            outer=GridRect(38, 11, inner_w_grid, 14),  # x2=56 (right boundary)
+            outer=GridRect(20, 11, inner_w_grid, 14),
             inner=GridRect(38, 11, inner_w_grid, 14),
             face_rects_page=[],
             face_safe_rects_page=[],
@@ -271,8 +255,7 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=actual_inner_w_px,
             actual_inner_h_px=1050,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=2,
             dpi=cfg.dpi,
         )
 
@@ -283,6 +266,36 @@ class TestComputeRenderOffset:
 
         assert offset_x == expected_offset
         assert offset_x == 1350 - 1280  # 70
+        assert offset_y == 0
+
+    def test_odd_page_ignores_horizontal_slack(self):
+        """Odd pages should left-justify even when there is horizontal slack."""
+        cfg = Config()
+
+        pl = Placement(
+            photo_id=1,
+            path="/test/photo.jpg",
+            face_count=0,
+            outer=GridRect(20, 11, 18, 14),
+            inner=GridRect(20, 11, 18, 14),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=252,
+            occluded_area_est=0,
+            inner_w_px=1280,
+            inner_h_px=1050,
+        )
+
+        offset_x, offset_y = compute_render_offset(
+            pl,
+            actual_inner_w_px=1280,
+            actual_inner_h_px=1050,
+            page_number=1,
+            dpi=cfg.dpi,
+        )
+
+        assert offset_x == 0
+        assert offset_y == 0
 
     def test_exact_fit_no_offset(self):
         """When actual size equals grid size, offset should be zero."""
@@ -311,8 +324,7 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=actual_w_px,
             actual_inner_h_px=actual_h_px,
-            page_w_grid=cfg.page_w_grid,
-            page_h_grid=cfg.page_h_grid,
+            page_number=2,
             dpi=cfg.dpi,
         )
 

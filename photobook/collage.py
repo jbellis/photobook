@@ -2586,55 +2586,44 @@ def compute_render_offset(
     placement: Placement,
     actual_inner_w_px: float,
     actual_inner_h_px: float,
-    page_w_grid: int,
-    page_h_grid: int,
+    page_number: int,
     dpi: int,
 ) -> tuple[float, float]:
-    """Compute pixel offset to align photo edges at page boundaries.
+    """Compute pixel offset to justify a rendered photo within its grid box.
 
-    When a photo's grid-snapped bounding box is at the page boundary (right or bottom),
-    the actual photo may be smaller than the grid box due to ceiling rounding.
-    This function returns an offset to shift the photo so its actual edge aligns
-    with the page edge rather than leaving a gap.
+    The placed grid box is snapped to the layout grid, but the rendered photo may be
+    smaller due to render-time sizing. Odd-numbered pages keep that slack on the right
+    so the photo sits lower-left in its grid box. Even-numbered pages keep the slack on
+    the left so the photo sits lower-right. Vertical slack is always kept at the top so
+    the photo sits on the bottom edge of its grid box.
 
     Args:
         placement: The placement with outer/inner GridRects
         actual_inner_w_px: Actual photo width in pixels (before grid snapping)
         actual_inner_h_px: Actual photo height in pixels (before grid snapping)
-        page_w_grid: Page width in grid units
-        page_h_grid: Page height in grid units
+        page_number: One-based page number used to decide left/right justification
         dpi: Dots per inch for pixel conversion
 
     Returns:
         (offset_x_px, offset_y_px): Pixel offsets to add to the render position.
-        Positive values shift the photo right/down to align with page edges.
-        Offsets may be fractional when the actual image is not an integer number
-        of grid units.
+        Positive x shifts move the photo right within its box. Positive y shifts move
+        the photo down within its box.
     """
     from photobook.rect import grid_to_pixels
-
-    offset_x_px = 0
-    offset_y_px = 0
 
     # Grid-snapped inner dimensions in pixels
     grid_inner_w_px = grid_to_pixels(placement.inner.w, dpi)
     grid_inner_h_px = grid_to_pixels(placement.inner.h, dpi)
+    slack_x_px = grid_inner_w_px - actual_inner_w_px
+    slack_y_px = grid_inner_h_px - actual_inner_h_px
 
-    # If right edge of inner rect is at page boundary, shift photo right
-    # so its actual right edge aligns with the page right edge
-    if placement.inner.x2 == page_w_grid:
-        # The slack is the difference between grid size and actual size
-        offset_x_px = grid_inner_w_px - actual_inner_w_px
+    offset_x_px = 0 if page_number % 2 == 1 else slack_x_px
+    offset_y_px = slack_y_px
 
-    # If bottom edge of inner rect is at page boundary, shift photo down
-    # so its actual bottom edge aligns with the page bottom edge
-    if placement.inner.y2 == page_h_grid:
-        offset_y_px = grid_inner_h_px - actual_inner_h_px
-
-    return (offset_x_px, offset_y_px)
+    return offset_x_px, offset_y_px
 
 
-def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
+def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any, page_number: int) -> Any:
     from PIL import Image, ImageOps
 
     from photobook.rect import grid_to_pixels
@@ -2650,7 +2639,7 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
         ih_px = pl.inner_h_px if pl.inner_h_px > 0 else grid_to_pixels(pl.inner.h, cfg.dpi)
 
         edge_offset_x, edge_offset_y = compute_render_offset(
-            pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
+            pl, iw_px, ih_px, page_number, cfg.dpi
         )
 
         ix = grid_to_pixels(pl.inner.x, cfg.dpi) + edge_offset_x
@@ -2700,7 +2689,7 @@ def _composite_page_gpu(pg: PageLayout, cfg: Config, nj: Any, cp: Any) -> Any:
             iw_px = pl.inner_w_px if pl.inner_w_px > 0 else grid_to_pixels(pl.inner.w, cfg.dpi)
             ih_px = pl.inner_h_px if pl.inner_h_px > 0 else grid_to_pixels(pl.inner.h, cfg.dpi)
             edge_offset_x, edge_offset_y = compute_render_offset(
-                pl, iw_px, ih_px, cfg.page_w_grid, cfg.page_h_grid, cfg.dpi
+                pl, iw_px, ih_px, page_number, cfg.dpi
             )
             for fr in pl.face_safe_rects_page:
                 fx = grid_to_pixels(fr.x, cfg.dpi) + edge_offset_x
@@ -2748,7 +2737,7 @@ def render_pages_gpu(
 
     for idx, pg in enumerate(tqdm(pages, desc="Render: GPU", unit="page")):
         page_idx = start_index + idx
-        canvas = _composite_page_gpu(pg, cfg, nj, cp)
+        canvas = _composite_page_gpu(pg, cfg, nj, cp, page_idx + 1)
         page_np = cp.asnumpy(canvas)
 
         if out_jpg_dir is not None:
