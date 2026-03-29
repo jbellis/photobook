@@ -27,7 +27,8 @@ from photobook.photo import Photo
 
 SUPPORTED_EXTS = {".jpg", ".jpeg"}
 DEFAULT_THREADS = 20
-CACHE_VERSION = 1
+FACE_PAD_FRACTION = 0.10
+CACHE_VERSION = 2
 DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / f"bbox-v{CACHE_VERSION}"
 
 
@@ -132,7 +133,15 @@ def _detect_faces_worker(
         im = ImageOps.exif_transpose(im).convert("RGB")
         w_px, h_px = im.size
         assert w_px > 0 and h_px > 0
-        img_bgr = np.array(im)[:, :, ::-1]
+        img_rgb = np.array(im)
+        pad_x = max(1, int(round(w_px * FACE_PAD_FRACTION)))
+        pad_y = max(1, int(round(h_px * FACE_PAD_FRACTION)))
+        padded_rgb = np.pad(
+            img_rgb,
+            ((pad_y, pad_y), (pad_x, pad_x), (0, 0)),
+            mode="reflect",
+        )
+        img_bgr = padded_rgb[:, :, ::-1]
 
         faces = app.get(img_bgr)
         bbs: list[tuple[float, float, float, float]] = []
@@ -141,7 +150,17 @@ def _detect_faces_worker(
             if bb is None:
                 continue
             x1, y1, x2, y2 = map(float, bb)
-            bbs.append((min(w_px, x1), min(h_px, y1), min(w_px, x2), min(h_px, y2)))
+            x1 -= pad_x
+            x2 -= pad_x
+            y1 -= pad_y
+            y2 -= pad_y
+            x1 = min(float(w_px), max(0.0, x1))
+            y1 = min(float(h_px), max(0.0, y1))
+            x2 = min(float(w_px), max(0.0, x2))
+            y2 = min(float(h_px), max(0.0, y2))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            bbs.append((x1, y1, x2, y2))
         out.append((idx, w_px, h_px, bbs))
     return out
 
@@ -218,6 +237,7 @@ def detect_faces(
                     "path": str(Path(photo.path).resolve()),
                     "det_size": det_size_valid,
                     "det_thresh": det_thresh,
+                    "pad_fraction": FACE_PAD_FRACTION,
                 }
                 if progress is not None:
                     progress.update(1)
@@ -424,17 +444,33 @@ def _bbox_output_path(photo: Photo) -> Path:
     return out_dir / f"{digest}_{Path(photo.path).name}"
 
 
+def _detector_padding(w_px: int, h_px: int) -> tuple[int, int]:
+    pad_x = max(1, int(round(w_px * FACE_PAD_FRACTION)))
+    pad_y = max(1, int(round(h_px * FACE_PAD_FRACTION)))
+    return pad_x, pad_y
+
+
 def _build_overlay_bytes(photo: Photo) -> bytes:
-    from PIL import Image, ImageOps, ImageDraw, ImageFont
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
 
     with Image.open(photo.path) as raw:
         im = ImageOps.exif_transpose(raw).convert("RGB")
 
     w_px, h_px = im.size
-    scale = 2048.0 / max(w_px, h_px)
-    out_w = int(round(w_px * scale))
-    out_h = int(round(h_px * scale))
-    im = im.resize((out_w, out_h), Image.Resampling.LANCZOS)
+    pad_x, pad_y = _detector_padding(w_px, h_px)
+    padded_rgb = np.pad(
+        np.array(im),
+        ((pad_y, pad_y), (pad_x, pad_x), (0, 0)),
+        mode="reflect",
+    )
+    padded_im = Image.fromarray(padded_rgb, mode="RGB")
+
+    padded_w, padded_h = padded_im.size
+    scale = 2048.0 / max(padded_w, padded_h)
+    out_w = int(round(padded_w * scale))
+    out_h = int(round(padded_h * scale))
+    im = padded_im.resize((out_w, out_h), Image.Resampling.LANCZOS)
 
     draw = ImageDraw.Draw(im)
     line_width = max(1, round(scale))
@@ -445,10 +481,10 @@ def _build_overlay_bytes(photo: Photo) -> bytes:
         font = ImageFont.load_default()
 
     for idx, (x1, y1, x2, y2) in enumerate(photo.face_boxes_px, start=1):
-        sx1 = int(round(x1 * scale))
-        sy1 = int(round(y1 * scale))
-        sx2 = int(round(x2 * scale))
-        sy2 = int(round(y2 * scale))
+        sx1 = int(round((x1 + pad_x) * scale))
+        sy1 = int(round((y1 + pad_y) * scale))
+        sx2 = int(round((x2 + pad_x) * scale))
+        sy2 = int(round((y2 + pad_y) * scale))
         draw.rectangle([sx1, sy1, sx2, sy2], outline=(255, 0, 0), width=line_width)
 
         label = str(idx)
