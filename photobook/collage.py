@@ -2062,7 +2062,6 @@ def _solve_single_page_pool_fit_only(
     require_all: bool = False,
     force_selected_ids: Optional[set[int]] = None,
     required_photo_ids: Optional[set[int]] = None,
-    satisfy_photo_ids: Optional[set[int]] = None,
 ) -> Optional[_SinglePagePoolSolveResult]:
     if not photos:
         return _SinglePagePoolSolveResult(
@@ -2071,7 +2070,6 @@ def _solve_single_page_pool_fit_only(
     required_ids = set(required_photo_ids or set())
     if force_selected_ids:
         required_ids.update(force_selected_ids)
-    satisfy_ids = set(satisfy_photo_ids or set())
 
     try:
         native = _load_rust_solver_module()
@@ -2079,7 +2077,6 @@ def _solve_single_page_pool_fit_only(
             _rust_solver_config(cfg),
             [_rust_solver_photo_payload(photo, cfg) for photo in photos],
             sorted(required_ids),
-            sorted(satisfy_ids),
         )
     except Exception as exc:
         raise RuntimeError(f"Rust pool solver failed: {exc}") from exc
@@ -2195,16 +2192,18 @@ def plan_pages_for_photos(
                 if optional_idx < 0:
                     optional_idx = fully_covered_end + 1
 
-                required_end = fully_covered_end
                 lb_end = (
                     optional_idx + 1 if optional_idx >= 0 else fully_covered_end + 1
                 )
+                ordered_pool = [photo for chunk in day_chunks for photo in chunk]
+                required_pool = [photo for photo in ordered_pool if photo.id in lb_ids]
+                next_candidates = [photo for photo in ordered_pool if photo.id not in lb_ids]
                 _debug_pool_progress(
                     cfg,
                     (
                         f"page {page_no}: lower-bound spans chunks 1..{lb_end} "
-                        f"({len(lb_ids)} selected), required_chunks={required_end + 1}, "
-                        f"optional_chunk={optional_idx + 1}"
+                        f"({len(lb_ids)} selected), required={len(required_pool)}, "
+                        f"next_photo={(next_candidates[0].id if next_candidates else 'none')}"
                     ),
                 )
 
@@ -2237,16 +2236,16 @@ def plan_pages_for_photos(
                         selected_photo_ids=lb_selected_ids,
                     )
 
+                next_candidate_idx = 0
                 while True:
-                    optional_idx = required_end + 1
-                    required_pool = [photo for chunk in day_chunks[: required_end + 1] for photo in chunk]
-                    optional_pool: list[Photo] = []
-                    if optional_idx < len(day_chunks):
-                        optional_pool = day_chunks[optional_idx]
+                    next_photo = None
+                    if next_candidate_idx < len(next_candidates):
+                        next_photo = next_candidates[next_candidate_idx]
 
-                    solve_pool = required_pool + optional_pool
+                    solve_pool = required_pool.copy()
+                    if next_photo is not None:
+                        solve_pool.append(next_photo)
                     required_ids = {p.id for p in required_pool}
-                    optional_ids = {p.id for p in optional_pool}
                     solve_cfg = cfg
                     page_attempt += 1
                     solve_attempt = solve_idx
@@ -2254,9 +2253,8 @@ def plan_pages_for_photos(
                         cfg,
                         (
                             f"page {page_no} solve attempt #{page_attempt}: "
-                            f"required_chunks={required_end + 1} "
-                            f"optional_chunks={[optional_idx + 1] if optional_pool else []} "
-                            f"required={len(required_ids)} optional={len(optional_pool)} "
+                            f"required={len(required_ids)} "
+                            f"next_photo={(next_photo.id if next_photo is not None else 'none')} "
                             f"forced={len(forced) if forced is not None else 0} "
                             f"solver_time={solve_cfg.page_time:.3f} "
                             f"seed={seed + solve_attempt}"
@@ -2276,7 +2274,6 @@ def plan_pages_for_photos(
                         seed=seed + solve_attempt,
                         force_selected_ids=forced,
                         required_photo_ids=required_ids,
-                        satisfy_photo_ids=optional_ids,
                     )
                     solve_duration = time.perf_counter() - solve_start
                     solve_idx += 1
@@ -2286,10 +2283,8 @@ def plan_pages_for_photos(
                         "page_no": page_no,
                         "solve_attempt": solve_attempt,
                         "seed": seed + solve_attempt,
-                        "required_chunks": required_end + 1,
-                        "optional_chunks": [optional_idx + 1] if optional_pool else [],
                         "required_count": len(required_ids),
-                        "optional_count": len(optional_pool),
+                        "next_photo_id": next_photo.id if next_photo is not None else None,
                         "forced_count": len(forced) if forced is not None else 0,
                         "page_time": solve_cfg.page_time,
                         "duration_s": solve_duration,
@@ -2332,32 +2327,28 @@ def plan_pages_for_photos(
                             attempt=page_attempt,
                         )
 
-                    optional_placed = (
-                        not optional_pool
-                        or all(photo.id in selected_ids for photo in optional_pool)
-                    )
-                    if optional_pool and optional_placed:
+                    if next_photo is None:
+                        break
+
+                    if next_photo.id in selected_ids:
                         _debug_pool_progress(
                             cfg,
                             (
-                                f"page {page_no}: optional block {optional_idx + 1} "
-                                f"fully placed (size={len(optional_pool)}); "
+                                f"page {page_no}: next photo {next_photo.id} placed; "
                                 "expanding window"
                             ),
                         )
-                    elif optional_pool:
-                        placed = sum(1 for photo in optional_pool if photo.id in selected_ids)
-                        _debug_pool_progress(
-                            cfg,
-                            (
-                                f"page {page_no}: optional block {optional_idx + 1} "
-                                f"partially placed ({placed}/{len(optional_pool)}); "
-                                "carrying remaining to next page"
-                            ),
-                        )
-                    if optional_pool and optional_placed and (optional_idx + 1 < len(day_chunks)):
-                        required_end += 1
+                        required_pool.append(next_photo)
+                        next_candidate_idx += 1
                         continue
+
+                    _debug_pool_progress(
+                        cfg,
+                        (
+                            f"page {page_no}: next photo {next_photo.id} did not fit; "
+                            "carrying remaining to next page"
+                        ),
+                    )
                     break
 
                 if solved is None:
@@ -2373,7 +2364,7 @@ def plan_pages_for_photos(
                     cfg,
                     (
                         f"committed page {page_no}: selected={len(selected_ids)} "
-                        f"required_chunks={required_end + 1}"
+                        f"required={len(required_pool)}"
                     ),
                 )
                 pinned_remaining.difference_update(selected_ids)

@@ -247,7 +247,6 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
         require_all: bool = False,
         force_selected_ids: set[int] | None = None,
         required_photo_ids: set[int] | None = None,
-        satisfy_photo_ids: set[int] | None = None,
     ) -> collage._SinglePagePoolSolveResult:
         _ = (
             cfg_arg,
@@ -255,7 +254,6 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
             require_all,
             force_selected_ids,
             required_photo_ids,
-            satisfy_photo_ids,
         )
         return collage._SinglePagePoolSolveResult(
             page=make_lb_page(photos_arg),
@@ -288,6 +286,74 @@ def test_solve_single_page_pool_fit_only_has_no_optimize_flag():
 
     params = inspect.signature(collage._solve_single_page_pool_fit_only).parameters
     assert "optimize" not in params
+    assert "satisfy_photo_ids" not in params
+
+
+def test_plan_pages_for_photos_grows_rough_pool_one_photo_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import photobook.lower_bound as lower_bound
+
+    cfg = Config()
+    photos = [make_test_photo(i) for i in range(4)]
+    solve_calls: list[dict[str, Any]] = []
+
+    def fake_solve_pages_lower_bound(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        max_pages: int | None = None,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_index_offset: int = 0,
+    ) -> list[Any]:
+        _ = (cfg_arg, max_pages, on_committed_page, page_index_offset)
+        return [make_lb_page(photos_arg[:2])]
+
+    def fake_solve_single_page_pool(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+    ) -> collage._SinglePagePoolSolveResult:
+        _ = (cfg_arg, seed, require_all, force_selected_ids)
+        photo_ids = [photo.id for photo in photos_arg]
+        solve_calls.append(
+            {
+                "photo_ids": photo_ids,
+                "required_ids": set(required_photo_ids or set()),
+            }
+        )
+        if photo_ids == [0, 1, 2]:
+            selected_ids = {0, 1, 2}
+        elif photo_ids == [0, 1, 2, 3]:
+            selected_ids = {0, 1, 2}
+        elif photo_ids == [3]:
+            selected_ids = {3}
+        else:
+            raise AssertionError(f"unexpected rough solve pool: {photo_ids}")
+        selected = [photo for photo in photos_arg if photo.id in selected_ids]
+        return collage._SinglePagePoolSolveResult(
+            page=make_lb_page(selected),
+            selected_photo_ids=selected_ids,
+        )
+
+    monkeypatch.setattr(lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound)
+    monkeypatch.setattr(
+        collage, "_solve_single_page_pool_fit_only", fake_solve_single_page_pool
+    )
+
+    pages = plan_pages_for_photos(photos, cfg, seed=7)
+
+    assert len(pages) == 2
+    assert [placement.photo_id for placement in pages[0].placements] == [0, 1, 2]
+    assert [placement.photo_id for placement in pages[1].placements] == [3]
+    assert solve_calls[:2] == [
+        {"photo_ids": [0, 1, 2], "required_ids": {0, 1}},
+        {"photo_ids": [0, 1, 2, 3], "required_ids": {0, 1, 2}},
+    ]
 
 
 def test_solve_single_page_with_budget_uses_native_solver(

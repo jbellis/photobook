@@ -758,7 +758,6 @@ fn solve_pool_page(
     cfg: PyConfig,
     photos: Vec<PyPhoto>,
     required_ids: Vec<i32>,
-    _satisfy_ids: Vec<i32>,
 ) -> PyResult<PyObject> {
     let photos: Vec<PhotoData> = photos.into_iter().map(PhotoData::from).collect();
     let seeds = initial_pool_seeds(&photos, &cfg);
