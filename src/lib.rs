@@ -318,18 +318,24 @@ fn for_each_candidate_position<F: FnMut(i32, i32)>(
     for y in bounds.y0..=bounds.y1 {
         let row_start = max(0, y) as usize;
         let row_end = min(cfg.page_h_grid, y + photo.inner_h) as usize;
+        let row_count = row_end - row_start;
+        assert!(row_count > 0, "candidate span must overlap the page");
+        let mut last_blocking_row = row_start;
         let mut x = bounds.x0;
         while x <= bounds.x1 {
             let mask = row_mask(max(0, x), min(cfg.page_w_grid, x + photo.inner_w));
             debug_assert!(mask != 0, "candidate span must overlap the page");
 
             let mut jumped = false;
-            for row in row_start..row_end {
+            let start_offset = last_blocking_row - row_start;
+            for offset in 0..row_count {
+                let row = row_start + (start_offset + offset) % row_count;
                 let overlap = state.protected_rows[row] & mask;
                 if overlap == 0 {
                     continue;
                 }
                 let rightmost_overlap = 63_i32 - (overlap.leading_zeros() as i32);
+                last_blocking_row = row;
                 x = max(
                     x + 1,
                     rightmost_overlap + 1,
