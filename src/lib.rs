@@ -151,6 +151,7 @@ struct PoolBest {
 }
 
 const ROOT_SEED_CHUNK_SIZE: usize = 32;
+const PARALLEL_SPLIT_PLACEMENT_COUNT: usize = 2;
 
 fn live_rect(cfg: &PyConfig) -> Rect {
     Rect {
@@ -351,6 +352,10 @@ fn for_each_candidate_position<F: FnMut(i32, i32)>(
             }
         }
     }
+}
+
+fn is_upper_left_seed(photo: &PhotoData, x: i32, y: i32) -> bool {
+    x + photo.protected_bounds.x <= 2 && y + photo.protected_bounds.y <= 2
 }
 
 fn remove_index(remaining: &[usize], branch_idx: usize) -> Vec<usize> {
@@ -617,6 +622,56 @@ fn final_dfs(
         return;
     }
 
+    if node.state.placements.len() == PARALLEL_SPLIT_PLACEMENT_COUNT {
+        let mut children = Vec::new();
+        for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
+            let photo = &photos[*photo_idx];
+            let next_remaining = remove_index(&node.remaining, branch_idx);
+            for_each_candidate_position(photo, &node.state, cfg, |x, y| {
+                let inner = Rect {
+                    x,
+                    y,
+                    w: photo.inner_w,
+                    h: photo.inner_h,
+                };
+                let next_state = build_child_state(*photo_idx, photo, &node.state, inner, cfg);
+                if !insert_third_prefix(third_prefixes, &next_state, cfg) {
+                    return;
+                }
+                children.push(FinalNode {
+                    state: next_state,
+                    remaining: next_remaining.clone(),
+                });
+            });
+        }
+        let branch_best = children
+            .par_chunks(ROOT_SEED_CHUNK_SIZE)
+            .map(|chunk| {
+                let mut chunk_best = None;
+                for child in chunk {
+                    final_dfs(
+                        photos,
+                        cfg,
+                        child.clone(),
+                        deadline,
+                        best_score,
+                        third_prefixes,
+                        &mut chunk_best,
+                    );
+                }
+                chunk_best
+            })
+            .reduce(|| None, merge_final_best);
+        if let Some(best) = branch_best {
+            match local_best.as_ref() {
+                None => *local_best = Some(best),
+                Some(existing) if final_best_better(&best, existing) => *local_best = Some(best),
+                _ => {}
+            }
+        }
+        return;
+    }
+
     for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
         let photo = &photos[*photo_idx];
         let next_remaining = remove_index(&node.remaining, branch_idx);
@@ -676,6 +731,58 @@ fn pool_dfs(
         return;
     }
 
+    if node.state.placements.len() == PARALLEL_SPLIT_PLACEMENT_COUNT {
+        let mut children = Vec::new();
+        for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
+            let photo = &photos[*photo_idx];
+            let next_remaining = remove_index(&node.remaining, branch_idx);
+            for_each_candidate_position(photo, &node.state, cfg, |x, y| {
+                let inner = Rect {
+                    x,
+                    y,
+                    w: photo.inner_w,
+                    h: photo.inner_h,
+                };
+                let next_state = build_child_state(*photo_idx, photo, &node.state, inner, cfg);
+                if !insert_third_prefix(third_prefixes, &next_state, cfg) {
+                    return;
+                }
+                children.push(PoolNode {
+                    state: next_state,
+                    remaining: next_remaining.clone(),
+                });
+            });
+        }
+        let branch_best = children
+            .par_chunks(ROOT_SEED_CHUNK_SIZE)
+            .map(|chunk| {
+                let mut chunk_best = None;
+                for child in chunk {
+                    pool_dfs(
+                        photos,
+                        cfg,
+                        child.clone(),
+                        required_ids,
+                        deadline,
+                        best_count,
+                        third_prefixes,
+                        &mut chunk_best,
+                        cancel,
+                    );
+                }
+                chunk_best
+            })
+            .reduce(|| None, merge_pool_best);
+        if let Some(best) = branch_best {
+            match local_best.as_ref() {
+                None => *local_best = Some(best),
+                Some(existing) if pool_best_better(&best, existing) => *local_best = Some(best),
+                _ => {}
+            }
+        }
+        return;
+    }
+
     for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
         let photo = &photos[*photo_idx];
         let next_remaining = remove_index(&node.remaining, branch_idx);
@@ -718,6 +825,9 @@ fn initial_final_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<FinalNode> {
             let remaining = remove_index(&all_indices, photo_idx);
             let mut seeds = Vec::new();
             for_each_candidate_position(photo, &root, cfg, |x, y| {
+                if !is_upper_left_seed(photo, x, y) {
+                    return;
+                }
                 let inner = Rect {
                     x,
                     y,
@@ -745,6 +855,9 @@ fn initial_pool_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<PoolNode> {
             let remaining = remove_index(&all_indices, photo_idx);
             let mut seeds = Vec::new();
             for_each_candidate_position(photo, &root, cfg, |x, y| {
+                if !is_upper_left_seed(photo, x, y) {
+                    return;
+                }
                 let inner = Rect {
                     x,
                     y,
@@ -1007,5 +1120,38 @@ mod tests {
             h: 8,
         };
         assert_eq!(pair_contact(a, b), 6);
+    }
+
+    #[test]
+    fn initial_seeds_are_anchored_to_upper_left() {
+        let cfg = cfg();
+        let anchored = PhotoData {
+            photo_id: 2,
+            inner_w: 18,
+            inner_h: 14,
+            protected_bounds: Rect {
+                x: 4,
+                y: 3,
+                w: 12,
+                h: 9,
+            },
+            protected_row_masks: build_protected_row_data(
+                14,
+                &[Rect {
+                    x: 4,
+                    y: 3,
+                    w: 12,
+                    h: 9,
+                }],
+            ),
+        };
+        let protected = anchored.protected_bounds;
+        let seeds = initial_final_seeds(&[anchored], &cfg);
+        assert!(!seeds.is_empty());
+        for seed in seeds {
+            let placement = &seed.state.placements[0];
+            assert!(placement.x + protected.x <= cfg.page_margin_grid);
+            assert!(placement.y + protected.y <= cfg.page_margin_grid);
+        }
     }
 }
