@@ -1,5 +1,8 @@
 """Tests for rendering functions in photobook/collage.py."""
 
+import datetime as dt
+
+from photobook.photo import Photo
 from photobook.rect import GridRect, grid_to_pixels
 from photobook.collage import (
     Config,
@@ -33,6 +36,44 @@ class TestComputeRenderOffset:
             pl,
             actual_inner_w_px=1350,
             actual_inner_h_px=1050,
+            page_number=1,
+            dpi=cfg.dpi,
+        )
+
+        assert offset_x == 0
+        assert offset_y == 0
+
+    def test_grid_constrained_photo_has_no_render_slack(self):
+        """Regular constrained sizing should match the grid exactly."""
+        cfg = Config()
+        photo = Photo(
+            id=7,
+            path="/test/grid_exact.jpg",
+            capture_dt=dt.datetime(2024, 1, 1, 12, 0, 0),
+            day=dt.date(2024, 1, 1),
+            w_px=1001,
+            h_px=701,
+        )
+        photo.populate_sizes(cfg)
+
+        pl = Placement(
+            photo_id=photo.id,
+            path=photo.path,
+            face_count=photo.face_count,
+            outer=GridRect(0, 0, photo.outer_w_grid, photo.outer_h_grid),
+            inner=GridRect(0, 0, photo.inner_w_grid, photo.inner_h_grid),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=photo.inner_w_grid * photo.inner_h_grid,
+            occluded_area_est=0,
+            inner_w_px=photo.inner_w_px,
+            inner_h_px=photo.inner_h_px,
+        )
+
+        offset_x, offset_y = compute_render_offset(
+            pl,
+            actual_inner_w_px=photo.inner_w_px,
+            actual_inner_h_px=photo.inner_h_px,
             page_number=1,
             dpi=cfg.dpi,
         )

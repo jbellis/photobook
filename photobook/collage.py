@@ -199,7 +199,7 @@ class Config:
     # With a 0.25" grid, 1.0" adds 4 grid cells of off-page space on each edge.
     off_page_margin_in: float = 1.0
 
-    face_safe_in: float = 0.5
+    face_safe_in: float = 0.25
     bleed_in: float = 0.5
     overlap_max: float = 0.40
     scale: float = 1.0
@@ -1221,82 +1221,21 @@ def calculate_page_coverage(
 def create_hero_page(photo: Photo, cfg: Config) -> PageLayout:
     """Create a dedicated page for a hero photo, centered and maximally sized.
 
-    Attempts to crop to page aspect ratio (14:11) centered on faces if possible,
-    otherwise falls back to original aspect ratio centered on page.
+    Hero sizing now uses the same grid-constrained crop logic as normal placements.
     """
-    from photobook.rect import inches_to_grid_ceil
+    live_w_px = int(round(cfg.page_w_in * cfg.dpi))
+    live_h_px = int(round(cfg.page_h_in * cfg.dpi))
+    scale = min(live_w_px / float(photo.w_px), live_h_px / float(photo.h_px), 1.0)
+    nominal_w_px = max(1, int(round(photo.w_px * scale)))
+    nominal_h_px = max(1, int(round(photo.h_px * scale)))
 
-    page_aspect = cfg.page_w_in / cfg.page_h_in  # 14/11 ≈ 1.273
-    live_w_in = cfg.page_w_in
-    live_h_in = cfg.page_h_in
+    hero = replace(photo)
+    hero._apply_grid_constrained_size(cfg, nominal_w_px, nominal_h_px)
 
-    # Start with original photo dimensions in inches
-    orig_w_in = photo.w_px / cfg.dpi
-    orig_h_in = photo.h_px / cfg.dpi
-
-    # Default: no crop (use full image)
-    crop_x, crop_y, crop_w, crop_h = 0, 0, 0, 0
-    final_w_in, final_h_in = orig_w_in, orig_h_in
-
-    # Try to crop to page aspect ratio, centered on faces
-    if photo.face_boxes_px:
-        # Compute bounding box of all faces in original pixels
-        face_min_x = min(fb[0] for fb in photo.face_boxes_px)
-        face_min_y = min(fb[1] for fb in photo.face_boxes_px)
-        face_max_x = max(fb[2] for fb in photo.face_boxes_px)
-        face_max_y = max(fb[3] for fb in photo.face_boxes_px)
-        face_cx = (face_min_x + face_max_x) / 2
-        face_cy = (face_min_y + face_max_y) / 2
-        face_bbox_w = face_max_x - face_min_x
-        face_bbox_h = face_max_y - face_min_y
-
-        # Determine crop dimensions that match page aspect ratio
-        orig_aspect = photo.w_px / photo.h_px
-        if orig_aspect > page_aspect:
-            # Photo is wider than page aspect, crop width
-            target_crop_h = photo.h_px
-            target_crop_w = int(target_crop_h * page_aspect)
-        else:
-            # Photo is taller than page aspect, crop height
-            target_crop_w = photo.w_px
-            target_crop_h = int(target_crop_w / page_aspect)
-
-        # Check if face bounding box fits within the crop
-        # Add some padding around faces (20% of face bbox size)
-        face_pad_x = face_bbox_w * 0.2
-        face_pad_y = face_bbox_h * 0.2
-        required_w = face_bbox_w + 2 * face_pad_x
-        required_h = face_bbox_h + 2 * face_pad_y
-
-        if target_crop_w >= required_w and target_crop_h >= required_h:
-            # Faces fit within the crop, center crop on face center
-            crop_w = target_crop_w
-            crop_h = target_crop_h
-
-            # Center the crop on faces, then clamp to image bounds
-            crop_x = int(face_cx - crop_w / 2)
-            crop_y = int(face_cy - crop_h / 2)
-
-            # Clamp to image bounds
-            crop_x = max(0, min(crop_x, photo.w_px - crop_w))
-            crop_y = max(0, min(crop_y, photo.h_px - crop_h))
-
-            final_w_in = crop_w / cfg.dpi
-            final_h_in = crop_h / cfg.dpi
-        # else: faces don't fit in cropped area, use original dimensions
-
-    # Scale to fit within live area
-    scale = min(live_w_in / final_w_in, live_h_in / final_h_in, 1.0)
-    inner_w_in = final_w_in * scale
-    inner_h_in = final_h_in * scale
-
-    # Convert to pixels and grid
-    inner_w_px = int(round(inner_w_in * cfg.dpi))
-    inner_h_px = int(round(inner_h_in * cfg.dpi))
-    inner_w_grid = inches_to_grid_ceil(inner_w_in)
-    inner_h_grid = inches_to_grid_ceil(inner_h_in)
-    outer_w_grid = inner_w_grid
-    outer_h_grid = inner_h_grid
+    inner_w_grid = hero.inner_w_grid
+    inner_h_grid = hero.inner_h_grid
+    outer_w_grid = hero.outer_w_grid
+    outer_h_grid = hero.outer_h_grid
 
     # Center on page
     outer_x = (cfg.page_w_grid - outer_w_grid) // 2
@@ -1308,77 +1247,10 @@ def create_hero_page(photo: Photo, cfg: Config) -> PageLayout:
     inner = GridRect(inner_x, inner_y, inner_w_grid, inner_h_grid)
 
     # Compute face rects in page coordinates (accounting for crop and scale)
-    face_rects_page: list[GridRect] = []
-    face_safe_rects_page: list[GridRect] = []
-
-    if crop_w > 0:
-        # Cropped: faces need to be translated relative to crop origin, then scaled
-        for fb in photo.face_boxes_px:
-            # Face in crop coordinates
-            fx1 = fb[0] - crop_x
-            fy1 = fb[1] - crop_y
-            fx2 = fb[2] - crop_x
-            fy2 = fb[3] - crop_y
-
-            # Skip faces outside crop region
-            if fx2 < 0 or fy2 < 0 or fx1 > crop_w or fy1 > crop_h:
-                continue
-
-            # Clamp to crop bounds
-            fx1 = max(0, fx1)
-            fy1 = max(0, fy1)
-            fx2 = min(crop_w, fx2)
-            fy2 = min(crop_h, fy2)
-
-            # Scale to rendered size
-            s = inner_w_px / crop_w  # scale factor from crop to rendered
-            fx1_scaled = fx1 * s
-            fy1_scaled = fy1 * s
-            fw_scaled = (fx2 - fx1) * s
-            fh_scaled = (fy2 - fy1) * s
-
-            # Convert to inches then grid
-            fx_in = fx1_scaled / cfg.dpi
-            fy_in = fy1_scaled / cfg.dpi
-            fw_in = fw_scaled / cfg.dpi
-            fh_in = fh_scaled / cfg.dpi
-
-            if fw_in > 0.001 and fh_in > 0.001:
-                from photobook.rect import GRID_INCHES
-
-                gx = int(fx_in / GRID_INCHES) + inner_x
-                gy = int(fy_in / GRID_INCHES) + inner_y
-                gw = inches_to_grid_ceil(fw_in)
-                gh = inches_to_grid_ceil(fh_in)
-                if gw >= 1 and gh >= 1:
-                    fr = GridRect(gx, gy, gw, gh)
-                    face_rects_page.append(fr)
-                    face_safe_rects_page.append(fr.expanded(cfg.face_safe_grid))
-    else:
-        # No crop: use original face positions, scaled
-        s = inner_w_px / photo.w_px
-        for fb in photo.face_boxes_px:
-            fx1_scaled = fb[0] * s
-            fy1_scaled = fb[1] * s
-            fw_scaled = (fb[2] - fb[0]) * s
-            fh_scaled = (fb[3] - fb[1]) * s
-
-            fx_in = fx1_scaled / cfg.dpi
-            fy_in = fy1_scaled / cfg.dpi
-            fw_in = fw_scaled / cfg.dpi
-            fh_in = fh_scaled / cfg.dpi
-
-            if fw_in > 0.001 and fh_in > 0.001:
-                from photobook.rect import GRID_INCHES
-
-                gx = int(fx_in / GRID_INCHES) + inner_x
-                gy = int(fy_in / GRID_INCHES) + inner_y
-                gw = inches_to_grid_ceil(fw_in)
-                gh = inches_to_grid_ceil(fh_in)
-                if gw >= 1 and gh >= 1:
-                    fr = GridRect(gx, gy, gw, gh)
-                    face_rects_page.append(fr)
-                    face_safe_rects_page.append(fr.expanded(cfg.face_safe_grid))
+    face_rects_page = [
+        GridRect(inner_x + fr.x, inner_y + fr.y, fr.w, fr.h) for fr in hero.face_rects_grid
+    ]
+    face_safe_rects_page = [fr.expanded(cfg.face_safe_grid) for fr in face_rects_page]
 
     placement = Placement(
         photo_id=photo.id,
@@ -1390,12 +1262,12 @@ def create_hero_page(photo: Photo, cfg: Config) -> PageLayout:
         face_safe_rects_page=face_safe_rects_page,
         inner_area=inner.area,
         occluded_area_est=0,
-        inner_w_px=inner_w_px,
-        inner_h_px=inner_h_px,
-        crop_x=crop_x,
-        crop_y=crop_y,
-        crop_w=crop_w,
-        crop_h=crop_h,
+        inner_w_px=hero.inner_w_px,
+        inner_h_px=hero.inner_h_px,
+        crop_x=hero.crop_x,
+        crop_y=hero.crop_y,
+        crop_w=hero.crop_w,
+        crop_h=hero.crop_h,
     )
 
     return PageLayout(placements=[placement])
@@ -1537,11 +1409,11 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
         return photo
 
     scaled = replace(photo)
-    scaled.inner_w_px = max(1, int(round(photo.inner_w_px * scale_factor)))
-    scaled.inner_h_px = max(1, int(round(photo.inner_h_px * scale_factor)))
+    nominal_w_px = max(1, int(round(photo.inner_w_px * scale_factor)))
+    nominal_h_px = max(1, int(round(photo.inner_h_px * scale_factor)))
 
-    inner_w_in = scaled.inner_w_px / cfg.dpi
-    inner_h_in = scaled.inner_h_px / cfg.dpi
+    inner_w_in = nominal_w_px / cfg.dpi
+    inner_h_in = nominal_h_px / cfg.dpi
 
     # Keep within page-safe bounds (same as populate_sizes).
     max_inner_w = cfg.page_w_in + 2 * cfg.bleed_in
@@ -1558,12 +1430,10 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
     if scale_back < 1.0:
         inner_w_in *= scale_back
         inner_h_in *= scale_back
-        scaled.inner_w_px = int(round(inner_w_in * cfg.dpi))
-        scaled.inner_h_px = int(round(inner_h_in * cfg.dpi))
+        nominal_w_px = int(round(inner_w_in * cfg.dpi))
+        nominal_h_px = int(round(inner_h_in * cfg.dpi))
 
-    face_rects_in_temp = scaled._faces_for_inner_px(
-        scaled.inner_w_px, scaled.inner_h_px, cfg.dpi
-    )
+    face_rects_in_temp = scaled._faces_for_inner_px(nominal_w_px, nominal_h_px, cfg.dpi)
 
     # Keep faces within safety envelope after scaling.
     if face_rects_in_temp:
@@ -1582,32 +1452,20 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
             avail_h / span_h if span_h > 0 else 1.0,
         )
         if scale_face < 1.0:
-            scaled.inner_w_px = int(round(scaled.inner_w_px * scale_face))
-            scaled.inner_h_px = int(round(scaled.inner_h_px * scale_face))
-            face_rects_in_temp = scaled._faces_for_inner_px(
-                scaled.inner_w_px, scaled.inner_h_px, cfg.dpi
-            )
+            nominal_w_px = int(round(nominal_w_px * scale_face))
+            nominal_h_px = int(round(nominal_h_px * scale_face))
 
     target_scale = min(
-        scaled.inner_w_px / float(photo.inner_w_px),
-        scaled.inner_h_px / float(photo.inner_h_px),
+        nominal_w_px / float(photo.inner_w_px),
+        nominal_h_px / float(photo.inner_h_px),
     )
     if target_scale > 1.0:
         snapped_scale = _quantize_scale_to_grid_units(photo, cfg, target_scale)
         if snapped_scale < target_scale:
-            scaled.inner_w_px = max(1, int(round(photo.inner_w_px * snapped_scale)))
-            scaled.inner_h_px = int(round(photo.inner_h_px * snapped_scale))
-            if scaled.inner_h_px <= 0:
-                scaled.inner_h_px = 1
-            face_rects_in_temp = scaled._faces_for_inner_px(
-                scaled.inner_w_px, scaled.inner_h_px, cfg.dpi
-            )
+            nominal_w_px = max(1, int(round(photo.inner_w_px * snapped_scale)))
+            nominal_h_px = max(1, int(round(photo.inner_h_px * snapped_scale)))
 
-    scaled.inner_w_grid = inches_to_grid_ceil(scaled.inner_w_px / cfg.dpi)
-    scaled.inner_h_grid = inches_to_grid_ceil(scaled.inner_h_px / cfg.dpi)
-    scaled.outer_w_grid = scaled.inner_w_grid
-    scaled.outer_h_grid = scaled.inner_h_grid
-    scaled.face_rects_grid = scaled._faces_to_grid(face_rects_in_temp)
+    scaled._apply_grid_constrained_size(cfg, nominal_w_px, nominal_h_px)
 
     return scaled
 
@@ -3542,7 +3400,10 @@ def main(argv: list[str]) -> int:
         save_cache(cv_cache_path, cv_cache)
 
         for m in metas:
-            m.populate_sizes(cfg)
+            try:
+                m.populate_sizes(cfg)
+            except Exception as exc:
+                raise RuntimeError(f"populate_sizes failed for image: {m.path}") from exc
 
         # Keep processing order deterministic before grouping/hero extraction.
         metas = _sort_photos(metas)

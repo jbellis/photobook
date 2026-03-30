@@ -30,7 +30,7 @@ from photobook.photo import Photo
 SUPPORTED_EXTS = {".jpg", ".jpeg"}
 DEFAULT_THREADS = 20
 FACE_PAD_FRACTION = 0.10
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
 FLASH_TIMEOUT_SECONDS = 20
 DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / f"bbox-v{CACHE_VERSION}"
@@ -410,6 +410,16 @@ def _normalize_quadrant_label(value: Any) -> str:
     return label
 
 
+def _normalize_quadrant16_label(value: Any) -> str:
+    label = str(value).strip().upper()
+    match = re.fullmatch(r"R([1-4])C([1-4])", label)
+    if not match:
+        raise ValueError(
+            f"Invalid 4x4 quadrant label {value!r}; expected R1C1..R4C4"
+        )
+    return label
+
+
 def _normalize_missing_face_description(value: Any) -> str:
     description = str(value).strip()
     if not description:
@@ -462,12 +472,12 @@ def _score_from_classes(
     fn2 = sum(
         1
         for item in missing
-        if int(item["classification"]) == 2 and str(item.get("quadrant", "")).strip()
+        if int(item["classification"]) == 2 and _missing_face_has_localization(item)
     )
     fn3 = sum(
         1
         for item in missing
-        if int(item["classification"]) == 3 and str(item.get("quadrant", "")).strip()
+        if int(item["classification"]) == 3 and _missing_face_has_localization(item)
     )
     score = m2 + (2 * m3) - (2 * fn2) - (4 * fn3) - fp0
     return m2, m3, fn2, fn3, fp0, score
@@ -496,6 +506,35 @@ def quadrant_box(w_px: int, h_px: int, quadrant: str) -> tuple[float, float, flo
     if normalized == "Q3":
         return (mid_x, mid_y, float(w_px), float(h_px))
     return (0.0, mid_y, mid_x, float(h_px))
+
+
+def quadrant16_box(
+    w_px: int, h_px: int, quadrant: str
+) -> tuple[float, float, float, float]:
+    normalized = _normalize_quadrant16_label(quadrant)
+    row = int(normalized[1]) - 1
+    col = int(normalized[3]) - 1
+    cell_w = w_px / 4.0
+    cell_h = h_px / 4.0
+    x1 = col * cell_w
+    y1 = row * cell_h
+    return (x1, y1, x1 + cell_w, y1 + cell_h)
+
+
+def _missing_face_quadrants(item: dict[str, Any]) -> list[str]:
+    quadrants = item.get("quadrants")
+    if quadrants is None:
+        quadrant = str(item.get("quadrant", "")).strip()
+        if not quadrant:
+            return []
+        return [_normalize_quadrant_label(quadrant)]
+    if not isinstance(quadrants, list):
+        raise ValueError(f"Expected quadrants list, got {type(quadrants).__name__}")
+    return [_normalize_quadrant16_label(value) for value in quadrants]
+
+
+def _missing_face_has_localization(item: dict[str, Any]) -> bool:
+    return len(_missing_face_quadrants(item)) > 0
 
 
 def curate_face_boxes(
@@ -528,17 +567,17 @@ def curate_face_boxes(
     quadrants_to_add: set[str] = set()
     for item in missing_faces:
         if isinstance(item, dict):
-            quadrant = str(item.get("quadrant", "")).strip()
-            if not quadrant:
-                continue
             if int(item["classification"]) < min_face_score:
                 continue
-            quadrants_to_add.add(_normalize_quadrant_label(quadrant))
+            quadrants_to_add.update(_missing_face_quadrants(item))
             continue
         if int(item[1]) >= min_face_score:
             quadrants_to_add.add(_normalize_quadrant_label(item[0]))
     for quadrant in sorted(quadrants_to_add):
-        curated.append(quadrant_box(w_px, h_px, quadrant))
+        if re.fullmatch(r"R[1-4]C[1-4]", quadrant):
+            curated.append(quadrant16_box(w_px, h_px, quadrant))
+        else:
+            curated.append(quadrant_box(w_px, h_px, quadrant))
     return curated
 
 
@@ -691,29 +730,34 @@ def _build_overlay_bytes(
         font = ImageFont.load_default()
 
     if include_quadrants:
-        center_x = int(round((w_px / 2.0) * scale))
-        center_y = int(round((h_px / 2.0) * scale))
-        draw.line([(center_x, 0), (center_x, out_h)], fill=(0, 255, 255), width=line_width)
-        draw.line([(0, center_y), (out_w, center_y)], fill=(0, 255, 255), width=line_width)
+        grid_font_size = max(20, int(round(font_size * 0.55)))
+        try:
+            grid_font = ImageFont.truetype("DejaVuSans-Bold.ttf", size=grid_font_size)
+        except OSError:
+            grid_font = ImageFont.load_default()
 
-        quadrant_positions = {
-            "Q1": (center_x // 2, center_y // 2),
-            "Q2": ((center_x + out_w) // 2, center_y // 2),
-            "Q3": ((center_x + out_w) // 2, (center_y + out_h) // 2),
-            "Q4": (center_x // 2, (center_y + out_h) // 2),
-        }
-        for quadrant, (qx, qy) in quadrant_positions.items():
-            text_box = draw.textbbox((0, 0), quadrant, font=font)
-            text_w = text_box[2] - text_box[0]
-            text_h = text_box[3] - text_box[1]
-            label_x = max(0, min(out_w - text_w - 4, qx - (text_w // 2)))
-            label_y = max(0, min(out_h - text_h - 4, qy - (text_h // 2)))
-            draw.rectangle(
-                [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
-                fill=(255, 255, 255),
-                outline=(0, 0, 0),
-            )
-            draw.text((label_x, label_y), quadrant, fill=(0, 0, 0), font=font)
+        for step in range(1, 4):
+            x = int(round((w_px * step / 4.0) * scale))
+            y = int(round((h_px * step / 4.0) * scale))
+            draw.line([(x, 0), (x, out_h)], fill=(0, 255, 255), width=line_width)
+            draw.line([(0, y), (out_w, y)], fill=(0, 255, 255), width=line_width)
+
+        for row in range(4):
+            for col in range(4):
+                quadrant = f"R{row + 1}C{col + 1}"
+                qx = int(round(((col + 0.5) * w_px / 4.0) * scale))
+                qy = int(round(((row + 0.5) * h_px / 4.0) * scale))
+                text_box = draw.textbbox((0, 0), quadrant, font=grid_font)
+                text_w = text_box[2] - text_box[0]
+                text_h = text_box[3] - text_box[1]
+                label_x = max(0, min(out_w - text_w - 4, qx - (text_w // 2)))
+                label_y = max(0, min(out_h - text_h - 4, qy - (text_h // 2)))
+                draw.rectangle(
+                    [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
+                    fill=(255, 255, 255),
+                    outline=(0, 0, 0),
+                )
+                draw.text((label_x, label_y), quadrant, fill=(0, 0, 0), font=grid_font)
 
     if include_boxes:
         for idx, (x1, y1, x2, y2) in enumerate(photo.face_boxes_px, start=1):
@@ -783,15 +827,16 @@ def _build_quadrant_payload(missing_faces: list[dict[str, Any]]) -> str:
         for item in missing_faces
     )
     return (
-        "You are reviewing the same JPEG image again, now with quadrant guides overlaid.\n"
-        "Quadrant labels are: Q1 = upper-left, Q2 = upper-right, Q3 = lower-right, Q4 = lower-left.\n"
-        f"Map each of these {count} missing-face descriptions to exactly one quadrant: {descriptions}.\n"
-        'If a description should not be included after all, return an empty string for "quadrant".\n'
+        "You are reviewing the same JPEG image again, now with a 4x4 grid overlaid.\n"
+        "The 16 labeled cells are R1C1 through R4C4, where R1 is the top row and C1 is the left column.\n"
+        f"Map each of these {count} missing-face descriptions to one or more grid cells: {descriptions}.\n"
+        'If a description should not be included after all, return an empty list for "quadrants".\n'
+        "If a face spans multiple cells, include every matching cell.\n"
         "Return ONLY JSON in this shape and no markdown:\n"
         "{\n"
         '  "localized_missing_faces": [\n'
-        '    {"description": "woman in red hat near stroller", "quadrant": "Q3"},\n'
-        '    {"description": "man in far background", "quadrant": ""}\n'
+        '    {"description": "woman in red hat near stroller", "quadrants": ["R3C4", "R4C4"]},\n'
+        '    {"description": "man in far background", "quadrants": []}\n'
         "  ]\n"
         "}\n"
     )
@@ -800,7 +845,7 @@ def _build_quadrant_payload(missing_faces: list[dict[str, Any]]) -> str:
 def _parse_quadrant_response(
     text: str,
     missing_faces: list[dict[str, Any]],
-) -> dict[str, str]:
+) -> dict[str, list[str]]:
     payload = _extract_json(text)
     localized_raw = payload.get("localized_missing_faces", [])
     if not isinstance(localized_raw, list):
@@ -808,17 +853,22 @@ def _parse_quadrant_response(
             f"Expected localized_missing_faces list, got {type(localized_raw).__name__}"
         )
 
-    expected = {str(item["description"]): "" for item in missing_faces}
-    localized: dict[str, str] = {}
+    expected = {str(item["description"]): [] for item in missing_faces}
+    localized: dict[str, list[str]] = {}
     for item in localized_raw:
         if not isinstance(item, dict):
             raise ValueError(f"Invalid localized_missing_faces entry: {item!r}")
         description = _normalize_missing_face_description(item.get("description"))
         if description not in expected:
             raise ValueError(f"Unexpected missing face description {description!r}")
-        quadrant_value = str(item.get("quadrant", "")).strip()
-        quadrant = "" if not quadrant_value else _normalize_quadrant_label(quadrant_value)
-        localized[description] = quadrant
+        quadrants_value = item.get("quadrants", [])
+        if not isinstance(quadrants_value, list):
+            raise ValueError(
+                f"Expected quadrants list for {description!r}, got {type(quadrants_value).__name__}"
+            )
+        localized[description] = [
+            _normalize_quadrant16_label(value) for value in quadrants_value
+        ]
 
     if set(localized) != set(expected):
         missing_descriptions = sorted(set(expected) - set(localized))
@@ -996,7 +1046,8 @@ def _localize_missing_faces(
         updated = dict(item)
         description = str(item["description"])
         if description in localized:
-            updated["quadrant"] = localized[description]
+            updated["quadrants"] = localized[description]
+            updated["quadrant"] = ""
         out.append(updated)
     return out
 

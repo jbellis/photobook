@@ -36,8 +36,8 @@ def test_curate_face_boxes_filters_by_min_face_score() -> None:
         ],
         missing_faces=[
             {"description": "background", "classification": 1, "quadrant": ""},
-            {"description": "kid on right", "classification": 2, "quadrant": "Q2"},
-            {"description": "main face lower right", "classification": 3, "quadrant": "Q3"},
+            {"description": "kid on right", "classification": 2, "quadrants": ["R1C3", "R1C4"]},
+            {"description": "main face lower right", "classification": 3, "quadrants": ["R4C4"]},
         ],
         min_face_score=2,
     )
@@ -45,8 +45,9 @@ def test_curate_face_boxes_filters_by_min_face_score() -> None:
     assert curated == [
         (10.0, 10.0, 20.0, 20.0),
         (20.0, 20.0, 30.0, 30.0),
-        faces.quadrant_box(400, 200, "Q2"),
-        faces.quadrant_box(400, 200, "Q3"),
+        faces.quadrant16_box(400, 200, "R1C3"),
+        faces.quadrant16_box(400, 200, "R1C4"),
+        faces.quadrant16_box(400, 200, "R4C4"),
     ]
 
 
@@ -176,7 +177,11 @@ def test_apply_flash_curation_uses_min_face_score() -> None:
                 {"id": 2, "classification": 3},
             ],
             "missing_faces": [
-                {"description": "person bottom left", "classification": 2, "quadrant": "Q4"}
+                {
+                    "description": "person bottom left",
+                    "classification": 2,
+                    "quadrants": ["R4C1", "R4C2"],
+                }
             ],
         }
     }
@@ -192,7 +197,8 @@ def test_apply_flash_curation_uses_min_face_score() -> None:
     assert applied == 1
     assert photo.face_boxes_px == [
         (10.0, 10.0, 20.0, 20.0),
-        faces.quadrant_box(400, 200, "Q4"),
+        faces.quadrant16_box(400, 200, "R4C1"),
+        faces.quadrant16_box(400, 200, "R4C2"),
     ]
 
 
@@ -219,7 +225,7 @@ def test_call_gemini_flash_runs_localization_pass(
                 '{"detections":[{"id":1,"classification":2}],"missing_faces":[["kid on right",2],["tiny face in crowd",1]]}'
             ),
             FakeResponse(
-                '{"localized_missing_faces":[{"description":"kid on right","quadrant":"Q3"}]}'
+                '{"localized_missing_faces":[{"description":"kid on right","quadrants":["R2C3","R2C4"]}]}'
             ),
         ]
     )
@@ -251,7 +257,12 @@ def test_call_gemini_flash_runs_localization_pass(
     )
 
     assert localized == [
-        {"description": "kid on right", "classification": 2, "quadrant": "Q3"},
+        {
+            "description": "kid on right",
+            "classification": 2,
+            "quadrant": "",
+            "quadrants": ["R2C3", "R2C4"],
+        },
         {"description": "tiny face in crowd", "classification": 1, "quadrant": ""},
     ]
 
@@ -260,7 +271,11 @@ def test_score_from_classes_ignores_unlocalized_missing_faces() -> None:
     m2, m3, fn2, fn3, fp0, score = faces._score_from_classes(
         {1: 2, 2: 3},
         [
-            {"description": "localized secondary", "classification": 2, "quadrant": "Q2"},
+            {
+                "description": "localized secondary",
+                "classification": 2,
+                "quadrants": ["R1C2", "R2C2"],
+            },
             {"description": "never mind", "classification": 3, "quadrant": ""},
         ],
     )

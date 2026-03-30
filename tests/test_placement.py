@@ -35,8 +35,8 @@ class TestConfigGridProperties:
 
     def test_face_safe_grid(self):
         cfg = Config()
-        # 0.5" = 2 grid units
-        assert cfg.face_safe_grid == 2
+        # 0.25" = 1 grid unit
+        assert cfg.face_safe_grid == 1
 
     def test_off_page_margin_grid(self):
         cfg = Config()

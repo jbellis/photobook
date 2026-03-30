@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from tqdm import tqdm as _tqdm
 
-from photobook.rect import GridRect, Rect, grid_to_inches, inches_to_grid_ceil
+from photobook.rect import (
+    GridRect,
+    Rect,
+    grid_to_inches,
+    grid_to_pixels,
+    inches_to_grid_ceil,
+)
 
 
 _TQDM_ENABLED = True
@@ -209,11 +216,11 @@ class Photo:
         orig_short_px = float(min(self.w_px, self.h_px))
         s1 = min(1.0, target_short_px / orig_short_px) if orig_short_px > 0 else 1.0
 
-        self.inner_w_px = int(round(self.w_px * s1))
-        self.inner_h_px = int(round(self.h_px * s1))
+        nominal_w_px = int(round(self.w_px * s1))
+        nominal_h_px = int(round(self.h_px * s1))
 
-        inner_w_in_actual = self.inner_w_px / cfg.dpi
-        inner_h_in_actual = self.inner_h_px / cfg.dpi
+        inner_w_in_actual = nominal_w_px / cfg.dpi
+        inner_h_in_actual = nominal_h_px / cfg.dpi
 
         # We must fit within max_inner_w/h, BUT we also must ensure that when we
         # convert to grid units via ceiling, we don't exceed the page grid size.
@@ -232,11 +239,9 @@ class Photo:
         if s2 < 1.0:
             inner_w_in_actual *= s2
             inner_h_in_actual *= s2
-            self.inner_w_px = int(round(inner_w_in_actual * cfg.dpi))
-            self.inner_h_px = int(round(inner_h_in_actual * cfg.dpi))
-        face_rects_in_temp = self._faces_for_inner_px(
-            self.inner_w_px, self.inner_h_px, cfg.dpi
-        )
+            nominal_w_px = int(round(inner_w_in_actual * cfg.dpi))
+            nominal_h_px = int(round(inner_h_in_actual * cfg.dpi))
+        face_rects_in_temp = self._faces_for_inner_px(nominal_w_px, nominal_h_px, cfg.dpi)
 
         if face_rects_in_temp:
             min_x = min(fr.x for fr in face_rects_in_temp)
@@ -252,17 +257,38 @@ class Photo:
             s_face = min(1.0, avail_w / span_w, avail_h / span_h)
 
             if s_face < 1.0:
-                self.inner_w_px = int(round(self.inner_w_px * s_face))
-                self.inner_h_px = int(round(self.inner_h_px * s_face))
-                face_rects_in_temp = self._faces_for_inner_px(
-                    self.inner_w_px, self.inner_h_px, cfg.dpi
-                )
+                nominal_w_px = int(round(nominal_w_px * s_face))
+                nominal_h_px = int(round(nominal_h_px * s_face))
 
-        # Convert pixel dimensions to grid units using ceiling (bounding box)
-        self.inner_w_grid = inches_to_grid_ceil(self.inner_w_px / cfg.dpi)
-        self.inner_h_grid = inches_to_grid_ceil(self.inner_h_px / cfg.dpi)
+        self._apply_grid_constrained_size(cfg, nominal_w_px, nominal_h_px)
 
-        # Ensure the photo fits within the physical page area.
+    def _apply_grid_constrained_size(self, cfg: Any, nominal_w_px: int, nominal_h_px: int) -> None:
+        """Snap a nominal scaled size onto the optimizer grid via crop/expand."""
+        assert nominal_w_px > 0 and nominal_h_px > 0
+
+        primary = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=True)
+        chosen = primary
+        if primary is None:
+            chosen = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=False)
+        else:
+            secondary = self._grid_crop_candidate(
+                cfg, nominal_w_px, nominal_h_px, expand_long_axis=False
+            )
+            if primary["forced"] and secondary is not None and not secondary["forced"]:
+                chosen = secondary
+
+        if chosen is None or chosen["forced"]:
+            chosen = self._force_grid_crop_candidate(cfg, nominal_w_px, nominal_h_px)
+
+        self.inner_w_grid = chosen["target_w_grid"]
+        self.inner_h_grid = chosen["target_h_grid"]
+        self.inner_w_px = chosen["target_w_px"]
+        self.inner_h_px = chosen["target_h_px"]
+        self.crop_x = chosen["crop_x"]
+        self.crop_y = chosen["crop_y"]
+        self.crop_w = chosen["crop_w"]
+        self.crop_h = chosen["crop_h"]
+
         assert (
             self.inner_w_grid <= cfg.page_w_grid
             and self.inner_h_grid <= cfg.page_h_grid
@@ -270,12 +296,265 @@ class Photo:
             f"Photo {self.path} ({self.inner_w_grid}x{self.inner_h_grid}) exceeds page ({cfg.page_w_grid}x{cfg.page_h_grid})"
         )
 
-        # Layout geometry has no planning border: outer == inner.
         self.outer_w_grid = self.inner_w_grid
         self.outer_h_grid = self.inner_h_grid
 
-        # Convert face rects to grid units using ceiling for safety
+        face_rects_in_temp = self._faces_for_crop(
+            self.crop_x,
+            self.crop_y,
+            self.crop_w,
+            self.crop_h,
+            self.inner_w_px,
+            self.inner_h_px,
+            cfg.dpi,
+        )
         self.face_rects_grid = self._faces_to_grid(face_rects_in_temp)
+
+    def _grid_crop_candidate(
+        self,
+        cfg: Any,
+        nominal_w_px: int,
+        nominal_h_px: int,
+        *,
+        expand_long_axis: bool,
+    ) -> Optional[dict[str, Any]]:
+        grid_px = grid_to_pixels(1, cfg.dpi)
+        assert grid_px > 0
+
+        wide = nominal_w_px >= nominal_h_px
+        ceil_w = math.ceil(nominal_w_px / grid_px)
+        ceil_h = math.ceil(nominal_h_px / grid_px)
+        floor_w = max(1, math.floor(nominal_w_px / grid_px))
+        floor_h = max(1, math.floor(nominal_h_px / grid_px))
+
+        if wide:
+            target_w_grid = ceil_w if expand_long_axis else floor_w
+            target_h_grid = floor_h if expand_long_axis else ceil_h
+        else:
+            target_w_grid = floor_w if expand_long_axis else ceil_w
+            target_h_grid = ceil_h if expand_long_axis else floor_h
+
+        target_w_px = grid_to_pixels(target_w_grid, cfg.dpi)
+        target_h_px = grid_to_pixels(target_h_grid, cfg.dpi)
+        assert target_w_px > 0 and target_h_px > 0
+
+        source_aspect = self.w_px / float(self.h_px)
+        target_aspect = target_w_px / float(target_h_px)
+
+        crop_x = 0
+        crop_y = 0
+        crop_w = 0
+        crop_h = 0
+        forced = False
+
+        if abs(target_aspect - source_aspect) <= 1e-9:
+            return {
+                "target_w_grid": target_w_grid,
+                "target_h_grid": target_h_grid,
+                "target_w_px": target_w_px,
+                "target_h_px": target_h_px,
+                "crop_x": 0,
+                "crop_y": 0,
+                "crop_w": 0,
+                "crop_h": 0,
+                "forced": False,
+                "crop_axis": None,
+            }
+
+        if target_aspect > source_aspect:
+            crop_axis = "y"
+            crop_w = self.w_px
+            crop_h = int(self.w_px * target_h_px / float(target_w_px))
+            assert crop_h > 0
+            if crop_h > self.h_px:
+                return None
+            crop_offsets = self._choose_crop_offsets_for_axis(
+                cfg,
+                axis="y",
+                total_crop=self.h_px - crop_h,
+                target_w_px=target_w_px,
+                target_h_px=target_h_px,
+            )
+            if crop_offsets is None:
+                return {
+                    "target_w_grid": target_w_grid,
+                    "target_h_grid": target_h_grid,
+                    "target_w_px": target_w_px,
+                    "target_h_px": target_h_px,
+                    "crop_x": 0,
+                    "crop_y": 0,
+                    "crop_w": crop_w,
+                    "crop_h": crop_h,
+                    "forced": True,
+                    "crop_axis": crop_axis,
+                }
+            crop_y = crop_offsets[0]
+        else:
+            crop_axis = "x"
+            crop_h = self.h_px
+            crop_w = int(self.h_px * target_w_px / float(target_h_px))
+            assert crop_w > 0
+            if crop_w > self.w_px:
+                return None
+            crop_offsets = self._choose_crop_offsets_for_axis(
+                cfg,
+                axis="x",
+                total_crop=self.w_px - crop_w,
+                target_w_px=target_w_px,
+                target_h_px=target_h_px,
+            )
+            if crop_offsets is None:
+                return {
+                    "target_w_grid": target_w_grid,
+                    "target_h_grid": target_h_grid,
+                    "target_w_px": target_w_px,
+                    "target_h_px": target_h_px,
+                    "crop_x": 0,
+                    "crop_y": 0,
+                    "crop_w": crop_w,
+                    "crop_h": crop_h,
+                    "forced": True,
+                    "crop_axis": crop_axis,
+                }
+            crop_x = crop_offsets[0]
+
+        return {
+            "target_w_grid": target_w_grid,
+            "target_h_grid": target_h_grid,
+            "target_w_px": target_w_px,
+            "target_h_px": target_h_px,
+            "crop_x": crop_x,
+            "crop_y": crop_y,
+            "crop_w": crop_w,
+            "crop_h": crop_h,
+            "forced": forced,
+            "crop_axis": crop_axis,
+        }
+
+    def _force_grid_crop_candidate(self, cfg: Any, nominal_w_px: int, nominal_h_px: int) -> dict[str, Any]:
+        primary = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=True)
+        secondary = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=False)
+        candidates = [candidate for candidate in (primary, secondary) if candidate is not None]
+        assert candidates
+
+        best_candidate = candidates[0]
+        best_edge = self._best_forced_crop_edge(candidates[0]["crop_axis"])
+        best_distance = best_edge[1]
+        for candidate in candidates[1:]:
+            edge, distance = self._best_forced_crop_edge(candidate["crop_axis"])
+            if distance > best_distance:
+                best_candidate = candidate
+                best_edge = (edge, distance)
+                best_distance = distance
+
+        edge_name = best_edge[0]
+        crop_x = 0
+        crop_y = 0
+        crop_w = best_candidate["crop_w"]
+        crop_h = best_candidate["crop_h"]
+        if best_candidate["crop_axis"] == "x":
+            assert crop_w > 0
+            total_crop = self.w_px - crop_w
+            if edge_name == "right":
+                crop_x = 0
+            else:
+                crop_x = total_crop
+        elif best_candidate["crop_axis"] == "y":
+            assert crop_h > 0
+            total_crop = self.h_px - crop_h
+            if edge_name == "bottom":
+                crop_y = 0
+            else:
+                crop_y = total_crop
+        else:
+            crop_w = 0
+            crop_h = 0
+
+        return {
+            **best_candidate,
+            "crop_x": crop_x,
+            "crop_y": crop_y,
+            "crop_w": crop_w,
+            "crop_h": crop_h,
+            "forced": True,
+        }
+
+    def _choose_crop_offsets_for_axis(
+        self,
+        cfg: Any,
+        *,
+        axis: str,
+        total_crop: int,
+        target_w_px: int,
+        target_h_px: int,
+    ) -> Optional[tuple[int, int]]:
+        if total_crop <= 0:
+            return (0, 0)
+
+        safe_pad_px = cfg.face_safe_in * cfg.dpi
+        cap_a, cap_b = self._crop_capacities(axis, safe_pad_px, target_w_px, target_h_px)
+        lower_a = max(0, total_crop - cap_b)
+        upper_a = min(cap_a, total_crop)
+        if lower_a > upper_a:
+            return None
+
+        ideal_a = total_crop // 2
+        crop_a = min(max(ideal_a, lower_a), upper_a)
+        crop_b = total_crop - crop_a
+        return crop_a, crop_b
+
+    def _crop_capacities(
+        self,
+        axis: str,
+        safe_pad_px: float,
+        target_w_px: int,
+        target_h_px: int,
+    ) -> tuple[int, int]:
+        if not self.face_boxes_px:
+            span = self.h_px if axis == "y" else self.w_px
+            return span, span
+
+        if axis == "y":
+            scale = target_w_px / float(self.w_px)
+            safe_pad_source = safe_pad_px / scale
+            first_cap = min((y1 - safe_pad_source) for _x1, y1, _x2, _y2 in self.face_boxes_px)
+            second_cap = min(
+                (self.h_px - (y2 + safe_pad_source))
+                for _x1, _y1, _x2, y2 in self.face_boxes_px
+            )
+        else:
+            scale = target_h_px / float(self.h_px)
+            safe_pad_source = safe_pad_px / scale
+            first_cap = min((x1 - safe_pad_source) for x1, _y1, _x2, _y2 in self.face_boxes_px)
+            second_cap = min(
+                (self.w_px - (x2 + safe_pad_source))
+                for _x1, _y1, x2, _y2 in self.face_boxes_px
+            )
+
+        return max(0, math.floor(first_cap)), max(0, math.floor(second_cap))
+
+    def _best_forced_crop_edge(self, crop_axis: Optional[str]) -> tuple[str, float]:
+        if crop_axis == "x":
+            edges = (
+                ("left", min(((x1 + x2) / 2.0) for x1, _y1, x2, _y2 in self.face_boxes_px)),
+                (
+                    "right",
+                    min((self.w_px - ((x1 + x2) / 2.0)) for x1, _y1, x2, _y2 in self.face_boxes_px),
+                ),
+            )
+        elif crop_axis == "y":
+            edges = (
+                ("top", min(((y1 + y2) / 2.0) for _x1, y1, _x2, y2 in self.face_boxes_px)),
+                (
+                    "bottom",
+                    min((self.h_px - ((y1 + y2) / 2.0)) for _x1, y1, _x2, y2 in self.face_boxes_px),
+                ),
+            )
+        else:
+            return "left", float("inf")
+
+        edge_order = {"left": 0, "top": 1, "right": 2, "bottom": 3}
+        return max(edges, key=lambda item: (item[1], -edge_order[item[0]]))
 
     def _faces_for_inner_px(self, iw_px: int, ih_px: int, dpi: int) -> list[Rect]:
         """Compute face rects in inches for the given inner pixel dimensions."""
@@ -290,6 +569,40 @@ class Photo:
             if fw > 0.001 and fh > 0.001:
                 out.append(Rect(fx, fy, fw, fh))
         return out
+
+    def _faces_for_crop(
+        self,
+        crop_x: int,
+        crop_y: int,
+        crop_w: int,
+        crop_h: int,
+        iw_px: int,
+        ih_px: int,
+        dpi: int,
+    ) -> list[Rect]:
+        """Compute face rects for a cropped render target."""
+        out: list[Rect] = []
+        if crop_w > 0 and crop_h > 0:
+            scale_x = iw_px / float(crop_w)
+            scale_y = ih_px / float(crop_h)
+            for x1, y1, x2, y2 in self.face_boxes_px:
+                fx1 = max(0.0, x1 - crop_x)
+                fy1 = max(0.0, y1 - crop_y)
+                fx2 = min(float(crop_w), x2 - crop_x)
+                fy2 = min(float(crop_h), y2 - crop_y)
+                if fx2 <= fx1 or fy2 <= fy1:
+                    continue
+                out.append(
+                    Rect(
+                        (fx1 * scale_x) / dpi,
+                        (fy1 * scale_y) / dpi,
+                        ((fx2 - fx1) * scale_x) / dpi,
+                        ((fy2 - fy1) * scale_y) / dpi,
+                    )
+                )
+            return out
+
+        return self._faces_for_inner_px(iw_px, ih_px, dpi)
 
     def _faces_to_grid(self, face_rects_in: list[Rect]) -> list[GridRect]:
         """Convert face rects from inches to grid units using ceiling."""

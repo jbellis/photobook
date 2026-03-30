@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 
 from photobook.photo import Photo
-from photobook.rect import GridRect, grid_to_inches
+from photobook.rect import GridRect, grid_to_inches, grid_to_pixels
 
 
 from photobook.rect import inches_to_grid
@@ -268,10 +268,10 @@ class TestEdgeCases:
         cfg = MockConfig()
         photo.populate_sizes(cfg)
 
-        # Should maintain aspect ratio approximately
-        aspect_original = 10000 / 500
-        aspect_result = photo.inner_w_px / photo.inner_h_px
-        assert abs(aspect_original - aspect_result) < 0.1
+        assert photo.inner_w_grid <= cfg.page_w_grid
+        assert photo.inner_h_grid >= 1
+        assert photo.inner_w_px == grid_to_pixels(photo.inner_w_grid, cfg.dpi)
+        assert photo.inner_h_px == grid_to_pixels(photo.inner_h_grid, cfg.dpi)
 
     def test_extreme_portrait_aspect_ratio(self):
         """Very tall photos should be handled correctly."""
@@ -279,10 +279,10 @@ class TestEdgeCases:
         cfg = MockConfig()
         photo.populate_sizes(cfg)
 
-        # Should maintain aspect ratio approximately
-        aspect_original = 500 / 10000
-        aspect_result = photo.inner_w_px / photo.inner_h_px
-        assert abs(aspect_original - aspect_result) < 0.01
+        assert photo.inner_h_grid <= cfg.page_h_grid
+        assert photo.inner_w_grid >= 1
+        assert photo.inner_w_px == grid_to_pixels(photo.inner_w_grid, cfg.dpi)
+        assert photo.inner_h_px == grid_to_pixels(photo.inner_h_grid, cfg.dpi)
 
     def test_square_photo(self):
         """Square photos should remain square."""
@@ -337,3 +337,74 @@ class TestPixelDimensionsPreserved:
 
         assert grid_w_in >= px_w_in - 0.001
         assert grid_h_in >= px_h_in - 0.001
+
+
+class TestGridConstrainedCropping:
+    """Tests for exact-fit crop selection against the optimizer grid."""
+
+    def test_populate_sizes_matches_render_pixels_to_grid(self):
+        photo = make_photo(w_px=1001, h_px=701)
+        cfg = MockConfig()
+
+        photo.populate_sizes(cfg)
+
+        assert photo.inner_w_px == grid_to_pixels(photo.inner_w_grid, cfg.dpi)
+        assert photo.inner_h_px == grid_to_pixels(photo.inner_h_grid, cfg.dpi)
+        assert photo.crop_h > 0
+
+    def test_prefers_short_axis_crop_away_from_blocked_edge(self):
+        photo = make_photo(
+            w_px=1000,
+            h_px=700,
+            face_boxes_px=[(420, 80, 520, 180)],
+        )
+        cfg = MockConfig()
+
+        photo._apply_grid_constrained_size(cfg, 1000, 700)
+
+        assert photo.crop_w == 1000
+        assert photo.crop_h == 642
+        assert photo.crop_y == 0
+        assert photo.inner_w_px == grid_to_pixels(photo.inner_w_grid, cfg.dpi)
+        assert photo.inner_h_px == grid_to_pixels(photo.inner_h_grid, cfg.dpi)
+
+    def test_switches_to_long_axis_crop_when_both_short_edges_are_blocked(self):
+        photo = make_photo(
+            w_px=1000,
+            h_px=700,
+            face_boxes_px=[
+                (420, 80, 520, 180),
+                (420, 520, 520, 620),
+            ],
+        )
+        cfg = MockConfig()
+
+        photo._apply_grid_constrained_size(cfg, 1000, 700)
+
+        assert photo.crop_h == 700
+        assert photo.crop_w == 910
+        assert photo.crop_x > 0
+        assert photo.crop_x + photo.crop_w < photo.w_px
+        assert photo.inner_w_px == grid_to_pixels(photo.inner_w_grid, cfg.dpi)
+        assert photo.inner_h_px == grid_to_pixels(photo.inner_h_grid, cfg.dpi)
+
+    def test_force_clips_edge_with_farthest_blocking_face_center(self):
+        photo = make_photo(
+            w_px=1000,
+            h_px=700,
+            face_boxes_px=[
+                (300, 20, 400, 120),
+                (300, 560, 400, 660),
+                (100, 250, 200, 350),
+                (780, 250, 880, 350),
+            ],
+        )
+        cfg = MockConfig()
+
+        photo._apply_grid_constrained_size(cfg, 1000, 700)
+
+        assert photo.crop_h == 700
+        assert photo.crop_w == 910
+        assert photo.crop_x == 0
+        assert photo.inner_w_px == grid_to_pixels(photo.inner_w_grid, cfg.dpi)
+        assert photo.inner_h_px == grid_to_pixels(photo.inner_h_grid, cfg.dpi)
