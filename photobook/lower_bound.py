@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Fast lower-bound page planner with row-aware horizontal overlap.
-
-The goal of this module is speed-first layout with strict validity against
-existing placement constraints. It is used for baseline-estimation and for the new
-`--lower-bound` CLI mode which intentionally skips CP-SAT solving.
-"""
+"""Fast lower-bound page planner with a Rust no-overlap rectangle packer."""
 
 from __future__ import annotations
 
-from collections import Counter
+import importlib.util
+import sys
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
+
+from photobook.rect import GridRect
+
+
+LIB_BASENAME = "libphotobook_lower_bound"
 
 
 @dataclass
@@ -29,311 +32,112 @@ def _estimate_score(placements: list[Any]) -> int:
 def _placement_valid_lower_bound(
     photo: Any, page_state: Any, x: int, y: int, return_reason: bool = False
 ) -> Any | tuple[None, str]:
-    from photobook.collage import _placement_valid
+    from photobook.collage import Placement
 
-    return _placement_valid(
-        photo,
-        page_state,
-        x,
-        y,
-        return_reason=return_reason,
-        relax_faceless_overlap=True,
+    live = page_state.live_rect()
+    outer = GridRect(x, y, photo.outer_w_grid, photo.outer_h_grid)
+    inner = GridRect(x, y, photo.inner_w_grid, photo.inner_h_grid)
+
+    def fail(message: str):
+        return (None, message) if return_reason else None
+
+    if not outer.contained_in(live):
+        return fail(f"Outer {outer} is outside live area {live}")
+
+    for placed in page_state.placements:
+        if outer.intersects(placed.outer):
+            return fail(f"Outer {outer} overlaps existing placement outer {placed.outer}")
+
+    face_rects_page = [
+        GridRect(inner.x + fr.x, inner.y + fr.y, fr.w, fr.h)
+        for fr in photo.face_rects_grid
+    ]
+    face_safe_rects_page = [
+        fr.expanded(page_state.cfg.face_safe_grid) for fr in face_rects_page
+    ]
+
+    return Placement(
+        photo_id=photo.id,
+        path=photo.path,
+        face_count=photo.face_count,
+        outer=outer,
+        inner=inner,
+        face_rects_page=face_rects_page,
+        face_safe_rects_page=face_safe_rects_page,
+        inner_area=inner.area,
+        occluded_area_est=0,
+        inner_w_px=photo.inner_w_px,
+        inner_h_px=photo.inner_h_px,
     )
 
 
-def _first_photo_failure_debug(photo: Any, page_state: Any, cfg: Any) -> str:
-    """Gather exhaustive diagnostics when the first photo cannot be placed."""
-    live = page_state.live_rect()
-    candidate = page_state.candidate_rect()
+def _rust_extension_paths() -> tuple[Path, Path]:
+    package_root = Path(__file__).resolve().parent
+    crate_root = package_root / "rust_lower_bound"
+    manifest = crate_root / "Cargo.toml"
+    if sys.platform.startswith("win"):
+        filename = f"{LIB_BASENAME}.dll"
+    elif sys.platform == "darwin":
+        filename = f"{LIB_BASENAME}.dylib"
+    else:
+        filename = f"{LIB_BASENAME}.so"
+    lib_path = crate_root / "target" / "release" / filename
+    return lib_path, manifest
 
-    x_min = candidate.x
-    x_max = candidate.x2 - photo.outer_w_grid
-    y_min = candidate.y
-    y_max = candidate.y2 - photo.outer_h_grid
 
-    header = [
-        "lower-bound first-photo placement diagnostics",
-        f"photo_id={photo.id}",
-        f"path={photo.path}",
-        f"capture_dt={photo.capture_dt.isoformat()} day={photo.day}",
-        f"face_count={photo.face_count}",
-        (
-            "outer_grid="
-            f"{photo.outer_w_grid}x{photo.outer_h_grid} "
-            f"inner_grid={photo.inner_w_grid}x{photo.inner_h_grid}"
-        ),
-        f"pixel_size={photo.w_px}x{photo.h_px}",
-        (
-            "cfg="
-            f"page={cfg.page_w_grid}x{cfg.page_h_grid} "
-            f"live={live} candidate={candidate} "
-            f"overlap_max={cfg.overlap_max:.3f} "
-            f"face_safe_grid={cfg.face_safe_grid} "
-            f"page_margin_grid={cfg.page_margin_grid}"
-        ),
-        f"search_ranges=x[{x_min},{x_max}] y[{y_min},{y_max}]",
-    ]
-
-    if x_min > x_max or y_min > y_max:
-        header.append("candidate range is empty for this photo size")
-        return "\n".join(header)
-
-    reason_counts: Counter[str] = Counter()
-    reason_examples: dict[str, tuple[int, int]] = {}
-    valid_examples: list[tuple[int, int]] = []
-    valid_count = 0
-    checked = 0
-
-    for y in range(y_min, y_max + 1):
-        for x in range(x_min, x_max + 1):
-            checked += 1
-            result = _placement_valid_lower_bound(
-                photo,
-                page_state,
-                x,
-                y,
-                return_reason=True,
-            )
-            if isinstance(result, tuple):
-                _, reason = result
-                reason_counts[reason] += 1
-                if reason not in reason_examples:
-                    reason_examples[reason] = (x, y)
-            else:
-                valid_count += 1
-                if len(valid_examples) < 10:
-                    valid_examples.append((x, y))
-
-    header.append(f"positions_checked={checked} valid_positions={valid_count}")
-    if valid_examples:
-        header.append(
-            "found valid placements but heuristic did not place first photo; "
-            f"sample_valid_positions={valid_examples}"
+@lru_cache(maxsize=1)
+def _pack_no_overlap_rust() -> Any:
+    lib_path, manifest = _rust_extension_paths()
+    if not lib_path.exists():
+        raise RuntimeError(
+            f"Rust lower-bound extension not built at {lib_path}.\n"
+            f"Build it once with: cargo build --manifest-path {manifest} --release"
         )
-        return "\n".join(header)
 
-    header.append("no valid placements found; top failure reasons:")
-    for reason, count in reason_counts.most_common(10):
-        ex_x, ex_y = reason_examples[reason]
-        header.append(f"- {count}x at ({ex_x},{ex_y}): {reason}")
-    return "\n".join(header)
-
-
-def _try_place_with_previous(
-    photo: Any, prev: Any, page_state: Any, row_y: int
-) -> Any:
-    """Place a photo with h-overlap guided by a previous photo.
-
-    Returns the first/ best placement candidate that satisfies constraints,
-    preferring the one with maximum overlap against the previous photo's inner area.
-    """
-    live = page_state.live_rect()
-    prev_inner = prev.inner
-    best_candidate = None
-    best_score = (-1, -1)
-
-    candidate_ys: list[int] = []
-    seen_ys: set[int] = set()
-    for base_y in (row_y, prev.outer.y):
-        for dy in range(-1, 2):
-            cand_y = base_y + dy
-            if cand_y in seen_ys:
-                continue
-            seen_ys.add(cand_y)
-            candidate_ys.append(cand_y)
-
-    x_min = prev.outer.x2 - photo.outer_w_grid
-    x_max = prev.outer.x2
-
-    if x_min < live.x:
-        x_min = live.x
-    if x_max > live.x2 - photo.outer_w_grid:
-        x_max = live.x2 - photo.outer_w_grid
-    if x_min > x_max:
-        return None
-
-    for x in range(x_max, x_min - 1, -1):
-
-        for y in candidate_ys:
-            if y < live.y or y + photo.outer_h_grid > live.y2:
-                continue
-            candidate = _placement_valid_lower_bound(
-                photo, page_state, x, y, return_reason=True
-            )
-            if isinstance(candidate, tuple):
-                continue
-            overlap = candidate.inner.intersection_area(prev_inner)
-            visible = candidate.inner.intersection_area(live)
-            score = (overlap, visible)
-            if score > best_score:
-                best_candidate = candidate
-                best_score = score
-
-    return best_candidate
-
-
-def _try_place_row_start(
-    photo: Any,
-    y: int,
-    page_state: Any,
-    *,
-    overlap_budget: int = 0,
-    anchor_row: list[Any] | None = None,
-) -> Any:
-    """Place the first photo in a row with y options near a row boundary."""
-
-    live = page_state.live_rect()
-    x_min = live.x
-    x_max = live.x2 - photo.outer_w_grid
-    if photo.outer_w_grid > live.w or x_max < x_min:
-        return None
-    if y < live.y:
-        return None
-    if y + photo.outer_h_grid > live.y2:
-        return None
-
-    best_candidate = None
-    best_score = (-1, -1)
-
-    for cand_y in (
-        y_val
-        for y_val in range(y - overlap_budget, y + overlap_budget + 1)
-        if live.y <= y_val <= live.y2 - photo.outer_h_grid
-    ):
-        for x in range(x_min, x_max + 1):
-            candidate = _placement_valid_lower_bound(
-                photo, page_state, x, cand_y, return_reason=True
-            )
-            if isinstance(candidate, tuple):
-                continue
-            overlap = 0
-            if anchor_row:
-                overlap = max(
-                    candidate.inner.intersection_area(pl.inner) for pl in anchor_row
-                )
-                has_overlap = overlap > 0
-            else:
-                has_overlap = True
-            visible = candidate.inner.intersection_area(live)
-            score = (has_overlap, -candidate.outer.x, visible)
-            if score > best_score:
-                best_candidate = candidate
-                best_score = score
-
-    return best_candidate
-
-
-def _try_place_row_start_scan_downward(
-    photo: Any,
-    start_y: int,
-    page_state: Any,
-    *,
-    anchor_row: list[Any] | None = None,
-) -> Any:
-    """Scan row starts downward until a valid row-start placement is found."""
-
-    live = page_state.live_rect()
-    max_y = live.y2 - photo.outer_h_grid
-    row_y = max(start_y, live.y)
-    if row_y > max_y:
-        return None
-
-    for cand_row_y in range(row_y, max_y + 1):
-        candidate = _try_place_row_start(
-            photo,
-            cand_row_y,
-            page_state,
-            overlap_budget=0,
-            anchor_row=anchor_row,
+    spec = importlib.util.spec_from_file_location(
+        "photobook_lower_bound", str(lib_path)
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"Failed to load Rust lower-bound module from {lib_path}"
         )
-        if candidate is not None:
-            return candidate
-    return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # type: ignore[misc]
+    return module.pack_no_overlap
 
 
-def _pack_one_page(
-    ordered_photos: list[Any],
-    cfg: Any,
-) -> LowerBoundPage:
-    """Build a single page quickly for a fixed photo ordering."""
+def _pack_one_page(ordered_photos: list[Any], cfg: Any) -> LowerBoundPage:
     from photobook.collage import PageState, add_placement_to_page
 
     page_state = PageState(cfg=cfg)
-    placed: list[Any] = []
-    selected_ids: set[int] = set()
-    current_row: list[Any] = []
-    current_row_bottom = cfg.page_margin_grid
-    current_row_y = cfg.page_margin_grid
-
     live = page_state.live_rect()
-    for idx, photo in enumerate(ordered_photos):
-        candidate = None
-        if current_row:
-            candidate = _try_place_with_previous(
-                photo, current_row[-1], page_state, current_row_y
-            )
+    if not ordered_photos:
+        return LowerBoundPage([], set(), 0)
 
-        if candidate is None and current_row:
-            row_y = current_row_y
-            candidate = _try_place_row_start(
-                photo,
-                row_y,
-                page_state,
-                overlap_budget=1,
-                anchor_row=list(current_row),
-            )
-            if candidate is not None:
-                current_row = []
-                current_row_y = candidate.outer.y
-                current_row_bottom = max(current_row_bottom, candidate.outer.y + candidate.outer.h)
+    pack_no_overlap = _pack_no_overlap_rust()
+    photo_specs = [
+        (photo.id, photo.outer_w_grid, photo.outer_h_grid)
+        for photo in ordered_photos
+        if photo.outer_w_grid > 0 and photo.outer_h_grid > 0
+    ]
+    placed = []
+    selected_ids = set[int]()
 
-        if candidate is None and current_row:
-            row_y = max(current_row_bottom, live.y)
-            candidate = _try_place_row_start(
-                photo,
-                row_y,
-                page_state,
-                overlap_budget=2,
-            )
-            if candidate is None:
-                candidate = _try_place_row_start_scan_downward(
-                    photo,
-                    row_y + 3,
-                    page_state,
-                )
-            if candidate is not None:
-                current_row = [candidate]
-                current_row_y = candidate.outer.y
-                current_row_bottom = max(current_row_bottom, candidate.outer.y + candidate.outer.h)
-
-        if candidate is None and not current_row:
-            candidate = _try_place_row_start_scan_downward(
-                photo,
-                live.y,
-                page_state,
-            )
-            if candidate is not None:
-                current_row_y = candidate.outer.y
-
-        if candidate is None:
-            if idx == 0:
-                debug_blob = _first_photo_failure_debug(photo, page_state, cfg)
-                raise RuntimeError(
-                    "Lower-bound planner could not place the first photo. "
-                    "This is a bug.\n"
-                    f"{debug_blob}"
-                )
-            break
-
+    photo_by_id = {photo.id: photo for photo in ordered_photos}
+    for photo_id, x, y, _, _ in pack_no_overlap(live.w, live.h, photo_specs):
+        photo = photo_by_id[photo_id]
+        candidate = _placement_valid_lower_bound(
+            photo,
+            page_state,
+            x + live.x,
+            y + live.y,
+            return_reason=True,
+        )
+        if isinstance(candidate, tuple):
+            continue
         add_placement_to_page(page_state, candidate)
         placed.append(candidate)
-        selected_ids.add(photo.id)
-        current_row.append(candidate)
-        current_row_bottom = max(current_row_bottom, candidate.outer.y + candidate.outer.h)
-        current_row_y = candidate.outer.y
-
-        if candidate.outer.x <= live.x:
-            current_row = [candidate]
+        selected_ids.add(photo_id)
 
     return LowerBoundPage(placed, selected_ids, _estimate_score(placed))
 

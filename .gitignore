@@ -8,3 +8,6 @@
 !AGENTS.md
 !.brokk/style.md
 !.brokk/project.properties
+
+# Rust extension artifacts
+photobook/rust_lower_bound/target/
