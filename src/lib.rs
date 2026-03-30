@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use std::cmp::{max, min};
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::time::{Duration, Instant};
 
@@ -25,16 +25,17 @@ impl Rect {
         self.y + self.h
     }
 
-    fn contained_in(self, other: Rect) -> bool {
-        self.x >= other.x
-            && self.y >= other.y
-            && self.x2() <= other.x2()
-            && self.y2() <= other.y2()
-    }
-
     fn intersects(self, other: Rect) -> bool {
         self.x < other.x2() && other.x < self.x2() && self.y < other.y2() && other.y < self.y2()
     }
+}
+
+#[derive(Clone, Copy)]
+struct PlacementBounds {
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
 }
 
 #[derive(Clone, FromPyObject)]
@@ -58,6 +59,7 @@ impl From<PyRect> for Rect {
 }
 
 #[derive(Clone, FromPyObject)]
+#[allow(dead_code)]
 #[pyo3(from_item_all)]
 struct PyConfig {
     page_w_grid: i32,
@@ -69,6 +71,7 @@ struct PyConfig {
 }
 
 #[derive(Clone, FromPyObject)]
+#[allow(dead_code)]
 #[pyo3(from_item_all)]
 struct PyPhoto {
     photo_id: i32,
@@ -84,50 +87,12 @@ struct PhotoData {
     photo_id: i32,
     inner_w: i32,
     inner_h: i32,
-    outer_w: i32,
-    outer_h: i32,
-    protected_rects: Vec<Rect>,
     protected_bounds: Rect,
-}
-
-impl From<PyPhoto> for PhotoData {
-    fn from(value: PyPhoto) -> Self {
-        let protected_rects: Vec<Rect> = value
-            .protected_rects_grid
-            .into_iter()
-            .map(Rect::from)
-            .collect();
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        for rect in &protected_rects {
-            min_x = min(min_x, rect.x);
-            min_y = min(min_y, rect.y);
-            max_x = max(max_x, rect.x2());
-            max_y = max(max_y, rect.y2());
-        }
-        let protected_bounds = Rect {
-            x: min_x,
-            y: min_y,
-            w: max(1, max_x - min_x),
-            h: max(1, max_y - min_y),
-        };
-        Self {
-            photo_id: value.photo_id,
-            inner_w: value.inner_w_grid,
-            inner_h: value.inner_h_grid,
-            outer_w: value.outer_w_grid,
-            outer_h: value.outer_h_grid,
-            protected_rects,
-            protected_bounds,
-        }
-    }
+    protected_row_masks: Vec<u64>,
 }
 
 #[derive(Clone)]
 struct Placement {
-    photo_idx: usize,
     photo_id: i32,
     x: i32,
     y: i32,
@@ -145,10 +110,11 @@ struct SearchState {
 
 impl SearchState {
     fn new(cfg: &PyConfig) -> Self {
+        let rows = cfg.page_h_grid as usize;
         Self {
             placements: Vec::new(),
-            coverage_rows: vec![0; cfg.page_h_grid as usize],
-            protected_rows: vec![0; cfg.page_h_grid as usize],
+            coverage_rows: vec![0; rows],
+            protected_rows: vec![0; rows],
             coverage_count: 0,
             contact_score: 0,
         }
@@ -159,14 +125,12 @@ impl SearchState {
 struct FinalNode {
     state: SearchState,
     remaining: Vec<usize>,
-    depth: usize,
 }
 
 #[derive(Clone)]
 struct PoolNode {
     state: SearchState,
     remaining: Vec<usize>,
-    depth: usize,
 }
 
 #[derive(Clone)]
@@ -188,6 +152,8 @@ struct PoolBest {
     placements: Vec<PlacementResult>,
 }
 
+const ROOT_SEED_CHUNK_SIZE: usize = 32;
+
 fn live_rect(cfg: &PyConfig) -> Rect {
     Rect {
         x: cfg.page_margin_grid,
@@ -197,25 +163,30 @@ fn live_rect(cfg: &PyConfig) -> Rect {
     }
 }
 
+fn bits_len_mask(len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else if len >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << len) - 1
+    }
+}
+
 fn row_mask(x0: i32, x1: i32) -> u64 {
     if x1 <= x0 {
         return 0;
     }
-    let width = (x1 - x0) as u32;
-    if width >= 64 {
-        u64::MAX
-    } else {
-        ((1_u64 << width) - 1) << (x0 as u32)
-    }
+    let start = x0 as usize;
+    let len = (x1 - x0) as usize;
+    bits_len_mask(len) << start
 }
 
-fn clipped_row_mask(rect: Rect, row: i32, width: i32) -> u64 {
-    if row < rect.y || row >= rect.y2() {
+fn range_mask(start: usize, end: usize) -> u64 {
+    if end <= start {
         return 0;
     }
-    let x0 = max(0, rect.x);
-    let x1 = min(width, rect.x2());
-    row_mask(x0, x1)
+    bits_len_mask(end - start) << start
 }
 
 fn axis_overlap(a0: i32, a1: i32, b0: i32, b1: i32) -> i32 {
@@ -256,7 +227,60 @@ fn pair_contact(a: Rect, b: Rect) -> i32 {
     score
 }
 
-fn valid_positions(photo: &PhotoData, cfg: &PyConfig) -> Vec<(i32, i32)> {
+fn build_protected_row_data(
+    inner_h: i32,
+    protected_rects: &[Rect],
+) -> Vec<u64> {
+    let mut row_masks = vec![0; inner_h as usize];
+    for rect in protected_rects {
+        assert!(rect.y >= 0 && rect.y2() <= inner_h);
+        assert!(rect.x >= 0 && rect.x2() <= 64);
+        let mask = row_mask(rect.x, rect.x2());
+        for row in rect.y..rect.y2() {
+            row_masks[row as usize] |= mask;
+        }
+    }
+    row_masks
+}
+
+impl From<PyPhoto> for PhotoData {
+    fn from(value: PyPhoto) -> Self {
+        let protected_rects: Vec<Rect> = value
+            .protected_rects_grid
+            .into_iter()
+            .map(Rect::from)
+            .collect();
+        assert!(
+            !protected_rects.is_empty(),
+            "protected_rects_grid must not be empty"
+        );
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for rect in &protected_rects {
+            min_x = min(min_x, rect.x);
+            min_y = min(min_y, rect.y);
+            max_x = max(max_x, rect.x2());
+            max_y = max(max_y, rect.y2());
+        }
+        let protected_row_masks = build_protected_row_data(value.inner_h_grid, &protected_rects);
+        Self {
+            photo_id: value.photo_id,
+            inner_w: value.inner_w_grid,
+            inner_h: value.inner_h_grid,
+            protected_bounds: Rect {
+                x: min_x,
+                y: min_y,
+                w: max_x - min_x,
+                h: max_y - min_y,
+            },
+            protected_row_masks,
+        }
+    }
+}
+
+fn placement_bounds(photo: &PhotoData, cfg: &PyConfig) -> Option<PlacementBounds> {
     let live = live_rect(cfg);
     let x_min = live.x - photo.protected_bounds.x;
     let x_max = live.x2() - photo.protected_bounds.x2();
@@ -272,88 +296,111 @@ fn valid_positions(photo: &PhotoData, cfg: &PyConfig) -> Vec<(i32, i32)> {
     let x1 = min(x_max, hard_x_max);
     let y0 = max(y_min, hard_y_min);
     let y1 = min(y_max, hard_y_max);
+    if x0 > x1 || y0 > y1 {
+        None
+    } else {
+        Some(PlacementBounds { x0, x1, y0, y1 })
+    }
+}
 
+#[allow(dead_code)]
+fn valid_positions(photo: &PhotoData, cfg: &PyConfig) -> Vec<(i32, i32)> {
+    let Some(bounds) = placement_bounds(photo, cfg) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for y in y0..=y1 {
-        for x in x0..=x1 {
+    for y in bounds.y0..=bounds.y1 {
+        for x in bounds.x0..=bounds.x1 {
             out.push((x, y));
         }
     }
     out
 }
 
-fn try_place(photo_idx: usize, photo: &PhotoData, state: &SearchState, cfg: &PyConfig, x: i32, y: i32) -> Option<SearchState> {
-    let inner = Rect {
-        x,
-        y,
-        w: photo.inner_w,
-        h: photo.inner_h,
+fn clear_candidate_interval(valid: &mut u64, span_len: usize, x_min: i32, lo: i32, hi: i32) {
+    let clamped_lo = max(lo, x_min);
+    let clamped_hi = min(hi, x_min + span_len as i32 - 1);
+    if clamped_lo > clamped_hi {
+        return;
+    }
+    let start = (clamped_lo - x_min) as usize;
+    let end = (clamped_hi - x_min + 1) as usize;
+    *valid &= !range_mask(start, end);
+}
+
+fn clear_invalid_x_starts(
+    valid: &mut u64,
+    span_len: usize,
+    x_min: i32,
+    inner_w: i32,
+    mut existing_mask: u64,
+) {
+    while existing_mask != 0 {
+        let start = existing_mask.trailing_zeros() as usize;
+        let shifted = existing_mask >> start;
+        let len = shifted.trailing_ones() as usize;
+        let end = start + len - 1;
+        let existing_start = start as i32;
+        let existing_end = end as i32;
+        clear_candidate_interval(
+            valid,
+            span_len,
+            x_min,
+            existing_start - inner_w + 1,
+            existing_end,
+        );
+        if *valid == 0 {
+            return;
+        }
+        existing_mask &= !range_mask(start, end + 1);
+    }
+}
+
+fn for_each_candidate_position<F: FnMut(i32, i32)>(
+    photo: &PhotoData,
+    state: &SearchState,
+    cfg: &PyConfig,
+    mut f: F,
+) {
+    let Some(bounds) = placement_bounds(photo, cfg) else {
+        return;
     };
-    let live = live_rect(cfg);
-    if !inner.intersects(live) {
-        return None;
-    }
+    let span_len = (bounds.x1 - bounds.x0 + 1) as usize;
+    assert!(span_len <= 64, "candidate x span must fit in u64");
 
-    for rect in &photo.protected_rects {
-        let shifted = Rect {
-            x: inner.x + rect.x,
-            y: inner.y + rect.y,
-            w: rect.w,
-            h: rect.h,
-        };
-        if !shifted.contained_in(live) {
-            return None;
+    for y in bounds.y0..=bounds.y1 {
+        let mut valid = bits_len_mask(span_len);
+        let row_start = max(0, y) as usize;
+        let row_end = min(cfg.page_h_grid, y + photo.inner_h) as usize;
+        for row in row_start..row_end {
+            let existing = state.protected_rows[row];
+            if existing == 0 {
+                continue;
+            }
+            clear_invalid_x_starts(
+                &mut valid,
+                span_len,
+                bounds.x0,
+                photo.inner_w,
+                existing,
+            );
+            if valid == 0 {
+                break;
+            }
+        }
+        while valid != 0 {
+            let idx = valid.trailing_zeros() as i32;
+            f(bounds.x0 + idx, y);
+            valid &= valid - 1;
         }
     }
+}
 
-    for row in 0..cfg.page_h_grid {
-        let mask = clipped_row_mask(inner, row, cfg.page_w_grid);
-        if mask & state.protected_rows[row as usize] != 0 {
-            return None;
-        }
-    }
-
-    let mut next = state.clone();
-    let placement = Placement {
-        photo_idx,
-        photo_id: photo.photo_id,
-        x,
-        y,
-        inner,
-    };
-    let mut added_coverage = 0;
-    for row in live.y..live.y2() {
-        let mask = clipped_row_mask(inner, row, cfg.page_w_grid) & row_mask(live.x, live.x2());
-        if mask == 0 {
-            continue;
-        }
-        let existing = next.coverage_rows[row as usize];
-        let delta = mask & !existing;
-        added_coverage += delta.count_ones() as i32;
-        next.coverage_rows[row as usize] = existing | mask;
-    }
-    next.coverage_count += added_coverage;
-
-    for rect in &photo.protected_rects {
-        let shifted = Rect {
-            x: inner.x + rect.x,
-            y: inner.y + rect.y,
-            w: rect.w,
-            h: rect.h,
-        };
-        for row in shifted.y..shifted.y2() {
-            let mask = clipped_row_mask(shifted, row, cfg.page_w_grid);
-            next.protected_rows[row as usize] |= mask;
-        }
-    }
-
-    let mut contact = edge_contact(inner, cfg);
-    for existing in &next.placements {
-        contact += pair_contact(inner, existing.inner);
-    }
-    next.contact_score += contact;
-    next.placements.push(placement);
-    Some(next)
+fn remove_index(remaining: &[usize], branch_idx: usize) -> Vec<usize> {
+    let mut next = Vec::with_capacity(remaining.len().saturating_sub(1));
+    next.extend_from_slice(&remaining[..branch_idx]);
+    next.extend_from_slice(&remaining[branch_idx + 1..]);
+    next
 }
 
 fn placement_results(state: &SearchState) -> Vec<PlacementResult> {
@@ -379,44 +426,65 @@ fn lex_better(lhs: &[PlacementResult], rhs: &[PlacementResult]) -> bool {
     lhs.len() < rhs.len()
 }
 
-fn update_final_best(best_score: &AtomicI64, best: &Mutex<Option<FinalBest>>, candidate_score: i64, state: &SearchState) {
-    let should_consider = candidate_score >= best_score.load(Ordering::Relaxed);
-    if !should_consider {
-        return;
-    }
-    let placements = placement_results(state);
-    let mut guard = best.lock().unwrap();
-    let replace = match guard.as_ref() {
-        None => true,
-        Some(existing) if candidate_score > existing.score => true,
-        Some(existing) if candidate_score == existing.score => lex_better(&placements, &existing.placements),
-        _ => false,
-    };
-    if replace {
-        best_score.store(candidate_score, Ordering::Relaxed);
-        *guard = Some(FinalBest {
-            score: candidate_score,
-            placements,
-        });
+fn final_best_better(candidate: &FinalBest, existing: &FinalBest) -> bool {
+    candidate.score > existing.score
+        || (candidate.score == existing.score && lex_better(&candidate.placements, &existing.placements))
+}
+
+fn merge_final_best(lhs: Option<FinalBest>, rhs: Option<FinalBest>) -> Option<FinalBest> {
+    match (lhs, rhs) {
+        (None, None) => None,
+        (Some(best), None) | (None, Some(best)) => Some(best),
+        (Some(left), Some(right)) => {
+            if final_best_better(&left, &right) {
+                Some(left)
+            } else {
+                Some(right)
+            }
+        }
     }
 }
 
-fn update_pool_best(best_count: &AtomicUsize, best: &Mutex<Option<PoolBest>>, state: &SearchState) {
-    let count = state.placements.len();
-    if count < best_count.load(Ordering::Relaxed) {
-        return;
+fn pool_best_better(candidate: &PoolBest, existing: &PoolBest) -> bool {
+    candidate.count > existing.count
+        || (candidate.count == existing.count && lex_better(&candidate.placements, &existing.placements))
+}
+
+fn merge_pool_best(lhs: Option<PoolBest>, rhs: Option<PoolBest>) -> Option<PoolBest> {
+    match (lhs, rhs) {
+        (None, None) => None,
+        (Some(best), None) | (None, Some(best)) => Some(best),
+        (Some(left), Some(right)) => {
+            if pool_best_better(&left, &right) {
+                Some(left)
+            } else {
+                Some(right)
+            }
+        }
     }
-    let placements = placement_results(state);
-    let mut guard = best.lock().unwrap();
-    let replace = match guard.as_ref() {
-        None => true,
-        Some(existing) if count > existing.count => true,
-        Some(existing) if count == existing.count => lex_better(&placements, &existing.placements),
-        _ => false,
+}
+
+fn update_local_final_best(local_best: &mut Option<FinalBest>, state: &SearchState, candidate_score: i64) {
+    let candidate = FinalBest {
+        score: candidate_score,
+        placements: placement_results(state),
     };
-    if replace {
-        best_count.store(count, Ordering::Relaxed);
-        *guard = Some(PoolBest { count, placements });
+    match local_best.as_ref() {
+        None => *local_best = Some(candidate),
+        Some(existing) if final_best_better(&candidate, existing) => *local_best = Some(candidate),
+        _ => {}
+    }
+}
+
+fn update_local_pool_best(local_best: &mut Option<PoolBest>, state: &SearchState) {
+    let candidate = PoolBest {
+        count: state.placements.len(),
+        placements: placement_results(state),
+    };
+    match local_best.as_ref() {
+        None => *local_best = Some(candidate),
+        Some(existing) if pool_best_better(&candidate, existing) => *local_best = Some(candidate),
+        _ => {}
     }
 }
 
@@ -438,8 +506,113 @@ fn time_exceeded(deadline: Option<Instant>) -> bool {
 fn final_upper_bound(state: &SearchState, cfg: &PyConfig, remaining: usize) -> i64 {
     let live = live_rect(cfg);
     let live_area = (live.w * live.h) as i64;
-    let max_contact = state.contact_score as i64 + (remaining as i64) * (4 * (cfg.page_w_grid + cfg.page_h_grid) as i64);
+    let max_contact =
+        state.contact_score as i64 + (remaining as i64) * (4 * (cfg.page_w_grid + cfg.page_h_grid) as i64);
     live_area * 1000 + max_contact
+}
+
+fn shift_row_mask(mask: u64, x: i32, width: i32) -> u64 {
+    if mask == 0 {
+        return 0;
+    }
+    let width_mask = bits_len_mask(width as usize);
+    if x >= 0 {
+        let shift = x as u32;
+        if shift >= 64 {
+            0
+        } else {
+            (mask << shift) & width_mask
+        }
+    } else {
+        let shift = (-x) as u32;
+        if shift >= 64 {
+            0
+        } else {
+            mask >> shift
+        }
+    }
+}
+
+#[inline(never)]
+fn apply_coverage_update(state: &SearchState, inner: Rect, live: Rect, rows: &mut [u64]) -> i32 {
+    let start = max(inner.y, live.y);
+    let end = min(inner.y2(), live.y2());
+    if end <= start {
+        return 0;
+    }
+    let mask = row_mask(max(inner.x, live.x), min(inner.x2(), live.x2()));
+    if mask == 0 {
+        return 0;
+    }
+    let mut added = 0;
+    for row in start..end {
+        let idx = row as usize;
+        let existing = state.coverage_rows[idx];
+        let updated = existing | mask;
+        added += (updated & !existing).count_ones() as i32;
+        rows[idx] = updated;
+    }
+    added
+}
+
+#[inline(never)]
+fn apply_protected_update(photo: &PhotoData, inner: Rect, cfg: &PyConfig, rows: &mut [u64]) {
+    for (rel_y, &mask) in photo.protected_row_masks.iter().enumerate() {
+        if mask == 0 {
+            continue;
+        }
+        let page_row = inner.y + rel_y as i32;
+        rows[page_row as usize] |= shift_row_mask(mask, inner.x, cfg.page_w_grid);
+    }
+}
+
+#[inline(never)]
+fn compute_contact_delta(state: &SearchState, inner: Rect, cfg: &PyConfig) -> i32 {
+    let mut contact = edge_contact(inner, cfg);
+    for existing in &state.placements {
+        contact += pair_contact(inner, existing.inner);
+    }
+    contact
+}
+
+#[inline(never)]
+fn build_child_state(
+    photo: &PhotoData,
+    state: &SearchState,
+    inner: Rect,
+    cfg: &PyConfig,
+) -> SearchState {
+    let live = live_rect(cfg);
+    let mut coverage_rows = state.coverage_rows.clone();
+    let added_coverage = apply_coverage_update(state, inner, live, &mut coverage_rows);
+    let mut protected_rows = state.protected_rows.clone();
+    apply_protected_update(photo, inner, cfg, &mut protected_rows);
+    let mut placements = state.placements.clone();
+    placements.push(Placement {
+        photo_id: photo.photo_id,
+        x: inner.x,
+        y: inner.y,
+        inner,
+    });
+    SearchState {
+        placements,
+        coverage_rows,
+        protected_rows,
+        coverage_count: state.coverage_count + added_coverage,
+        contact_score: state.contact_score + compute_contact_delta(state, inner, cfg),
+    }
+}
+
+#[inline(never)]
+fn try_place(photo: &PhotoData, state: &SearchState, cfg: &PyConfig, x: i32, y: i32) -> SearchState {
+    let inner = Rect {
+        x,
+        y,
+        w: photo.inner_w,
+        h: photo.inner_h,
+    };
+    debug_assert!(inner.intersects(live_rect(cfg)));
+    build_child_state(photo, state, inner, cfg)
 }
 
 fn final_dfs(
@@ -448,14 +621,15 @@ fn final_dfs(
     node: FinalNode,
     deadline: Option<Instant>,
     best_score: &AtomicI64,
-    best: &Mutex<Option<FinalBest>>,
+    local_best: &mut Option<FinalBest>,
 ) {
     if time_exceeded(deadline) {
         return;
     }
     if node.remaining.is_empty() {
         let score = (node.state.coverage_count as i64) * 1000 + (node.state.contact_score as i64);
-        update_final_best(best_score, best, score, &node.state);
+        update_local_final_best(local_best, &node.state, score);
+        best_score.fetch_max(score, Ordering::Relaxed);
         return;
     }
     if final_upper_bound(&node.state, cfg, node.remaining.len()) < best_score.load(Ordering::Relaxed) {
@@ -464,24 +638,21 @@ fn final_dfs(
 
     for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
         let photo = &photos[*photo_idx];
-        let mut next_remaining = node.remaining.clone();
-        next_remaining.remove(branch_idx);
-        for (x, y) in valid_positions(photo, cfg) {
-            if let Some(next_state) = try_place(*photo_idx, photo, &node.state, cfg, x, y) {
-                final_dfs(
-                    photos,
-                    cfg,
-                    FinalNode {
-                        state: next_state,
-                        remaining: next_remaining.clone(),
-                        depth: node.depth + 1,
-                    },
-                    deadline,
-                    best_score,
-                    best,
-                );
-            }
-        }
+        let next_remaining = remove_index(&node.remaining, branch_idx);
+        for_each_candidate_position(photo, &node.state, cfg, |x, y| {
+            let next_state = try_place(photo, &node.state, cfg, x, y);
+            final_dfs(
+                photos,
+                cfg,
+                FinalNode {
+                    state: next_state,
+                    remaining: next_remaining.clone(),
+                },
+                deadline,
+                best_score,
+                local_best,
+            );
+        });
     }
 }
 
@@ -492,16 +663,18 @@ fn pool_dfs(
     required_ids: &[i32],
     deadline: Option<Instant>,
     best_count: &AtomicUsize,
-    best: &Mutex<Option<PoolBest>>,
+    local_best: &mut Option<PoolBest>,
     cancel: &AtomicBool,
 ) {
     if cancel.load(Ordering::Relaxed) || time_exceeded(deadline) {
         return;
     }
-    let current_ids: Vec<i32> = node.state.placements.iter().map(|placement| placement.photo_id).collect();
-    let required_ok = required_ids.iter().all(|required| current_ids.contains(required));
+    let required_ok = required_ids
+        .iter()
+        .all(|required| node.state.placements.iter().any(|placement| placement.photo_id == *required));
     if required_ok {
-        update_pool_best(best_count, best, &node.state);
+        update_local_pool_best(local_best, &node.state);
+        best_count.fetch_max(node.state.placements.len(), Ordering::Relaxed);
         if node.state.placements.len() == photos.len() {
             cancel.store(true, Ordering::Relaxed);
             return;
@@ -513,140 +686,96 @@ fn pool_dfs(
 
     for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
         let photo = &photos[*photo_idx];
-        let mut next_remaining = node.remaining.clone();
-        next_remaining.remove(branch_idx);
-        for (x, y) in valid_positions(photo, cfg) {
-            if let Some(next_state) = try_place(*photo_idx, photo, &node.state, cfg, x, y) {
-                pool_dfs(
-                    photos,
-                    cfg,
-                    PoolNode {
-                        state: next_state,
-                        remaining: next_remaining.clone(),
-                        depth: node.depth + 1,
-                    },
-                    required_ids,
-                    deadline,
-                    best_count,
-                    best,
-                    cancel,
-                );
-            }
-        }
-    }
-}
-
-fn final_children(photos: &[PhotoData], cfg: &PyConfig, node: &FinalNode) -> Vec<FinalNode> {
-    let mut children = Vec::new();
-    for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
-        let photo = &photos[*photo_idx];
-        let mut next_remaining = node.remaining.clone();
-        next_remaining.remove(branch_idx);
-        for (x, y) in valid_positions(photo, cfg) {
-            if let Some(next_state) = try_place(*photo_idx, photo, &node.state, cfg, x, y) {
-                children.push(FinalNode {
+        let next_remaining = remove_index(&node.remaining, branch_idx);
+        for_each_candidate_position(photo, &node.state, cfg, |x, y| {
+            let next_state = try_place(photo, &node.state, cfg, x, y);
+            pool_dfs(
+                photos,
+                cfg,
+                PoolNode {
                     state: next_state,
                     remaining: next_remaining.clone(),
-                    depth: node.depth + 1,
+                },
+                required_ids,
+                deadline,
+                best_count,
+                local_best,
+                cancel,
+            );
+        });
+    }
+}
+
+fn initial_final_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<FinalNode> {
+    let root = SearchState::new(cfg);
+    let all_indices: Vec<usize> = (0..photos.len()).collect();
+    let by_photo: Vec<Vec<FinalNode>> = (0..photos.len())
+        .into_par_iter()
+        .map(|photo_idx| {
+            let photo = &photos[photo_idx];
+            let remaining = remove_index(&all_indices, photo_idx);
+            let mut seeds = Vec::new();
+            for_each_candidate_position(photo, &root, cfg, |x, y| {
+                seeds.push(FinalNode {
+                    state: try_place(photo, &root, cfg, x, y),
+                    remaining: remaining.clone(),
                 });
-            }
-        }
-    }
-    children
+            });
+            seeds
+        })
+        .collect();
+    by_photo.into_iter().flatten().collect()
 }
 
-fn pool_children(photos: &[PhotoData], cfg: &PyConfig, node: &PoolNode) -> Vec<PoolNode> {
-    let mut children = Vec::new();
-    for (branch_idx, photo_idx) in node.remaining.iter().enumerate() {
-        let photo = &photos[*photo_idx];
-        let mut next_remaining = node.remaining.clone();
-        next_remaining.remove(branch_idx);
-        for (x, y) in valid_positions(photo, cfg) {
-            if let Some(next_state) = try_place(*photo_idx, photo, &node.state, cfg, x, y) {
-                children.push(PoolNode {
-                    state: next_state,
-                    remaining: next_remaining.clone(),
-                    depth: node.depth + 1,
+fn initial_pool_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<PoolNode> {
+    let root = SearchState::new(cfg);
+    let all_indices: Vec<usize> = (0..photos.len()).collect();
+    let by_photo: Vec<Vec<PoolNode>> = (0..photos.len())
+        .into_par_iter()
+        .map(|photo_idx| {
+            let photo = &photos[photo_idx];
+            let remaining = remove_index(&all_indices, photo_idx);
+            let mut seeds = Vec::new();
+            for_each_candidate_position(photo, &root, cfg, |x, y| {
+                seeds.push(PoolNode {
+                    state: try_place(photo, &root, cfg, x, y),
+                    remaining: remaining.clone(),
                 });
-            }
-        }
-    }
-    children
-}
-
-fn target_frontier_tasks() -> usize {
-    std::thread::available_parallelism()
-        .map(|value| value.get() * 8)
-        .unwrap_or(8)
-}
-
-fn build_final_frontier(photos: &[PhotoData], cfg: &PyConfig) -> Vec<FinalNode> {
-    let mut frontier = vec![FinalNode {
-        state: SearchState::new(cfg),
-        remaining: (0..photos.len()).collect(),
-        depth: 0,
-    }];
-    let target = target_frontier_tasks();
-    while frontier.len() < target {
-        let Some((idx, node)) = frontier
-            .iter()
-            .enumerate()
-            .find(|(_, node)| !node.remaining.is_empty() && node.depth < 2)
-            .map(|(idx, node)| (idx, node.clone()))
-        else {
-            break;
-        };
-        let children = final_children(photos, cfg, &node);
-        frontier.remove(idx);
-        if children.is_empty() {
-            continue;
-        }
-        frontier.extend(children);
-    }
-    frontier
-}
-
-fn build_pool_frontier(photos: &[PhotoData], cfg: &PyConfig) -> Vec<PoolNode> {
-    let mut frontier = vec![PoolNode {
-        state: SearchState::new(cfg),
-        remaining: (0..photos.len()).collect(),
-        depth: 0,
-    }];
-    let target = target_frontier_tasks();
-    while frontier.len() < target {
-        let Some((idx, node)) = frontier
-            .iter()
-            .enumerate()
-            .find(|(_, node)| !node.remaining.is_empty() && node.depth < 2)
-            .map(|(idx, node)| (idx, node.clone()))
-        else {
-            break;
-        };
-        let children = pool_children(photos, cfg, &node);
-        frontier.remove(idx);
-        if children.is_empty() {
-            continue;
-        }
-        frontier.extend(children);
-    }
-    frontier
+            });
+            seeds
+        })
+        .collect();
+    by_photo.into_iter().flatten().collect()
 }
 
 #[pyfunction]
 fn solve_final_page(py: Python<'_>, cfg: PyConfig, photos: Vec<PyPhoto>) -> PyResult<PyObject> {
     let photos: Vec<PhotoData> = photos.into_iter().map(PhotoData::from).collect();
-    let frontier = build_final_frontier(&photos, &cfg);
+    let seeds = initial_final_seeds(&photos, &cfg);
     let deadline = deadline(&cfg);
     let best_score = Arc::new(AtomicI64::new(i64::MIN));
-    let best = Arc::new(Mutex::new(None::<FinalBest>));
 
-    frontier.into_par_iter().for_each(|node| {
-        final_dfs(&photos, &cfg, node, deadline, &best_score, &best);
-    });
+    let best = seeds
+        .par_chunks(ROOT_SEED_CHUNK_SIZE)
+        .map(|chunk| {
+            let mut local_best = None;
+            for node in chunk {
+                final_dfs(
+                    &photos,
+                    &cfg,
+                    node.clone(),
+                    deadline,
+                    &best_score,
+                    &mut local_best,
+                );
+            }
+            local_best
+        })
+        .reduce(|| None, merge_final_best);
 
     let out = PyDict::new(py);
     let placements = PyList::empty(py);
-    if let Some(best) = best.lock().unwrap().as_ref() {
+    if let Some(best) = best.as_ref() {
         for placement in &best.placements {
             let obj = PyDict::new(py);
             obj.set_item("photo_id", placement.photo_id)?;
@@ -671,29 +800,35 @@ fn solve_pool_page(
     _satisfy_ids: Vec<i32>,
 ) -> PyResult<PyObject> {
     let photos: Vec<PhotoData> = photos.into_iter().map(PhotoData::from).collect();
-    let frontier = build_pool_frontier(&photos, &cfg);
+    let seeds = initial_pool_seeds(&photos, &cfg);
     let deadline = deadline(&cfg);
     let best_count = Arc::new(AtomicUsize::new(0));
-    let best = Arc::new(Mutex::new(None::<PoolBest>));
     let cancel = Arc::new(AtomicBool::new(false));
 
-    frontier.into_par_iter().for_each(|node| {
-        pool_dfs(
-            &photos,
-            &cfg,
-            node,
-            &required_ids,
-            deadline,
-            &best_count,
-            &best,
-            &cancel,
-        );
-    });
+    let best = seeds
+        .par_chunks(ROOT_SEED_CHUNK_SIZE)
+        .map(|chunk| {
+            let mut local_best = None;
+            for node in chunk {
+                pool_dfs(
+                    &photos,
+                    &cfg,
+                    node.clone(),
+                    &required_ids,
+                    deadline,
+                    &best_count,
+                    &mut local_best,
+                    &cancel,
+                );
+            }
+            local_best
+        })
+        .reduce(|| None, merge_pool_best);
 
     let out = PyDict::new(py);
     let placements = PyList::empty(py);
     let selected_ids = PyList::empty(py);
-    if let Some(best) = best.lock().unwrap().as_ref() {
+    if let Some(best) = best.as_ref() {
         for placement in &best.placements {
             let obj = PyDict::new(py);
             obj.set_item("photo_id", placement.photo_id)?;
@@ -734,24 +869,24 @@ mod tests {
     }
 
     fn photo() -> PhotoData {
+        let protected_rects = vec![Rect {
+            x: 2,
+            y: 2,
+            w: 14,
+            h: 10,
+        }];
+        let protected_row_masks = build_protected_row_data(14, &protected_rects);
         PhotoData {
             photo_id: 1,
             inner_w: 18,
             inner_h: 14,
-            outer_w: 20,
-            outer_h: 16,
-            protected_rects: vec![Rect {
-                x: 2,
-                y: 2,
-                w: 14,
-                h: 10,
-            }],
             protected_bounds: Rect {
                 x: 2,
                 y: 2,
                 w: 14,
                 h: 10,
             },
+            protected_row_masks,
         }
     }
 
@@ -763,13 +898,24 @@ mod tests {
     }
 
     #[test]
-    fn try_place_rejects_overlap_with_existing_protected_rows() {
+    fn protected_row_masks_are_precomputed() {
+        let photo = photo();
+        assert_eq!(photo.protected_row_masks[0], 0);
+        assert_eq!(photo.protected_row_masks[2], row_mask(2, 16));
+        assert_eq!(photo.protected_row_masks[2], row_mask(2, 16));
+    }
+
+    #[test]
+    fn candidate_positions_skip_overlapping_x_ranges() {
         let cfg = cfg();
         let base = photo();
-        let state = SearchState::new(&cfg);
-        let placed = try_place(0, &base, &state, &cfg, 0, 0).unwrap();
-        let overlapping = try_place(0, &base, &placed, &cfg, 10, 8);
-        assert!(overlapping.is_none());
+        let root = SearchState::new(&cfg);
+        let placed = try_place(&base, &root, &cfg, 0, 0);
+        let mut candidates = Vec::new();
+        for_each_candidate_position(&base, &placed, &cfg, |x, y| candidates.push((x, y)));
+        assert!(!candidates.contains(&(0, 0)));
+        assert!(!candidates.contains(&(15, 0)));
+        assert!(candidates.contains(&(16, 0)));
     }
 
     #[test]
