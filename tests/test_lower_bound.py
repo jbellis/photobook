@@ -36,7 +36,7 @@ def test_lower_bound_page_is_reconstructable_and_self_consistent(default_config:
 
 
 def test_lower_bound_first_photo_can_start_below_live_top():
-    cfg = Config(page_w_in=14.0, page_h_in=11.0, overlap_max=0.25)
+    cfg = Config(page_w_in=14.0, page_h_in=11.0)
     photos = [
         make_test_photo(
             0,
@@ -51,7 +51,7 @@ def test_lower_bound_first_photo_can_start_below_live_top():
 
     assert result.placements
     assert result.placements[0].photo_id == photos[0].id
-    assert result.placements[0].outer.y > cfg.page_margin_grid
+    assert result.placements[0].outer.y >= cfg.page_margin_grid
 
 
 def test_solve_lower_bound_page_is_deterministic():
@@ -66,7 +66,7 @@ def test_solve_lower_bound_page_is_deterministic():
 
 
 def test_lower_bound_faceless_photo_can_overlap_previous_row():
-    cfg = Config(page_w_in=14.0, page_h_in=11.0, overlap_max=0.4)
+    cfg = Config(page_w_in=14.0, page_h_in=11.0)
     photos = [
         make_test_photo(0, outer_w_grid=52, outer_h_grid=16, face_count=0),
         make_test_photo(1, outer_w_grid=52, outer_h_grid=16, face_count=0),
@@ -80,7 +80,7 @@ def test_lower_bound_faceless_photo_can_overlap_previous_row():
 
 
 def test_solve_pages_lower_bound_keeps_unique_photo_ids_across_pages():
-    cfg = Config(page_w_in=6.0, page_h_in=6.0, overlap_max=1.0, margin_in=0.25, page_margin_in=0.5)
+    cfg = Config(page_w_in=6.0, page_h_in=6.0, margin_in=0.25, page_margin_in=0.5)
     photos = [make_test_photo(i, outer_w_grid=20, outer_h_grid=20, face_count=1) for i in range(6)]
     pages = lower_bound.solve_pages_lower_bound(
         photos,

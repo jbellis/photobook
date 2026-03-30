@@ -290,39 +290,39 @@ def test_solve_single_page_pool_fit_only_has_no_optimize_flag():
     assert "optimize" not in params
 
 
-def test_solve_single_page_with_budget_uses_quality_solver(
+def test_solve_single_page_with_budget_uses_native_solver(
     monkeypatch: pytest.MonkeyPatch,
 ):
     photo = make_test_photo(1)
     cfg = Config()
     called: dict[str, Any] = {}
 
-    class FakePlacer:
-        def __init__(
-            self,
-            photos_arg: list[Photo],
-            cfg_arg: Config,
-            max_pages: int | None = None,
-            pinned_photo_ids: set[int] | None = None,
-        ):
-            called["photos"] = photos_arg
+    class FakeNative:
+        def solve_final_page(self, cfg_arg: dict[str, Any], photos_arg: list[dict[str, Any]]) -> dict[str, Any]:
             called["cfg"] = cfg_arg
-            called["max_pages"] = max_pages
-            called["pinned_photo_ids"] = pinned_photo_ids
-
-        def solve(self) -> list[PageLayout]:
+            called["photos"] = photos_arg
             called["solve_called"] = True
-            return [make_lb_page([photo])]
+            return {"placements": [{"photo_id": photo.id, "x": 0, "y": 0}]}
 
-    monkeypatch.setattr(collage, "CPSatPlacer", FakePlacer)
+    monkeypatch.setattr(collage, "_load_rust_solver_module", lambda: FakeNative())
 
     result = collage._solve_single_page_with_budget([photo], cfg)
 
     assert called["solve_called"] is True
-    assert called["photos"] == [photo]
-    assert called["cfg"] is cfg
-    assert called["max_pages"] == 1
+    assert called["photos"][0]["photo_id"] == photo.id
+    assert called["cfg"]["page_w_grid"] == cfg.page_w_grid
     assert result and len(result) == 1
+
+
+def test_solve_single_page_with_budget_native_solver_smoke():
+    photo = make_test_photo(1, outer_w_grid=12, outer_h_grid=10)
+    cfg = Config(page_time=0.1)
+
+    result = collage._solve_single_page_with_budget([photo], cfg)
+
+    assert result
+    assert len(result[0].placements) == 1
+    assert result[0].placements[0].photo_id == photo.id
 
 
 def test_parse_args_time_flags():
@@ -1389,16 +1389,14 @@ class TestCoverageAndReflow:
         assert len(result_pages) == 1
         assert result_pages[0] is final_page
 
-    def test_reflow_scale_factor_uses_overlap_waste(self):
-        cfg = Config()
+    def test_reflow_scale_factor_uses_missing_coverage_only(self):
         covered_ratio = 0.60
-        target = _reflow_scale_factor(covered_ratio, cfg.overlap_max)
-        expected = (1.0 + (1.0 - covered_ratio) / (covered_ratio * (1.0 - cfg.overlap_max))) ** 0.5
+        target = _reflow_scale_factor(covered_ratio)
+        expected = (1.0 + (1.0 - covered_ratio) / covered_ratio) ** 0.5
         assert target == pytest.approx(expected)
 
-        assert _reflow_scale_factor(0.0, cfg.overlap_max) == 1.0
-        assert _reflow_scale_factor(1.0, cfg.overlap_max) == 1.0
-        assert _reflow_scale_factor(covered_ratio, 1.0) == 1.0
+        assert _reflow_scale_factor(0.0) == 1.0
+        assert _reflow_scale_factor(1.0) == 1.0
 
     def test_quantize_scale_to_grid_units_snaps_to_nearest_lower_aligned_scale(self, default_config: Config):
         photo = make_test_photo(
@@ -1430,7 +1428,7 @@ class TestCoverageAndReflow:
         assert changed is True
         assert len(scaled_photos) == 1
         scaled = scaled_photos[0]
-        raw_target = _reflow_scale_factor(0.60, cfg.overlap_max)
+        raw_target = _reflow_scale_factor(0.60)
         snapped = _quantize_scale_to_grid_units(photo, cfg, raw_target)
         assert scaled.inner_w_px == int(round(photo.inner_w_px * snapped))
         assert scaled.inner_h_px == int(round(photo.inner_h_px * snapped))

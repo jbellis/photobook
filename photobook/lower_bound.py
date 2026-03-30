@@ -31,14 +31,7 @@ def _placement_valid_lower_bound(
 ) -> Any | tuple[None, str]:
     from photobook.collage import _placement_valid
 
-    return _placement_valid(
-        photo,
-        page_state,
-        x,
-        y,
-        return_reason=return_reason,
-        relax_faceless_overlap=True,
-    )
+    return _placement_valid(photo, page_state, x, y, return_reason=return_reason)
 
 
 def _first_photo_failure_debug(photo: Any, page_state: Any, cfg: Any) -> str:
@@ -67,7 +60,7 @@ def _first_photo_failure_debug(photo: Any, page_state: Any, cfg: Any) -> str:
             "cfg="
             f"page={cfg.page_w_grid}x{cfg.page_h_grid} "
             f"live={live} candidate={candidate} "
-            f"overlap_max={cfg.overlap_max:.3f} "
+            f"crop_fraction={cfg.crop_fraction:.3f} "
             f"face_safe_grid={cfg.face_safe_grid} "
             f"page_margin_grid={cfg.page_margin_grid}"
         ),

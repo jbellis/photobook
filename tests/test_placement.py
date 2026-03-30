@@ -290,12 +290,12 @@ class TestPlacementValid:
         assert pl.outer.y == -cfg.margin_grid
         assert pl.inner.y == 0
 
-    def test_faceless_photo_rejects_excessive_top_crop(self):
+    def test_photo_rejects_crop_past_protected_center(self):
         cfg = Config()
         page = PageState(cfg=cfg)
         photo = make_test_photo(outer_w_grid=20, outer_h_grid=16)
 
-        pl = _placement_valid(photo, page, cfg.page_margin_grid, -cfg.margin_grid)
+        pl = _placement_valid(photo, page, cfg.page_margin_grid, -3)
 
         assert pl is None
 

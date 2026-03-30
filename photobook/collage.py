@@ -146,6 +146,57 @@ def _iter_rect_cells(rect: GridRect) -> set[tuple[int, int]]:
     }
 
 
+def _clip_grid_rect(rect: GridRect, bounds: GridRect) -> GridRect | None:
+    return rect.intersection(bounds)
+
+
+def _central_protected_rect(
+    inner_w: int,
+    inner_h: int,
+    crop_fraction: float,
+) -> GridRect:
+    assert inner_w >= 1 and inner_h >= 1
+    assert 0.0 <= crop_fraction < 0.5
+
+    x0 = math.floor(crop_fraction * inner_w)
+    x1 = math.ceil((1.0 - crop_fraction) * inner_w)
+    y0 = math.floor(crop_fraction * inner_h)
+    y1 = math.ceil((1.0 - crop_fraction) * inner_h)
+
+    x0 = min(max(0, x0), inner_w - 1)
+    y0 = min(max(0, y0), inner_h - 1)
+    x1 = min(max(x0 + 1, x1), inner_w)
+    y1 = min(max(y0 + 1, y1), inner_h)
+    return GridRect(x0, y0, x1 - x0, y1 - y0)
+
+
+def _protected_rects_relative(photo: Photo, cfg: "Config") -> list[GridRect]:
+    bounds = GridRect(0, 0, photo.inner_w_grid, photo.inner_h_grid)
+    protected: list[GridRect] = []
+
+    for fr in photo.face_rects_grid:
+        safe = fr.expanded(cfg.face_safe_grid)
+        clipped = _clip_grid_rect(safe, bounds)
+        if clipped is not None:
+            protected.append(clipped)
+
+    protected.append(
+        _central_protected_rect(
+            photo.inner_w_grid,
+            photo.inner_h_grid,
+            cfg.crop_fraction,
+        )
+    )
+    return protected
+
+
+def _placement_protected_rects_page(pl: "Placement", cfg: "Config") -> list[GridRect]:
+    protected = list(pl.face_safe_rects_page)
+    center = _central_protected_rect(pl.inner.w, pl.inner.h, cfg.crop_fraction)
+    protected.append(GridRect(pl.inner.x + center.x, pl.inner.y + center.y, center.w, center.h))
+    return protected
+
+
 def _covered_grid_cells_for_page(page: PageLayout, cfg: Config) -> set[tuple[int, int]]:
     """Return covered grid cells in live area (inner-union only)."""
 
@@ -201,7 +252,7 @@ class Config:
 
     face_safe_in: float = 0.25
     bleed_in: float = 0.5
-    overlap_max: float = 0.40
+    crop_fraction: float = 0.15
     scale: float = 1.0
     page_time: float = 1.0
 
@@ -243,6 +294,15 @@ class Config:
     def off_page_margin_grid(self) -> int:
         """Off-page margin in grid units (1.0" = 4 grid units)."""
         return inches_to_grid(self.off_page_margin_in)
+
+    @property
+    def overlap_max(self) -> float:
+        """Deprecated compatibility alias for dead overlap-based code paths."""
+        return 1.0
+
+    @overlap_max.setter
+    def overlap_max(self, _value: float) -> None:
+        return
 
 
 @dataclass
@@ -353,8 +413,6 @@ def _placement_valid(
     y: int,
     ignore_photo_id: Optional[int] = None,
     return_reason: bool = False,
-    *,
-    relax_faceless_overlap: bool = False,
 ) -> Optional[Placement] | tuple[None, str]:
     """Check if placing photo at grid position (x, y) is valid.
 
@@ -370,10 +428,10 @@ def _placement_valid(
     """
     cfg = page.cfg
     live = page.live_rect()
-    page_bounds = page.page_rect()
 
     outer = GridRect(x, y, photo.outer_w_grid, photo.outer_h_grid)
     inner = GridRect(x, y, photo.inner_w_grid, photo.inner_h_grid)
+    inner_area = inner.area
 
     def fail(msg: str):
         return (None, msg) if return_reason else None
@@ -382,74 +440,45 @@ def _placement_valid(
     if inner.intersection_area(live) <= 0:
         return fail(f"Inner {inner} does not intersect live area {live}")
 
-    # Cropping by the page margin/frame counts against overlap_max.
-    # If no faces, we are more conservative about what can be covered.
-    overlap_allowed = cfg.overlap_max
-    if photo.face_count == 0 and not relax_faceless_overlap:
-        overlap_allowed *= 0.2
-
-    # Constraint 1: Visibility in live area (cropping by page boundaries)
-    # Ensure at least (1 - overlap_allowed) of the inner area remains visible in the live area.
-    inner_area = inner.area
-    visible_inner = inner.intersection_area(live)
-    min_visible = int((1.0 - overlap_allowed) * inner_area)
-    if visible_inner < min_visible:
-        return fail(
-            f"Insufficient visibility (cropped by page): {visible_inner} grid units visible, "
-            f"minimum required {min_visible} (allowed overlap {overlap_allowed:.1%})"
-        )
-
-    # Faces of this photo must remain safely within page
     face_rects_page: list[GridRect] = []
     face_safe: list[GridRect] = []
+    protected_page: list[GridRect] = []
     for i_f, fr in enumerate(photo.face_rects_grid):
-        # Face rect in page coordinates
         r = GridRect(inner.x + fr.x, inner.y + fr.y, fr.w, fr.h)
-        # Face safe zone expanded by face_safe_grid
-        rs = r.expanded(cfg.face_safe_grid)
-        if not rs.contained_in(page_bounds):
-            return fail(
-                f"Face {i_f} safe zone {rs} extends beyond page bounds {page_bounds}"
-            )
+        safe_rel = _clip_grid_rect(
+            fr.expanded(cfg.face_safe_grid),
+            GridRect(0, 0, photo.inner_w_grid, photo.inner_h_grid),
+        )
+        assert safe_rel is not None
+        rs = GridRect(
+            inner.x + safe_rel.x,
+            inner.y + safe_rel.y,
+            safe_rel.w,
+            safe_rel.h,
+        )
         face_rects_page.append(r)
         face_safe.append(rs)
+        protected_page.append(rs)
 
-    # New photo (higher-z) must not cover existing faces or their safe zones.
+    center = _central_protected_rect(photo.inner_w_grid, photo.inner_h_grid, cfg.crop_fraction)
+    center_page = GridRect(inner.x + center.x, inner.y + center.y, center.w, center.h)
+    protected_page.append(center_page)
+
+    for protected in protected_page:
+        if not protected.contained_in(live):
+            return fail(
+                f"Protected region {protected} extends beyond live area {live}"
+            )
+
     for pl in page.placements:
         if pl.photo_id == ignore_photo_id:
             continue
 
-        # If X.outer intersects Y.inner, we check against Y's core face rects.
-        if inner.intersects(pl.inner):
-            for i_f, fr_page in enumerate(pl.face_rects_page):
-                if inner.intersects(fr_page):
-                    return fail(
-                        f"Inner {inner} occludes face {i_f} of existing photo {pl.path}"
-                    )
-
-        # Check against safety expansion zones of existing photos.
-        for i_f, rs in enumerate(pl.face_safe_rects_page):
+        for i_f, rs in enumerate(_placement_protected_rects_page(pl, cfg)):
             if inner.intersects(rs):
                 return fail(
-                    f"Inner {inner} violates safety zone of face {i_f} of photo {pl.path}"
+                    f"Inner {inner} intersects protected region {i_f} of photo {pl.path}"
                 )
-
-    # Constraint 2: Occlusion by other photos
-    # Overlap limit: new outer may cover existing inner, but not too much.
-    for pl in page.placements:
-        if pl.photo_id == ignore_photo_id:
-            continue
-        add_cov = inner.intersection_area(pl.inner)
-        overlap_allowed_existing = cfg.overlap_max
-        if pl.face_count == 0 and not relax_faceless_overlap:
-            overlap_allowed_existing *= 0.2
-        max_occlude = int(overlap_allowed_existing * pl.inner_area)
-        if (pl.occluded_area_est + add_cov) > max_occlude:
-            return fail(
-                f"Occlusion limit (by other photos) exceeded for {pl.path}: "
-                f"{(pl.occluded_area_est + add_cov)} / {pl.inner_area} "
-                f"(max allowed {max_occlude})"
-            )
 
     # Valid; build placement
     placement = Placement(
@@ -1478,24 +1507,12 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
     return scaled
 
 
-def _reflow_scale_factor(
-    covered_ratio: float, overlap_waste: float
-) -> float:
+def _reflow_scale_factor(covered_ratio: float) -> float:
     """Scale factor needed to recover the missing coverage area.
-
-    Uses:
-        scale = sqrt(1 + missing / (covered * (1 - overlap_waste))).
-
-    If coverage is not in a valid open interval or overlap_waste blocks all
-    recoverable area, returns 1.0 (no scaling).
     """
     if covered_ratio <= 0.0 or covered_ratio >= 1.0:
         return 1.0
-    usable_area = 1.0 - overlap_waste
-    if usable_area <= 0.0:
-        return 1.0
-
-    return math.sqrt(1.0 + (1.0 - covered_ratio) / (covered_ratio * usable_area))
+    return math.sqrt(1.0 + (1.0 - covered_ratio) / covered_ratio)
 
 
 def _quantize_scale_to_grid_units(
@@ -1556,7 +1573,7 @@ def _embiggen_photos_to_reverse(
         return photos, False
 
     if reverse_scale is None:
-        reverse_scale = _reflow_scale_factor(covered_ratio, cfg.overlap_max)
+        reverse_scale = _reflow_scale_factor(covered_ratio)
     if reverse_scale <= 1.0:
         if debug:
             print(
@@ -1646,12 +1663,96 @@ def _embiggen_photos_to_reverse(
     return embiggened, did_change
 
 
+def _load_rust_solver_module():
+    from photobook import rust_solver
+
+    return rust_solver.load_native_module()
+
+
+def _rust_solver_config(cfg: Config) -> dict[str, Any]:
+    return {
+        "page_w_grid": cfg.page_w_grid,
+        "page_h_grid": cfg.page_h_grid,
+        "page_margin_grid": cfg.page_margin_grid,
+        "off_page_margin_grid": cfg.off_page_margin_grid,
+        "crop_fraction": cfg.crop_fraction,
+        "page_time": cfg.page_time,
+    }
+
+
+def _rust_solver_photo_payload(photo: Photo, cfg: Config) -> dict[str, Any]:
+    def _rect_obj(rect: GridRect) -> dict[str, int]:
+        return {
+            "x": rect.x,
+            "y": rect.y,
+            "w": rect.w,
+            "h": rect.h,
+        }
+
+    return {
+        "photo_id": photo.id,
+        "path": photo.path,
+        "face_count": photo.face_count,
+        "inner_w_grid": photo.inner_w_grid,
+        "inner_h_grid": photo.inner_h_grid,
+        "outer_w_grid": photo.outer_w_grid,
+        "outer_h_grid": photo.outer_h_grid,
+        "inner_w_px": photo.inner_w_px,
+        "inner_h_px": photo.inner_h_px,
+        "crop_x": photo.crop_x,
+        "crop_y": photo.crop_y,
+        "crop_w": photo.crop_w,
+        "crop_h": photo.crop_h,
+        "face_rects_grid": [_rect_obj(fr) for fr in photo.face_rects_grid],
+        "protected_rects_grid": [
+            _rect_obj(fr) for fr in _protected_rects_relative(photo, cfg)
+        ],
+    }
+
+
+def _reconstruct_solver_page(
+    placements_payload: list[dict[str, Any]],
+    photos: list[Photo],
+    cfg: Config,
+) -> PageLayout:
+    page_state = PageState(cfg=cfg)
+    photo_by_id = {photo.id: photo for photo in photos}
+
+    for placement_obj in placements_payload:
+        photo_id = int(placement_obj["photo_id"])
+        photo = photo_by_id[photo_id]
+        px = int(placement_obj["x"])
+        py = int(placement_obj["y"])
+        res = _placement_valid(photo, page_state, px, py, return_reason=True)
+        if isinstance(res, tuple):
+            _, reason = res
+            raise RuntimeError(
+                f"Rust solver reconstruction failed for {photo.path} "
+                f"(photo_id={photo.id}, x={px}, y={py}): {reason}"
+            )
+        add_placement_to_page(page_state, res)
+
+    return PageLayout(placements=page_state.placements)
+
+
 def _solve_single_page_with_budget(photos: list[Photo], cfg: Config) -> list[PageLayout]:
+    if not photos:
+        return [PageLayout(placements=[])]
+
     try:
-        placer = CPSatPlacer(photos, cfg, max_pages=1)
-        return placer.solve()
+        native = _load_rust_solver_module()
+        result = native.solve_final_page(
+            _rust_solver_config(cfg),
+            [_rust_solver_photo_payload(photo, cfg) for photo in photos],
+        )
+        placements_payload = list(result.get("placements", []))
+        if not placements_payload:
+            return []
+        return [_reconstruct_solver_page(placements_payload, photos, cfg)]
     except RuntimeError:
         return []
+    except Exception as exc:
+        raise RuntimeError(f"Rust final solver failed: {exc}") from exc
 
 
 def reflow_pages_with_page_time(
@@ -1757,7 +1858,7 @@ def reflow_pages_with_page_time(
         best_layout = first_layout
         best_photos = page_photos
         if first_cover < reflow_target_coverage:
-            reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
+            reverse_scale = _reflow_scale_factor(first_cover)
             fixed_cover_for_reflow = first_cover
             if cfg.debug_ascii:
                 print(
@@ -1967,187 +2068,32 @@ def _solve_single_page_pool_fit_only(
         return _SinglePagePoolSolveResult(
             page=PageLayout(placements=[]), selected_photo_ids=set()
         )
-
-    from ortools.sat.python import cp_model
-
-    model = cp_model.CpModel()
-    page_w = cfg.page_w_grid
-    page_h = cfg.page_h_grid
-    m = cfg.off_page_margin_grid
-    lm = cfg.page_margin_grid
-
-    x = [model.NewIntVar(-m, page_w + m, f"x_{i}") for i in range(len(photos))]
-    y = [model.NewIntVar(-m, page_h + m, f"y_{i}") for i in range(len(photos))]
-    use = [model.NewBoolVar(f"use_{i}") for i in range(len(photos))]
-
-    if require_all:
-        for u in use:
-            model.Add(u == 1)
-
     required_ids = set(required_photo_ids or set())
     if force_selected_ids:
         required_ids.update(force_selected_ids)
-    if required_ids:
-        for i, p in enumerate(photos):
-            if p.id in required_ids:
-                model.Add(use[i] == 1)
-
-    def _equiv_and(out: Any, lits: list[Any]) -> None:
-        model.AddBoolAnd(lits).OnlyEnforceIf(out)
-        model.AddBoolOr([lit.Not() for lit in lits]).OnlyEnforceIf(out.Not())
-
-    ij_areas: dict[tuple[int, int], Any] = {}
-    areas_outside: list[Any] = []
-
-    live_x1, live_y1 = lm, lm
-    live_x2, live_y2 = page_w - lm, page_h - lm
-    for i, p1 in enumerate(photos):
-        vis = _add_live_intersection_and_area_outside(
-            model,
-            x_var=x[i],
-            y_var=y[i],
-            inner_w=p1.inner_w_grid,
-            inner_h=p1.inner_h_grid,
-            page_w=page_w,
-            page_h=page_h,
-            page_margin=lm,
-            name_suffix=str(i),
-            active_lit=use[i],
-        )
-        ix_start = vis.ix_start
-        iy_start = vis.iy_start
-        areas_outside.append(vis.area_outside)
-
-        _add_face_safe_bounds(
-            model,
-            ix_start=ix_start,
-            iy_start=iy_start,
-            face_rects_grid=p1.face_rects_grid,
-            face_safe_grid=cfg.face_safe_grid,
-            page_w=page_w,
-            page_h=page_h,
-            active_lit=use[i],
-        )
-
-        for j, p2 in enumerate(photos):
-            if i <= j:
-                continue
-
-            both_used = model.NewBoolVar(f"both_used_{i}_{j}")
-            _equiv_and(both_used, [use[i], use[j]])
-
-            jx_start = x[j]
-            jy_start = y[j]
-
-            for fr in p2.face_rects_grid:
-                safe_r = fr.expanded(cfg.face_safe_grid)
-                b_left = model.NewBoolVar(f"fbl_{i}_{j}")
-                model.Add(
-                    x[i] + p1.inner_w_grid <= x[j] + safe_r.x
-                ).OnlyEnforceIf([both_used, b_left])
-                b_right = model.NewBoolVar(f"fbr_{i}_{j}")
-                model.Add(x[i] >= x[j] + safe_r.x2).OnlyEnforceIf(
-                    [both_used, b_right]
-                )
-                b_top = model.NewBoolVar(f"fbt_{i}_{j}")
-                model.Add(
-                    y[i] + p1.inner_h_grid <= y[j] + safe_r.y
-                ).OnlyEnforceIf([both_used, b_top])
-                b_bottom = model.NewBoolVar(f"fbb_{i}_{j}")
-                model.Add(y[i] >= y[j] + safe_r.y2).OnlyEnforceIf(
-                    [both_used, b_bottom]
-                )
-                model.AddBoolOr([b_left, b_right, b_top, b_bottom]).OnlyEnforceIf(
-                    both_used
-                )
-
-            ix2_start = x[j]
-            iy2_start = y[j]
-            ij_area = _add_pairwise_ij_area(
-                model,
-                ix_start=x[i],
-                iy_start=y[i],
-                i_inner_w=p1.inner_w_grid,
-                i_inner_h=p1.inner_h_grid,
-                jx_start=ix2_start,
-                jy_start=iy2_start,
-                j_inner_w=p2.inner_w_grid,
-                j_inner_h=p2.inner_h_grid,
-                m=m,
-                page_w=page_w,
-                page_h=page_h,
-                name_suffix=f"{i}_{j}",
-                active_lit=both_used,
-            )
-            ij_areas[(i, j)] = ij_area
-
-    _add_overlap_limit_constraints(
-        model,
-        photos=photos,
-        cfg=cfg,
-        areas_outside=areas_outside,
-        ij_areas=ij_areas,
-        use=use,
-    )
-
-    selected_count_var = model.NewIntVar(0, len(photos), "selected_count_pool")
-    model.Add(selected_count_var == sum(use))
-    model.Maximize(selected_count_var)
-
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = cfg.page_time
-    solver.parameters.random_seed = seed
     satisfy_ids = set(satisfy_photo_ids or set())
-    satisfy_indices = [i for i, p in enumerate(photos) if p.id in satisfy_ids]
 
-    callback = None
-    if satisfy_indices:
+    try:
+        native = _load_rust_solver_module()
+        result = native.solve_pool_page(
+            _rust_solver_config(cfg),
+            [_rust_solver_photo_payload(photo, cfg) for photo in photos],
+            sorted(required_ids),
+            sorted(satisfy_ids),
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Rust pool solver failed: {exc}") from exc
 
-        class _SatisfyPhotosCallback(cp_model.CpSolverSolutionCallback):
-            def __init__(self, use_vars: list[Any], satisfy_var_indices: list[int]):
-                cp_model.CpSolverSolutionCallback.__init__(self)
-                self._use_vars = use_vars
-                self._satisfy_var_indices = satisfy_var_indices
-
-            def on_solution_callback(self) -> None:
-                if all(self.Value(self._use_vars[idx]) for idx in self._satisfy_var_indices):
-                    self.StopSearch()
-
-        callback = _SatisfyPhotosCallback(use, satisfy_indices)
-    if callback is not None:
-        status = solver.Solve(model, callback)
-    else:
-        status = solver.Solve(model)
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+    placements_payload = list(result.get("placements", []))
+    selected_photo_ids = {int(v) for v in result.get("selected_photo_ids", [])}
+    if require_all and selected_photo_ids != {photo.id for photo in photos}:
+        return None
+    if not placements_payload or not selected_photo_ids:
         return None
 
-    selected_count = sum(solver.Value(u) for u in use)
-    if require_all and selected_count != len(photos):
-        return None
-    if selected_count == 0:
-        return None
-
-    selected_indices = [i for i in range(len(photos)) if solver.Value(use[i]) == 1]
-    page_state = PageState(cfg=cfg)
-    selected_photo_ids: set[int] = set()
-
-    for i in selected_indices:
-        photo = photos[i]
-        px = solver.Value(x[i])
-        py = solver.Value(y[i])
-        res = _placement_valid(photo, page_state, px, py, return_reason=True)
-        if isinstance(res, tuple):
-            _, reason = res
-            raise RuntimeError(
-                f"Single-page pool reconstruction failed for {photo.path} "
-                f"(photo_id={photo.id}): {reason}"
-            )
-        placement = res
-        add_placement_to_page(page_state, placement)
-        selected_photo_ids.add(photo.id)
-
+    page = _reconstruct_solver_page(placements_payload, photos, cfg)
     return _SinglePagePoolSolveResult(
-        page=PageLayout(placements=page_state.placements),
+        page=page,
         selected_photo_ids=selected_photo_ids,
     )
 
@@ -2740,7 +2686,7 @@ def _layout_metadata(cfg: Config) -> dict[str, Any]:
         "page_margin_in": cfg.page_margin_in,
         "page_margin_grid": cfg.page_margin_grid,
         "face_safe_in": cfg.face_safe_in,
-        "overlap_max": cfg.overlap_max,
+        "crop_fraction": cfg.crop_fraction,
         "scale": cfg.scale,
     }
 
@@ -2911,8 +2857,8 @@ def _apply_layout_metadata_to_config(cfg: Config, data: dict[str, Any]) -> None:
         cfg.margin_in = float(data["margin_in"])
     if "face_safe_in" in data:
         cfg.face_safe_in = float(data["face_safe_in"])
-    if "overlap_max" in data:
-        cfg.overlap_max = float(data["overlap_max"])
+    if "crop_fraction" in data:
+        cfg.crop_fraction = float(data["crop_fraction"])
     if "scale" in data:
         cfg.scale = float(data["scale"])
     if "page_margin_in" in data:
@@ -3123,7 +3069,7 @@ def _validate_matching_layout_metadata(
         "margin_in",
         "page_margin_in",
         "face_safe_in",
-        "overlap_max",
+        "crop_fraction",
         "scale",
     ):
         if lhs.get(key) != rhs.get(key):
@@ -3445,12 +3391,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
 
     p.add_argument(
-        "--overlap",
+        "--crop",
         type=float,
-        default=25.0,
+        default=0.15,
         help=(
-            "Max overlap as fraction or percent (for backward-compatibility). "
-            "Accepts 0.0-1.0 or 0-100."
+            "Allowed crop per edge as a fraction of the placed inner image. "
+            "This controls the size of the protected central region."
         ),
     )
     p.add_argument(
@@ -3477,7 +3423,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=float,
         default=12.0,
         help=(
-            "Time budget in seconds for each CP-SAT page solve during rough planning. "
+            "Time budget in seconds for each native brute-force page solve during rough planning. "
             "If both --rough-time and --final-time are 0, lower-bound heuristic-only mode is used."
         ),
     )
@@ -3486,7 +3432,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=float,
         default=1.0,
         help=(
-            "Time budget in seconds for each CP-SAT page solve during reflow/ refinement. "
+            "Time budget in seconds for each native brute-force page solve during reflow/refinement. "
             "Set to 0 to skip reflow."
         ),
     )
@@ -3648,7 +3594,6 @@ def main(argv: list[str]) -> int:
             "Pillow",
             "exifread",
             "tqdm",
-            "ortools",
         ]
         reqs.extend(
             [
@@ -3673,17 +3618,14 @@ def main(argv: list[str]) -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    overlap = float(args.overlap)
-    if overlap > 1.0:
-        overlap = overlap / 100.0
-    overlap = clamp(overlap, 0.0, 0.95)
+    crop_fraction = float(args.crop)
 
     rough_time = float(args.rough_time)
     final_time = float(args.final_time)
 
     cfg = Config(
         dpi=int(args.dpi),
-        overlap_max=overlap,
+        crop_fraction=crop_fraction,
         scale=float(args.scale),
         margin_in=float(args.margin),
         page_margin_in=float(args.page_margin),
@@ -3707,6 +3649,12 @@ def main(argv: list[str]) -> int:
     if cfg.margin_in < 0.0 or cfg.margin_in > 0.25:
         print(
             f"Error: --margin must be between 0.0 and 0.25 inches (got {cfg.margin_in})",
+            file=sys.stderr,
+        )
+        return 1
+    if cfg.crop_fraction < 0.0 or cfg.crop_fraction >= 0.5:
+        print(
+            f"Error: --crop must be in [0.0, 0.5) (got {cfg.crop_fraction})",
             file=sys.stderr,
         )
         return 1

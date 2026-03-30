@@ -8,7 +8,6 @@ dependencies = [
     "exifread",
     "google-genai",
     "tqdm",
-    "ortools>=9.15.6755",
 ]
 
 [project.optional-dependencies]
