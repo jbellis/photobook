@@ -24,10 +24,6 @@ impl Rect {
     fn y2(self) -> i32 {
         self.y + self.h
     }
-
-    fn intersects(self, other: Rect) -> bool {
-        self.x < other.x2() && other.x < self.x2() && self.y < other.y2() && other.y < self.y2()
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -182,13 +178,6 @@ fn row_mask(x0: i32, x1: i32) -> u64 {
     bits_len_mask(len) << start
 }
 
-fn range_mask(start: usize, end: usize) -> u64 {
-    if end <= start {
-        return 0;
-    }
-    bits_len_mask(end - start) << start
-}
-
 fn axis_overlap(a0: i32, a1: i32, b0: i32, b1: i32) -> i32 {
     max(0, min(a1, b1) - max(a0, b0))
 }
@@ -317,45 +306,6 @@ fn valid_positions(photo: &PhotoData, cfg: &PyConfig) -> Vec<(i32, i32)> {
     out
 }
 
-fn clear_candidate_interval(valid: &mut u64, span_len: usize, x_min: i32, lo: i32, hi: i32) {
-    let clamped_lo = max(lo, x_min);
-    let clamped_hi = min(hi, x_min + span_len as i32 - 1);
-    if clamped_lo > clamped_hi {
-        return;
-    }
-    let start = (clamped_lo - x_min) as usize;
-    let end = (clamped_hi - x_min + 1) as usize;
-    *valid &= !range_mask(start, end);
-}
-
-fn clear_invalid_x_starts(
-    valid: &mut u64,
-    span_len: usize,
-    x_min: i32,
-    inner_w: i32,
-    mut existing_mask: u64,
-) {
-    while existing_mask != 0 {
-        let start = existing_mask.trailing_zeros() as usize;
-        let shifted = existing_mask >> start;
-        let len = shifted.trailing_ones() as usize;
-        let end = start + len - 1;
-        let existing_start = start as i32;
-        let existing_end = end as i32;
-        clear_candidate_interval(
-            valid,
-            span_len,
-            x_min,
-            existing_start - inner_w + 1,
-            existing_end,
-        );
-        if *valid == 0 {
-            return;
-        }
-        existing_mask &= !range_mask(start, end + 1);
-    }
-}
-
 fn for_each_candidate_position<F: FnMut(i32, i32)>(
     photo: &PhotoData,
     state: &SearchState,
@@ -365,33 +315,32 @@ fn for_each_candidate_position<F: FnMut(i32, i32)>(
     let Some(bounds) = placement_bounds(photo, cfg) else {
         return;
     };
-    let span_len = (bounds.x1 - bounds.x0 + 1) as usize;
-    assert!(span_len <= 64, "candidate x span must fit in u64");
-
     for y in bounds.y0..=bounds.y1 {
-        let mut valid = bits_len_mask(span_len);
         let row_start = max(0, y) as usize;
         let row_end = min(cfg.page_h_grid, y + photo.inner_h) as usize;
-        for row in row_start..row_end {
-            let existing = state.protected_rows[row];
-            if existing == 0 {
-                continue;
-            }
-            clear_invalid_x_starts(
-                &mut valid,
-                span_len,
-                bounds.x0,
-                photo.inner_w,
-                existing,
-            );
-            if valid == 0 {
+        let mut x = bounds.x0;
+        while x <= bounds.x1 {
+            let mask = row_mask(max(0, x), min(cfg.page_w_grid, x + photo.inner_w));
+            debug_assert!(mask != 0, "candidate span must overlap the page");
+
+            let mut jumped = false;
+            for row in row_start..row_end {
+                let overlap = state.protected_rows[row] & mask;
+                if overlap == 0 {
+                    continue;
+                }
+                let rightmost_overlap = 63_i32 - (overlap.leading_zeros() as i32);
+                x = max(
+                    x + 1,
+                    rightmost_overlap + 1,
+                );
+                jumped = true;
                 break;
             }
-        }
-        while valid != 0 {
-            let idx = valid.trailing_zeros() as i32;
-            f(bounds.x0 + idx, y);
-            valid &= valid - 1;
+            if !jumped {
+                f(x, y);
+                x += 1;
+            }
         }
     }
 }
@@ -603,18 +552,6 @@ fn build_child_state(
     }
 }
 
-#[inline(never)]
-fn try_place(photo: &PhotoData, state: &SearchState, cfg: &PyConfig, x: i32, y: i32) -> SearchState {
-    let inner = Rect {
-        x,
-        y,
-        w: photo.inner_w,
-        h: photo.inner_h,
-    };
-    debug_assert!(inner.intersects(live_rect(cfg)));
-    build_child_state(photo, state, inner, cfg)
-}
-
 fn final_dfs(
     photos: &[PhotoData],
     cfg: &PyConfig,
@@ -640,7 +577,13 @@ fn final_dfs(
         let photo = &photos[*photo_idx];
         let next_remaining = remove_index(&node.remaining, branch_idx);
         for_each_candidate_position(photo, &node.state, cfg, |x, y| {
-            let next_state = try_place(photo, &node.state, cfg, x, y);
+            let inner = Rect {
+                x,
+                y,
+                w: photo.inner_w,
+                h: photo.inner_h,
+            };
+            let next_state = build_child_state(photo, &node.state, inner, cfg);
             final_dfs(
                 photos,
                 cfg,
@@ -688,7 +631,13 @@ fn pool_dfs(
         let photo = &photos[*photo_idx];
         let next_remaining = remove_index(&node.remaining, branch_idx);
         for_each_candidate_position(photo, &node.state, cfg, |x, y| {
-            let next_state = try_place(photo, &node.state, cfg, x, y);
+            let inner = Rect {
+                x,
+                y,
+                w: photo.inner_w,
+                h: photo.inner_h,
+            };
+            let next_state = build_child_state(photo, &node.state, inner, cfg);
             pool_dfs(
                 photos,
                 cfg,
@@ -716,8 +665,14 @@ fn initial_final_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<FinalNode> {
             let remaining = remove_index(&all_indices, photo_idx);
             let mut seeds = Vec::new();
             for_each_candidate_position(photo, &root, cfg, |x, y| {
+                let inner = Rect {
+                    x,
+                    y,
+                    w: photo.inner_w,
+                    h: photo.inner_h,
+                };
                 seeds.push(FinalNode {
-                    state: try_place(photo, &root, cfg, x, y),
+                    state: build_child_state(photo, &root, inner, cfg),
                     remaining: remaining.clone(),
                 });
             });
@@ -737,8 +692,14 @@ fn initial_pool_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<PoolNode> {
             let remaining = remove_index(&all_indices, photo_idx);
             let mut seeds = Vec::new();
             for_each_candidate_position(photo, &root, cfg, |x, y| {
+                let inner = Rect {
+                    x,
+                    y,
+                    w: photo.inner_w,
+                    h: photo.inner_h,
+                };
                 seeds.push(PoolNode {
-                    state: try_place(photo, &root, cfg, x, y),
+                    state: build_child_state(photo, &root, inner, cfg),
                     remaining: remaining.clone(),
                 });
             });
@@ -910,7 +871,17 @@ mod tests {
         let cfg = cfg();
         let base = photo();
         let root = SearchState::new(&cfg);
-        let placed = try_place(&base, &root, &cfg, 0, 0);
+        let placed = build_child_state(
+            &base,
+            &root,
+            Rect {
+                x: 0,
+                y: 0,
+                w: base.inner_w,
+                h: base.inner_h,
+            },
+            &cfg,
+        );
         let mut candidates = Vec::new();
         for_each_candidate_position(&base, &placed, &cfg, |x, y| candidates.push((x, y)));
         assert!(!candidates.contains(&(0, 0)));
