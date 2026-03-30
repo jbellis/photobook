@@ -5,15 +5,16 @@ You must export LD_LIBRARY_PATH before running this; trying to inline it with th
 
 export LD_LIBRARY_PATH="$(uv run --python 3.10 python -c 'import nvidia.cudnn; print(nvidia.cudnn.__path__[0])')/lib:$LD_LIBRARY_PATH"
 
-# Rust lower-bound extension
+# Rust protected-core solver
 
-Before using lower-bound planning, build the native extension once:
+Before running layout planning or tests, build the native extension:
 
 ```
 cargo build --manifest-path photobook/rust_lower_bound/Cargo.toml --release
 ```
 
-The compiled module is loaded from `photobook/rust_lower_bound/target/release/` at runtime.  
+The compiled module is loaded from `photobook/rust_lower_bound/target/release/` at runtime.
+If the Rust source changes, rebuild before running the program or the test suite.
 
 # Running
 Use uv:

@@ -66,7 +66,6 @@ class TestPlacementConstruction:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=inner.area,
-            occluded_area_est=0,
         )
         assert pl.outer.w == 20
         assert pl.outer.h == 16
@@ -91,14 +90,13 @@ class TestPlacementConstruction:
             face_rects_page=[face_rect],
             face_safe_rects_page=[face_safe],
             inner_area=inner.area,
-            occluded_area_est=0,
         )
         assert len(pl.face_rects_page) == 1
         assert len(pl.face_safe_rects_page) == 1
         assert isinstance(pl.face_rects_page[0], GridRect)
         assert isinstance(pl.face_safe_rects_page[0], GridRect)
 
-    def test_placement_occluded_area_is_int(self):
+    def test_placement_inner_area_is_int(self):
         outer = GridRect(0, 0, 10, 10)
         inner = GridRect(1, 1, 8, 8)
         pl = Placement(
@@ -110,10 +108,9 @@ class TestPlacementConstruction:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=64,
-            occluded_area_est=10,
         )
-        assert isinstance(pl.occluded_area_est, int)
-        assert pl.occluded_area_est == 10
+        assert isinstance(pl.inner_area, int)
+        assert pl.inner_area == 64
 
     def test_placement_with_pixel_dimensions(self):
         outer = GridRect(0, 0, 20, 16)
@@ -127,7 +124,6 @@ class TestPlacementConstruction:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=inner.area,
-            occluded_area_est=0,
             inner_w_px=1300,
             inner_h_px=1000,
         )
@@ -290,14 +286,14 @@ class TestPlacementValid:
         assert pl.outer.y == -cfg.margin_grid
         assert pl.inner.y == 0
 
-    def test_faceless_photo_rejects_excessive_top_crop(self):
-        cfg = Config()
+    def test_faceless_photo_can_touch_top_of_live_area(self):
+        cfg = Config(crop_max=0.25)
         page = PageState(cfg=cfg)
         photo = make_test_photo(outer_w_grid=20, outer_h_grid=16)
 
         pl = _placement_valid(photo, page, cfg.page_margin_grid, -cfg.margin_grid)
 
-        assert pl is None
+        assert pl is not None
 
     def test_placement_cannot_cover_existing_face_safe(self):
         cfg = Config()
@@ -312,13 +308,35 @@ class TestPlacementValid:
             face_rects_page=[GridRect(15, 15, 4, 4)],
             face_safe_rects_page=[GridRect(13, 13, 8, 8)],
             inner_area=252,
-            occluded_area_est=0,
         )
         page.placements.append(existing)
 
         photo = make_test_photo(outer_w_grid=20, outer_h_grid=16)
         pl = _placement_valid(photo, page, 10, 10)
         assert pl is None
+
+    def test_placement_rejects_overlap_into_protected_core(self):
+        cfg = Config(crop_max=0.25)
+        page = PageState(cfg=cfg)
+
+        lower = make_test_photo(
+            photo_id=1,
+            outer_w_grid=20,
+            outer_h_grid=16,
+        )
+        lower_pl = _placement_valid(lower, page, 10, 10)
+        assert lower_pl is not None
+        add_placement_to_page(page, lower_pl)
+
+        upper = make_test_photo(
+            photo_id=2,
+            outer_w_grid=8,
+            outer_h_grid=16,
+        )
+        rejected = _placement_valid(upper, page, 12, 10, return_reason=True)
+
+        assert isinstance(rejected, tuple)
+        assert "protected rect" in rejected[1]
 
 
 class TestAddPlacementToPage:
@@ -336,41 +354,33 @@ class TestAddPlacementToPage:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
         )
 
         add_placement_to_page(page, pl)
         assert len(page.placements) == 1
         assert page.placements[0] == pl
 
-    def test_updates_occluded_area_for_existing(self):
+    def test_add_placement_keeps_existing_order(self):
         cfg = Config()
         page = PageState(cfg=cfg)
 
-        pl1 = Placement(
+        lower = make_test_photo(
             photo_id=1,
-            path="/test/1.jpg",
-            face_count=0,
-            outer=GridRect(0, 0, 20, 16),
-            inner=GridRect(1, 1, 18, 14),
-            face_rects_page=[],
-            face_safe_rects_page=[],
-            inner_area=252,
-            occluded_area_est=0,
+            outer_w_grid=20,
+            outer_h_grid=16,
         )
-        add_placement_to_page(page, pl1)
-
-        pl2 = Placement(
+        upper = make_test_photo(
             photo_id=2,
-            path="/test/2.jpg",
-            face_count=0,
-            outer=GridRect(10, 8, 20, 16),
-            inner=GridRect(11, 9, 18, 14),
-            face_rects_page=[],
-            face_safe_rects_page=[],
-            inner_area=252,
-            occluded_area_est=0,
+            outer_w_grid=8,
+            outer_h_grid=16,
         )
-        add_placement_to_page(page, pl2)
 
-        assert pl1.occluded_area_est > 0
+        lower_pl = _placement_valid(lower, page, 10, 10)
+        assert lower_pl is not None
+        add_placement_to_page(page, lower_pl)
+
+        upper_pl = _placement_valid(upper, page, 6, 10)
+        assert upper_pl is not None
+        add_placement_to_page(page, upper_pl)
+
+        assert [pl.photo_id for pl in page.placements] == [1, 2]

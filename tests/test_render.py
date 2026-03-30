@@ -27,7 +27,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1350,  # Actual pixel dimensions
             inner_h_px=1050,
         )
@@ -65,7 +64,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=photo.inner_w_grid * photo.inner_h_grid,
-            occluded_area_est=0,
             inner_w_px=photo.inner_w_px,
             inner_h_px=photo.inner_h_px,
         )
@@ -93,7 +91,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1300,
             inner_h_px=1050,
         )
@@ -129,7 +126,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=154,
-            occluded_area_est=0,
             inner_w_px=actual_inner_w_px,
             inner_h_px=1050,
         )
@@ -159,7 +155,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1350,
             inner_h_px=1000,  # Actual is smaller than grid-based (14 * 75 = 1050)
         )
@@ -195,7 +190,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=198,
-            occluded_area_est=0,
             inner_w_px=1350,
             inner_h_px=actual_inner_h_px,
         )
@@ -225,7 +219,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1300,
             inner_h_px=1000,
         )
@@ -256,7 +249,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1300,
             inner_h_px=1000,
         )
@@ -287,7 +279,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=inner_w_grid * 14,
-            occluded_area_est=0,
             inner_w_px=actual_inner_w_px,
             inner_h_px=1050,
         )
@@ -322,7 +313,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1280,
             inner_h_px=1050,
         )
@@ -356,7 +346,6 @@ class TestComputeRenderOffset:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=inner_w_grid * inner_h_grid,
-            occluded_area_est=0,
             inner_w_px=actual_w_px,
             inner_h_px=actual_h_px,
         )
@@ -387,7 +376,6 @@ class TestPlacementWithPixelDimensions:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1300,
             inner_h_px=1000,
         )
@@ -406,7 +394,6 @@ class TestPlacementWithPixelDimensions:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
         )
 
         assert pl.inner_w_px == 0

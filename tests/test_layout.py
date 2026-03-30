@@ -1,12 +1,12 @@
 """Tests for layout planning functions in photobook/collage.py."""
 
 import datetime as dt
-import json
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 import photobook.collage as collage
+import photobook.lower_bound as lower_bound
 
 
 from photobook.rect import GridRect, grid_to_pixels
@@ -22,7 +22,6 @@ from photobook.collage import (
     PageLayout,
     _quantize_scale_to_grid_units,
     _reflow_scale_factor,
-    _scaled_page_photo,
     parse_args,
     pages_from_json,
     pages_to_json,
@@ -30,7 +29,6 @@ from photobook.collage import (
     _resume_path_from_args,
     load_pages_from_json,
     load_final_pages_from_jsonl,
-    load_plan_pages_from_jsonl,
     reflow_pages_with_page_time,
     plan_pages_for_photos,
     _initialize_jsonl_artifact,
@@ -144,7 +142,9 @@ def make_test_photo(
     return photo
 
 
-def test_render_ascii_debug_header_includes_coverage(default_config: Config, capsys: pytest.CaptureFixture[str]):
+def test_render_ascii_debug_header_includes_coverage(
+    default_config: Config, capsys: pytest.CaptureFixture[str]
+):
     cfg = default_config
     photo = make_test_photo(1, outer_w_grid=20, outer_h_grid=16)
     page_with_photo = PageLayout(
@@ -154,7 +154,10 @@ def test_render_ascii_debug_header_includes_coverage(default_config: Config, cap
                 path=photo.path,
                 face_count=0,
                 outer=GridRect(
-                    cfg.page_margin_grid, cfg.page_margin_grid, photo.outer_w_grid, photo.outer_h_grid
+                    cfg.page_margin_grid,
+                    cfg.page_margin_grid,
+                    photo.outer_w_grid,
+                    photo.outer_h_grid,
                 ),
                 inner=GridRect(
                     cfg.page_margin_grid + 1,
@@ -165,7 +168,6 @@ def test_render_ascii_debug_header_includes_coverage(default_config: Config, cap
                 face_rects_page=[],
                 face_safe_rects_page=[],
                 inner_area=photo.inner_w_grid * photo.inner_h_grid,
-                occluded_area_est=0,
             )
         ]
     )
@@ -175,7 +177,11 @@ def test_render_ascii_debug_header_includes_coverage(default_config: Config, cap
     expected_empty = f"{calculate_page_coverage(page_empty, cfg):.3f}"
 
     collage.render_ascii_debug([page_with_photo, page_empty], cfg)
-    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("--- PAGE")]
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("--- PAGE")
+    ]
 
     assert len(lines) == 2
     assert f"--- PAGE 0000 --- coverage={expected_with_photo}" in lines[0]
@@ -263,7 +269,9 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
         )
 
     monkeypatch.setattr(collage, "_tqdm", FakeTqdm)
-    monkeypatch.setattr(lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound)
+    monkeypatch.setattr(
+        lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound
+    )
     monkeypatch.setattr(
         collage, "_solve_single_page_pool_fit_only", fake_solve_single_page_pool
     )
@@ -297,31 +305,29 @@ def test_solve_single_page_with_budget_uses_quality_solver(
     cfg = Config()
     called: dict[str, Any] = {}
 
-    class FakePlacer:
-        def __init__(
-            self,
-            photos_arg: list[Photo],
-            cfg_arg: Config,
-            max_pages: int | None = None,
-            pinned_photo_ids: set[int] | None = None,
-        ):
-            called["photos"] = photos_arg
-            called["cfg"] = cfg_arg
-            called["max_pages"] = max_pages
-            called["pinned_photo_ids"] = pinned_photo_ids
+    def fake_solve_lower_bound_page(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        required_photo_ids: set[int] | None = None,
+    ):
+        called["photos"] = photos_arg
+        called["cfg"] = cfg_arg
+        called["required_photo_ids"] = required_photo_ids
 
-        def solve(self) -> list[PageLayout]:
-            called["solve_called"] = True
-            return [make_lb_page([photo])]
+        class Result:
+            placements = make_lb_page([photo]).placements
+            selected_ids = {photo.id}
 
-    monkeypatch.setattr(collage, "CPSatPlacer", FakePlacer)
+        return Result()
+
+    monkeypatch.setattr(lower_bound, "solve_lower_bound_page", fake_solve_lower_bound_page)
 
     result = collage._solve_single_page_with_budget([photo], cfg)
 
-    assert called["solve_called"] is True
     assert called["photos"] == [photo]
     assert called["cfg"] is cfg
-    assert called["max_pages"] == 1
+    assert called["required_photo_ids"] == {photo.id}
     assert result and len(result) == 1
 
 
@@ -520,7 +526,9 @@ def test_parse_args_resume_explicit_path():
     assert args.resume == "saved.json"
 
 
-def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_main_with_resume_runs_final_reflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
     cfg = Config()
     called: dict[str, Any] = {}
@@ -576,7 +584,9 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
     assert called["rough_time"] == 12.0
 
 
-def test_main_with_resume_skips_final_reflow_when_final_time_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_main_with_resume_skips_final_reflow_when_final_time_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
     resume_pages = [make_lb_page([photo])]
     called: dict[str, bool] = {}
@@ -622,7 +632,10 @@ def test_main_writes_jpg_once_after_lower_bound_planning(
     render_calls: dict[str, Any] = {"count": 0}
 
     def fake_render_jpg_pages(
-        pages_arg: list[PageLayout], cfg: Config, out_dir_arg: Path, start_index: int = 0
+        pages_arg: list[PageLayout],
+        cfg: Config,
+        out_dir_arg: Path,
+        start_index: int = 0,
     ) -> None:
         render_calls["count"] += 1
         render_calls["pages"] = pages_arg
@@ -704,7 +717,10 @@ def test_main_writes_jpg_after_final_reflow_for_regular_planning(
         return final_pages
 
     def fake_render_jpg_pages(
-        pages_arg: list[PageLayout], cfg: Config, out_dir_arg: Path, start_index: int = 0
+        pages_arg: list[PageLayout],
+        cfg: Config,
+        out_dir_arg: Path,
+        start_index: int = 0,
     ) -> None:
         render_calls["count"] += 1
         render_calls["pages"] = pages_arg
@@ -766,7 +782,10 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
         return final_pages
 
     def fake_render_jpg_pages(
-        pages_arg: list[PageLayout], cfg: Config, out_dir_arg: Path, start_index: int = 0
+        pages_arg: list[PageLayout],
+        cfg: Config,
+        out_dir_arg: Path,
+        start_index: int = 0,
     ) -> None:
         render_calls["count"] += 1
         render_calls["pages"] = pages_arg
@@ -913,7 +932,6 @@ def test_find_optimal_insertion_minimizes_adjacent_sort_distance():
                     face_rects_page=[],
                     face_safe_rects_page=[],
                     inner_area=80,
-                    occluded_area_est=0,
                 )
             ]
         )
@@ -938,7 +956,6 @@ def test_layout_json_roundtrip_reconstructs_placement_fields():
                 face_rects_page=[GridRect(14, 12, 3, 3)],
                 face_safe_rects_page=[GridRect(12, 10, 7, 7)],
                 inner_area=320,
-                occluded_area_est=17,
                 inner_w_px=1495,
                 inner_h_px=1200,
                 crop_x=15,
@@ -960,7 +977,6 @@ def test_layout_json_roundtrip_reconstructs_placement_fields():
     assert rebuilt.face_rects_page == [GridRect(14, 12, 3, 3)]
     assert rebuilt.face_safe_rects_page == [GridRect(12, 10, 7, 7)]
     assert rebuilt.inner_area == 320
-    assert rebuilt.occluded_area_est == 17
     assert rebuilt.inner_w_px == 1495
     assert rebuilt.inner_h_px == 1200
     assert rebuilt.crop_x == 15
@@ -995,16 +1011,13 @@ class TestCoverageAndReflow:
                     photo_id=1,
                     path="/test/1.jpg",
                     face_count=0,
-                    outer=GridRect(
-                        cfg.page_margin_grid, cfg.page_margin_grid, 40, 30
-                    ),
+                    outer=GridRect(cfg.page_margin_grid, cfg.page_margin_grid, 40, 30),
                     inner=GridRect(
                         cfg.page_margin_grid + 1, cfg.page_margin_grid + 1, 38, 28
                     ),
                     face_rects_page=[],
                     face_safe_rects_page=[],
                     inner_area=1520,
-                    occluded_area_est=0,
                 ),
                 Placement(
                     photo_id=2,
@@ -1019,7 +1032,6 @@ class TestCoverageAndReflow:
                     face_rects_page=[],
                     face_safe_rects_page=[],
                     inner_area=1520,
-                    occluded_area_est=0,
                 ),
             ]
         )
@@ -1051,7 +1063,6 @@ class TestCoverageAndReflow:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=inner_w_grid * inner_h_grid,
-            occluded_area_est=0,
         )
 
         page = PageLayout([pl])
@@ -1071,7 +1082,6 @@ class TestCoverageAndReflow:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1300,
             inner_h_px=1050,
         )
@@ -1093,7 +1103,6 @@ class TestCoverageAndReflow:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
             inner_w_px=1350,
             inner_h_px=1000,
         )
@@ -1120,14 +1129,12 @@ class TestCoverageAndReflow:
             face_rects_page=[],
             face_safe_rects_page=[],
             inner_area=252,
-            occluded_area_est=0,
         )
 
         page = PageLayout([pl])
         coverage = calculate_page_coverage(page, cfg)
-        live_area = (
-            (cfg.page_w_grid - 2 * cfg.page_margin_grid)
-            * (cfg.page_h_grid - 2 * cfg.page_margin_grid)
+        live_area = (cfg.page_w_grid - 2 * cfg.page_margin_grid) * (
+            cfg.page_h_grid - 2 * cfg.page_margin_grid
         )
         edge_expected = _coverage_ratio_for_single_placement(pl, cfg)
         inner_expected = (pl.inner.w * pl.inner.h) / live_area
@@ -1150,7 +1157,6 @@ class TestCoverageAndReflow:
                     face_rects_page=[],
                     face_safe_rects_page=[],
                     inner_area=252,
-                    occluded_area_est=0,
                 ),
                 Placement(
                     photo_id=2,
@@ -1161,14 +1167,12 @@ class TestCoverageAndReflow:
                     face_rects_page=[],
                     face_safe_rects_page=[],
                     inner_area=252,
-                    occluded_area_est=0,
                 ),
             ]
         )
 
-        live_area = (
-            (cfg.page_w_grid - 2 * cfg.page_margin_grid)
-            * (cfg.page_h_grid - 2 * cfg.page_margin_grid)
+        live_area = (cfg.page_w_grid - 2 * cfg.page_margin_grid) * (
+            cfg.page_h_grid - 2 * cfg.page_margin_grid
         )
         coverage = calculate_page_coverage(page, cfg)
 
@@ -1179,7 +1183,9 @@ class TestCoverageAndReflow:
         assert coverage == pytest.approx(expected)
         assert coverage < full_outer_area_ratio
 
-    def test_reflow_does_not_skip_due_to_overcounted_coverage(self, default_config: Config):
+    def test_reflow_does_not_skip_due_to_overcounted_coverage(
+        self, default_config: Config
+    ):
         cfg = default_config
         photos = [
             Photo(
@@ -1216,7 +1222,6 @@ class TestCoverageAndReflow:
                     face_rects_page=[],
                     face_safe_rects_page=[],
                     inner_area=38 * 28,
-                    occluded_area_est=0,
                 ),
                 Placement(
                     photo_id=2,
@@ -1234,7 +1239,6 @@ class TestCoverageAndReflow:
                     face_rects_page=[],
                     face_safe_rects_page=[],
                     inner_area=38 * 28,
-                    occluded_area_est=0,
                 ),
             ]
         )
@@ -1261,9 +1265,7 @@ class TestCoverageAndReflow:
 
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
-        monkeypatch.setattr(
-            collage, "_embiggen_photos_to_reverse", fake_embiggen
-        )
+        monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
 
         try:
             result_pages = reflow_pages_with_page_time(
@@ -1315,9 +1317,7 @@ class TestCoverageAndReflow:
         )
 
         try:
-            result_pages = reflow_pages_with_page_time(
-                [page], photo_lookup, cfg
-            )
+            result_pages = reflow_pages_with_page_time([page], photo_lookup, cfg)
         finally:
             monkeypatch.undo()
 
@@ -1392,15 +1392,19 @@ class TestCoverageAndReflow:
     def test_reflow_scale_factor_uses_overlap_waste(self):
         cfg = Config()
         covered_ratio = 0.60
-        target = _reflow_scale_factor(covered_ratio, cfg.overlap_max)
-        expected = (1.0 + (1.0 - covered_ratio) / (covered_ratio * (1.0 - cfg.overlap_max))) ** 0.5
+        target = _reflow_scale_factor(covered_ratio, cfg.crop_max)
+        expected = (
+            1.0 + (1.0 - covered_ratio) / (covered_ratio * (1.0 - cfg.crop_max))
+        ) ** 0.5
         assert target == pytest.approx(expected)
 
-        assert _reflow_scale_factor(0.0, cfg.overlap_max) == 1.0
-        assert _reflow_scale_factor(1.0, cfg.overlap_max) == 1.0
+        assert _reflow_scale_factor(0.0, cfg.crop_max) == 1.0
+        assert _reflow_scale_factor(1.0, cfg.crop_max) == 1.0
         assert _reflow_scale_factor(covered_ratio, 1.0) == 1.0
 
-    def test_quantize_scale_to_grid_units_snaps_to_nearest_lower_aligned_scale(self, default_config: Config):
+    def test_quantize_scale_to_grid_units_snaps_to_nearest_lower_aligned_scale(
+        self, default_config: Config
+    ):
         photo = make_test_photo(
             photo_id=1,
             outer_w_grid=6,  # 4 grid units => 300 px
@@ -1416,7 +1420,9 @@ class TestCoverageAndReflow:
         assert scaled_w % grid_px == 0
         assert scaled_h % grid_px == 0
 
-    def test_embiggen_photos_to_reverse_applies_quantized_reflow_scale(self, default_config: Config):
+    def test_embiggen_photos_to_reverse_applies_quantized_reflow_scale(
+        self, default_config: Config
+    ):
         cfg = default_config
         photo = make_test_photo(
             photo_id=1,
@@ -1430,7 +1436,7 @@ class TestCoverageAndReflow:
         assert changed is True
         assert len(scaled_photos) == 1
         scaled = scaled_photos[0]
-        raw_target = _reflow_scale_factor(0.60, cfg.overlap_max)
+        raw_target = _reflow_scale_factor(0.60, cfg.crop_max)
         snapped = _quantize_scale_to_grid_units(photo, cfg, raw_target)
         assert scaled.inner_w_px == int(round(photo.inner_w_px * snapped))
         assert scaled.inner_h_px == int(round(photo.inner_h_px * snapped))
