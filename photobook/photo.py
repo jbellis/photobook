@@ -5,7 +5,7 @@ import datetime as dt
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 from tqdm import tqdm as _tqdm
 
@@ -133,65 +133,6 @@ class Photo:
         for new_id, m in enumerate(out):
             m.id = new_id
         return out
-
-    def detect_faces(
-        self,
-        app: Any,  # InsightFace app
-        nj: Any,  # nvjpeg instance
-        records: dict[str, Any],
-        cache_mtime: float,
-    ) -> Optional[Tuple[Photo, Optional[Any]]]:
-        """Detect faces in a single photo, returning (self, bgr_image_if_not_cached)."""
-        import cupy as cp
-        import numpy as np
-        from PIL import Image, ImageOps
-
-        p = Path(self.path)
-        st = p.stat()
-
-        cache_key = str(Path(self.path).resolve())
-        rec = records.get(cache_key)
-        if rec and st.st_mtime <= cache_mtime and "faces" in rec:
-            self.w_px = int(rec.get("w", 0))
-            self.h_px = int(rec.get("h", 0))
-            self.face_boxes_px = [tuple(map(float, bb)) for bb in rec.get("faces", [])]
-            return self, None
-
-        raw_bytes = p.read_bytes()
-        img_gpu = nj.decode(raw_bytes)
-        img_np = cp.asnumpy(img_gpu)
-
-        im = Image.fromarray(img_np)
-        im = ImageOps.exif_transpose(im).convert("RGB")
-
-        self.w_px, self.h_px = im.size
-        assert self.w_px > 0 and self.h_px > 0
-
-        img_bgr = np.array(im)[:, :, ::-1]
-
-        faces = app.get(img_bgr)
-        bbs = []
-        for f in faces:
-            bb = getattr(f, "bbox", None)
-            if bb is None:
-                continue
-            x1, y1, x2, y2 = map(float, bb)
-            bbs.append(
-                (
-                    min(self.w_px, x1),
-                    min(self.h_px, y1),
-                    min(self.w_px, x2),
-                    min(self.h_px, y2),
-                )
-            )
-
-        self.face_boxes_px = bbs
-        records[cache_key] = {
-            "w": self.w_px,
-            "h": self.h_px,
-            "faces": [list(bb) for bb in bbs],
-        }
-        return self, None
 
     def populate_sizes(self, cfg: Any) -> None:
         """Compute target sizes (grid units & pixels) and face rects (grid units)."""
@@ -556,19 +497,59 @@ class Photo:
         edge_order = {"left": 0, "top": 1, "right": 2, "bottom": 3}
         return max(edges, key=lambda item: (item[1], -edge_order[item[0]]))
 
-    def _faces_for_inner_px(self, iw_px: int, ih_px: int, dpi: int) -> list[Rect]:
-        """Compute face rects in inches for the given inner pixel dimensions."""
-        scale_x = iw_px / float(self.w_px) if self.w_px > 0 else 1.0
-        scale_y = ih_px / float(self.h_px) if self.h_px > 0 else 1.0
+    def _faces_for_window(
+        self,
+        window_px: Rect | None,
+        iw_px: int,
+        ih_px: int,
+        dpi: int,
+    ) -> list[Rect]:
+        """Compute face rects for a source window mapped into the rendered output."""
+        if window_px is None:
+            window_x = 0.0
+            window_y = 0.0
+            window_w = float(self.w_px)
+            window_h = float(self.h_px)
+        else:
+            window_x = window_px.x
+            window_y = window_px.y
+            window_w = window_px.w
+            window_h = window_px.h
+
+        scale_x = iw_px / window_w if window_w > 0 else 1.0
+        scale_y = ih_px / window_h if window_h > 0 else 1.0
         out: list[Rect] = []
         for x1, y1, x2, y2 in self.face_boxes_px:
-            fx = (x1 * scale_x) / dpi
-            fy = (y1 * scale_y) / dpi
-            fw = ((x2 - x1) * scale_x) / dpi
-            fh = ((y2 - y1) * scale_y) / dpi
-            if fw > 0.001 and fh > 0.001:
-                out.append(Rect(fx, fy, fw, fh))
+            fx1 = max(window_x, x1)
+            fy1 = max(window_y, y1)
+            fx2 = min(window_x + window_w, x2)
+            fy2 = min(window_y + window_h, y2)
+            if fx2 <= fx1 or fy2 <= fy1:
+                continue
+
+            rx = ((fx1 - window_x) * scale_x) / dpi
+            ry = ((fy1 - window_y) * scale_y) / dpi
+            rw = ((fx2 - fx1) * scale_x) / dpi
+            rh = ((fy2 - fy1) * scale_y) / dpi
+
+            try:
+                out.append(Rect(rx, ry, rw, rh))
+            except Exception as exc:
+                raise RuntimeError(
+                    "face remap failed "
+                    f"path={self.path!r} "
+                    f"window={window_px!r} "
+                    f"render_px=({iw_px}, {ih_px}) "
+                    f"source_face=({x1}, {y1}, {x2}, {y2}) "
+                    f"clamped_face=({fx1}, {fy1}, {fx2}, {fy2}) "
+                    f"rect_in=({rx}, {ry}, {rw}, {rh}) "
+                    f"scale=({scale_x}, {scale_y})"
+                ) from exc
         return out
+
+    def _faces_for_inner_px(self, iw_px: int, ih_px: int, dpi: int) -> list[Rect]:
+        """Compute face rects in inches for the given inner pixel dimensions."""
+        return self._faces_for_window(None, iw_px, ih_px, dpi)
 
     def _faces_for_crop(
         self,
@@ -581,28 +562,14 @@ class Photo:
         dpi: int,
     ) -> list[Rect]:
         """Compute face rects for a cropped render target."""
-        out: list[Rect] = []
         if crop_w > 0 and crop_h > 0:
-            scale_x = iw_px / float(crop_w)
-            scale_y = ih_px / float(crop_h)
-            for x1, y1, x2, y2 in self.face_boxes_px:
-                fx1 = max(0.0, x1 - crop_x)
-                fy1 = max(0.0, y1 - crop_y)
-                fx2 = min(float(crop_w), x2 - crop_x)
-                fy2 = min(float(crop_h), y2 - crop_y)
-                if fx2 <= fx1 or fy2 <= fy1:
-                    continue
-                out.append(
-                    Rect(
-                        (fx1 * scale_x) / dpi,
-                        (fy1 * scale_y) / dpi,
-                        ((fx2 - fx1) * scale_x) / dpi,
-                        ((fy2 - fy1) * scale_y) / dpi,
-                    )
-                )
-            return out
-
-        return self._faces_for_inner_px(iw_px, ih_px, dpi)
+            return self._faces_for_window(
+                Rect(float(crop_x), float(crop_y), float(crop_w), float(crop_h)),
+                iw_px,
+                ih_px,
+                dpi,
+            )
+        return self._faces_for_window(None, iw_px, ih_px, dpi)
 
     def _faces_to_grid(self, face_rects_in: list[Rect]) -> list[GridRect]:
         """Convert face rects from inches to grid units using ceiling."""

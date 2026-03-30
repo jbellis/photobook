@@ -30,7 +30,8 @@ from photobook.photo import Photo
 SUPPORTED_EXTS = {".jpg", ".jpeg"}
 DEFAULT_THREADS = 20
 FACE_PAD_FRACTION = 0.10
-CACHE_VERSION = 7
+CACHE_VERSION = 8
+MIN_FACE_BOX_PX = 0.3
 GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
 FLASH_TIMEOUT_SECONDS = 20
 DEFAULT_BBOX_OUT_DIR = Path.home() / "winhome" / "Downloads" / f"bbox-v{CACHE_VERSION}"
@@ -104,6 +105,38 @@ def _face_cache_key(path: str, det_size: int, det_thresh: float) -> str:
     return f"{resolved}|det_size={int(det_size)}|det_thresh={det_thresh:.6f}"
 
 
+def _normalize_face_box(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    *,
+    w_px: int,
+    h_px: int,
+) -> tuple[float, float, float, float] | None:
+    x1 = min(float(w_px), max(0.0, float(x1)))
+    y1 = min(float(h_px), max(0.0, float(y1)))
+    x2 = min(float(w_px), max(0.0, float(x2)))
+    y2 = min(float(h_px), max(0.0, float(y2)))
+    if x2 - x1 <= MIN_FACE_BOX_PX or y2 - y1 <= MIN_FACE_BOX_PX:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _normalize_face_boxes(
+    boxes: list[tuple[float, float, float, float]],
+    *,
+    w_px: int,
+    h_px: int,
+) -> list[tuple[float, float, float, float]]:
+    normalized: list[tuple[float, float, float, float]] = []
+    for x1, y1, x2, y2 in boxes:
+        box = _normalize_face_box(x1, y1, x2, y2, w_px=w_px, h_px=h_px)
+        if box is not None:
+            normalized.append(box)
+    return normalized
+
+
 def _detect_faces_worker(
     jobs: list[tuple[int, str]],
     gpu_id: int,
@@ -162,13 +195,9 @@ def _detect_faces_worker(
             x2 -= pad_x
             y1 -= pad_y
             y2 -= pad_y
-            x1 = min(float(w_px), max(0.0, x1))
-            y1 = min(float(h_px), max(0.0, y1))
-            x2 = min(float(w_px), max(0.0, x2))
-            y2 = min(float(h_px), max(0.0, y2))
-            if x2 <= x1 or y2 <= y1:
-                continue
-            bbs.append((x1, y1, x2, y2))
+            box = _normalize_face_box(x1, y1, x2, y2, w_px=w_px, h_px=h_px)
+            if box is not None:
+                bbs.append(box)
         out.append((idx, w_px, h_px, bbs))
     return out
 
@@ -196,7 +225,12 @@ def detect_faces(
         if rec and st.st_mtime <= cache_mtime and "faces" in rec:
             photo.w_px = int(rec.get("w", 0))
             photo.h_px = int(rec.get("h", 0))
-            photo.face_boxes_px = [tuple(map(float, bb)) for bb in rec.get("faces", [])]
+            photo.face_boxes_px = _normalize_face_boxes(
+                [tuple(map(float, bb)) for bb in rec.get("faces", [])],
+                w_px=photo.w_px,
+                h_px=photo.h_px,
+            )
+            rec["faces"] = [list(bb) for bb in photo.face_boxes_px]
             cached += 1
             continue
         uncached_jobs.append((idx, photo.path))

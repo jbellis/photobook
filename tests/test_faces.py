@@ -1,4 +1,5 @@
 import datetime as dt
+from pathlib import Path
 
 import httpx
 import pytest
@@ -200,6 +201,51 @@ def test_apply_flash_curation_uses_min_face_score() -> None:
         faces.quadrant16_box(400, 200, "R4C1"),
         faces.quadrant16_box(400, 200, "R4C2"),
     ]
+
+
+def test_normalize_face_boxes_discards_tiny_slivers() -> None:
+    boxes = faces._normalize_face_boxes(
+        [
+            (-5.0, 10.0, 0.02, 50.0),
+            (10.0, 20.0, 80.0, 20.2),
+            (15.0, 25.0, 90.0, 120.0),
+        ],
+        w_px=400,
+        h_px=200,
+    )
+
+    assert boxes == [(15.0, 25.0, 90.0, 120.0)]
+
+
+def test_detect_faces_filters_tiny_cached_boxes(tmp_path: Path) -> None:
+    image_path = tmp_path / "cached.jpg"
+    image_path.write_bytes(b"jpeg")
+    photo = make_photo(path=str(image_path))
+    det_size = 1024
+    det_thresh = 0.2
+    key = faces._face_cache_key(photo.path, det_size, det_thresh)
+    records = {
+        key: {
+            "w": 400,
+            "h": 200,
+            "faces": [
+                [0.0, 10.0, 0.023345947265625, 50.0],
+                [15.0, 25.0, 90.0, 120.0],
+            ],
+        }
+    }
+
+    faces.detect_faces(
+        [photo],
+        records,
+        cache_mtime=float("inf"),
+        gpus=None,
+        det_size=det_size,
+        det_thresh=det_thresh,
+    )
+
+    assert photo.face_boxes_px == [(15.0, 25.0, 90.0, 120.0)]
+    assert records[key]["faces"] == [[15.0, 25.0, 90.0, 120.0]]
 
 
 def test_call_gemini_flash_runs_localization_pass(

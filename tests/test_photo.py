@@ -3,7 +3,6 @@
 import datetime as dt
 from dataclasses import dataclass
 
-
 from photobook.photo import Photo
 from photobook.rect import GridRect, grid_to_inches, grid_to_pixels
 
