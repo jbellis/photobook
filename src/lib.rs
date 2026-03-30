@@ -2,9 +2,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 use std::cmp::{max, min};
+use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,7 @@ struct PhotoData {
 #[derive(Clone)]
 struct Placement {
     photo_id: i32,
+    photo_ordinal: usize,
     x: i32,
     y: i32,
     inner: Rect,
@@ -370,6 +372,39 @@ fn placement_results(state: &SearchState) -> Vec<PlacementResult> {
         .collect()
 }
 
+fn pack_prefix_entry(placement: &Placement, cfg: &PyConfig) -> u64 {
+    let ordinal = placement.photo_ordinal as u64;
+    let x = (placement.x + cfg.off_page_margin_grid) as u64;
+    let y = (placement.y + cfg.off_page_margin_grid) as u64;
+    assert!(ordinal < 64, "photo ordinal must fit in 6 bits");
+    assert!(x < 64, "x position must fit in 6 bits");
+    assert!(y < 64, "y position must fit in 6 bits");
+    ordinal | (x << 6) | (y << 12)
+}
+
+fn third_prefix_key(state: &SearchState, cfg: &PyConfig) -> Option<u64> {
+    if state.placements.len() != 3 {
+        return None;
+    }
+    let mut entries = [0_u64; 3];
+    for (idx, placement) in state.placements.iter().take(3).enumerate() {
+        entries[idx] = pack_prefix_entry(placement, cfg);
+    }
+    entries.sort_unstable();
+    Some(entries[0] | (entries[1] << 24) | (entries[2] << 48))
+}
+
+fn insert_third_prefix(
+    prefixes: &Mutex<HashSet<u64>>,
+    state: &SearchState,
+    cfg: &PyConfig,
+) -> bool {
+    let Some(key) = third_prefix_key(state, cfg) else {
+        return true;
+    };
+    prefixes.lock().unwrap().insert(key)
+}
+
 fn lex_better(lhs: &[PlacementResult], rhs: &[PlacementResult]) -> bool {
     for (a, b) in lhs.iter().zip(rhs.iter()) {
         let a_key = (a.photo_id, a.x, a.y);
@@ -532,6 +567,7 @@ fn compute_contact_delta(state: &SearchState, inner: Rect, cfg: &PyConfig) -> i3
 
 #[inline(never)]
 fn build_child_state(
+    photo_ordinal: usize,
     photo: &PhotoData,
     state: &SearchState,
     inner: Rect,
@@ -545,6 +581,7 @@ fn build_child_state(
     let mut placements = state.placements.clone();
     placements.push(Placement {
         photo_id: photo.photo_id,
+        photo_ordinal,
         x: inner.x,
         y: inner.y,
         inner,
@@ -564,6 +601,7 @@ fn final_dfs(
     node: FinalNode,
     deadline: Option<Instant>,
     best_score: &AtomicI64,
+    third_prefixes: &Mutex<HashSet<u64>>,
     local_best: &mut Option<FinalBest>,
 ) {
     if time_exceeded(deadline) {
@@ -589,7 +627,10 @@ fn final_dfs(
                 w: photo.inner_w,
                 h: photo.inner_h,
             };
-            let next_state = build_child_state(photo, &node.state, inner, cfg);
+            let next_state = build_child_state(*photo_idx, photo, &node.state, inner, cfg);
+            if !insert_third_prefix(third_prefixes, &next_state, cfg) {
+                return;
+            }
             final_dfs(
                 photos,
                 cfg,
@@ -599,6 +640,7 @@ fn final_dfs(
                 },
                 deadline,
                 best_score,
+                third_prefixes,
                 local_best,
             );
         });
@@ -612,6 +654,7 @@ fn pool_dfs(
     required_ids: &[i32],
     deadline: Option<Instant>,
     best_count: &AtomicUsize,
+    third_prefixes: &Mutex<HashSet<u64>>,
     local_best: &mut Option<PoolBest>,
     cancel: &AtomicBool,
 ) {
@@ -643,7 +686,10 @@ fn pool_dfs(
                 w: photo.inner_w,
                 h: photo.inner_h,
             };
-            let next_state = build_child_state(photo, &node.state, inner, cfg);
+            let next_state = build_child_state(*photo_idx, photo, &node.state, inner, cfg);
+            if !insert_third_prefix(third_prefixes, &next_state, cfg) {
+                return;
+            }
             pool_dfs(
                 photos,
                 cfg,
@@ -654,6 +700,7 @@ fn pool_dfs(
                 required_ids,
                 deadline,
                 best_count,
+                third_prefixes,
                 local_best,
                 cancel,
             );
@@ -678,7 +725,7 @@ fn initial_final_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<FinalNode> {
                     h: photo.inner_h,
                 };
                 seeds.push(FinalNode {
-                    state: build_child_state(photo, &root, inner, cfg),
+                    state: build_child_state(photo_idx, photo, &root, inner, cfg),
                     remaining: remaining.clone(),
                 });
             });
@@ -705,7 +752,7 @@ fn initial_pool_seeds(photos: &[PhotoData], cfg: &PyConfig) -> Vec<PoolNode> {
                     h: photo.inner_h,
                 };
                 seeds.push(PoolNode {
-                    state: build_child_state(photo, &root, inner, cfg),
+                    state: build_child_state(photo_idx, photo, &root, inner, cfg),
                     remaining: remaining.clone(),
                 });
             });
@@ -721,6 +768,7 @@ fn solve_final_page(py: Python<'_>, cfg: PyConfig, photos: Vec<PyPhoto>) -> PyRe
     let seeds = initial_final_seeds(&photos, &cfg);
     let deadline = deadline(&cfg);
     let best_score = Arc::new(AtomicI64::new(i64::MIN));
+    let third_prefixes = Arc::new(Mutex::new(HashSet::new()));
 
     let best = seeds
         .par_chunks(ROOT_SEED_CHUNK_SIZE)
@@ -733,6 +781,7 @@ fn solve_final_page(py: Python<'_>, cfg: PyConfig, photos: Vec<PyPhoto>) -> PyRe
                     node.clone(),
                     deadline,
                     &best_score,
+                    &third_prefixes,
                     &mut local_best,
                 );
             }
@@ -770,6 +819,7 @@ fn solve_pool_page(
     let deadline = deadline(&cfg);
     let best_count = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
+    let third_prefixes = Arc::new(Mutex::new(HashSet::new()));
 
     let best = seeds
         .par_chunks(ROOT_SEED_CHUNK_SIZE)
@@ -783,6 +833,7 @@ fn solve_pool_page(
                     &required_ids,
                     deadline,
                     &best_count,
+                    &third_prefixes,
                     &mut local_best,
                     &cancel,
                 );
@@ -877,6 +928,7 @@ mod tests {
         let base = photo();
         let root = SearchState::new(&cfg);
         let placed = build_child_state(
+            0,
             &base,
             &root,
             Rect {
@@ -892,6 +944,52 @@ mod tests {
         assert!(!candidates.contains(&(0, 0)));
         assert!(!candidates.contains(&(15, 0)));
         assert!(candidates.contains(&(16, 0)));
+    }
+
+    #[test]
+    fn third_prefix_key_is_order_invariant() {
+        let cfg = cfg();
+        let state_a = SearchState {
+            placements: vec![
+                Placement {
+                    photo_id: 10,
+                    photo_ordinal: 1,
+                    x: 0,
+                    y: 0,
+                    inner: Rect { x: 0, y: 0, w: 1, h: 1 },
+                },
+                Placement {
+                    photo_id: 11,
+                    photo_ordinal: 2,
+                    x: 6,
+                    y: 0,
+                    inner: Rect { x: 6, y: 0, w: 1, h: 1 },
+                },
+                Placement {
+                    photo_id: 12,
+                    photo_ordinal: 3,
+                    x: 12,
+                    y: 0,
+                    inner: Rect { x: 12, y: 0, w: 1, h: 1 },
+                },
+            ],
+            coverage_rows: vec![0; cfg.page_h_grid as usize],
+            protected_rows: vec![0; cfg.page_h_grid as usize],
+            coverage_count: 0,
+            contact_score: 0,
+        };
+        let state_b = SearchState {
+            placements: vec![
+                state_a.placements[1].clone(),
+                state_a.placements[0].clone(),
+                state_a.placements[2].clone(),
+            ],
+            coverage_rows: vec![0; cfg.page_h_grid as usize],
+            protected_rows: vec![0; cfg.page_h_grid as usize],
+            coverage_count: 0,
+            contact_score: 0,
+        };
+        assert_eq!(third_prefix_key(&state_a, &cfg), third_prefix_key(&state_b, &cfg));
     }
 
     #[test]
