@@ -29,8 +29,14 @@ from photobook.collage import (
     _apply_page_limit,
     _resume_path_from_args,
     load_pages_from_json,
+    load_final_pages_from_jsonl,
+    load_plan_pages_from_jsonl,
     reflow_pages_with_page_time,
     plan_pages_for_photos,
+    _initialize_jsonl_artifact,
+    _append_jsonl_complete,
+    append_plan_page_jsonl,
+    append_final_page_jsonl,
 )
 
 
@@ -50,6 +56,46 @@ def make_lb_page(photos: list[Photo]) -> PageLayout:
             for photo in photos
         ]
     )
+
+
+def write_plan_jsonl(
+    path: Path,
+    cfg: Config,
+    page_photo_ids: list[list[int]],
+    *,
+    complete: bool = True,
+    stage_page_time: float = 12.0,
+) -> None:
+    _initialize_jsonl_artifact(
+        path,
+        kind="plan",
+        cfg=cfg,
+        stage_page_time=stage_page_time,
+    )
+    for idx, photo_ids in enumerate(page_photo_ids):
+        append_plan_page_jsonl(path, photo_ids, idx)
+    if complete:
+        _append_jsonl_complete(path, page_count=len(page_photo_ids))
+
+
+def write_final_jsonl(
+    path: Path,
+    cfg: Config,
+    pages: list[PageLayout],
+    *,
+    complete: bool = True,
+    stage_page_time: float = 1.0,
+) -> None:
+    _initialize_jsonl_artifact(
+        path,
+        kind="final",
+        cfg=cfg,
+        stage_page_time=stage_page_time,
+    )
+    for idx, page in enumerate(pages):
+        append_final_page_jsonl(path, page, idx)
+    if complete:
+        _append_jsonl_complete(path, page_count=len(pages))
 
 
 def _coverage_ratio_for_single_placement(placement: Placement, cfg: Config) -> float:
@@ -187,8 +233,10 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
         cfg_arg: Config,
         *,
         max_pages: int | None = None,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_index_offset: int = 0,
     ) -> list[Any]:
-        _ = (cfg_arg, max_pages)
+        _ = (cfg_arg, max_pages, on_committed_page, page_index_offset)
         return [make_lb_page([photos_arg[0]])]
 
     def fake_solve_single_page_pool(
@@ -347,7 +395,8 @@ def test_main_without_heros_still_plans_pages(tmp_path: Path):
     )
     assert rc == 0
 
-    pages = load_pages_from_json(out_dir / "placements.json", Config())
+    pages, complete, _ = load_final_pages_from_jsonl(out_dir / "final.jsonl", Config())
+    assert complete is True
     assert len(pages) == 1
     assert len(pages[0].placements) == 1
 
@@ -473,34 +522,10 @@ def test_parse_args_resume_explicit_path():
 
 def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
-    resume_pages = [
-        PageLayout(
-            placements=[
-                Placement(
-                    photo_id=photo.id,
-                    path=photo.path,
-                    face_count=photo.face_count,
-                    outer=GridRect(18, 16, photo.outer_w_grid, photo.outer_h_grid),
-                    inner=GridRect(19, 17, photo.inner_w_grid, photo.inner_h_grid),
-                    face_rects_page=[],
-                    face_safe_rects_page=[],
-                    inner_area=photo.inner_w_grid * photo.inner_h_grid,
-                    occluded_area_est=0,
-                    inner_w_px=photo.inner_w_px,
-                    inner_h_px=photo.inner_h_px,
-                    crop_x=0,
-                    crop_y=0,
-                    crop_w=0,
-                    crop_h=0,
-                )
-            ]
-        )
-    ]
+    cfg = Config()
     called: dict[str, Any] = {}
-
-    def fake_load_pages(path: Path, cfg: Config) -> list[PageLayout]:
-        called["load_path"] = path
-        return resume_pages
+    plan_path = tmp_path / "resume-plan.jsonl"
+    write_plan_jsonl(plan_path, cfg, [[photo.id]])
 
     def fake_reflow(
         pages_arg: list[PageLayout],
@@ -517,18 +542,29 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
         called["cfg_dpi"] = cfg.dpi
         return pages_arg
 
-    monkeypatch.setattr(collage, "load_pages_from_json", fake_load_pages)
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([photo], [], [photo]),
+    )
+    monkeypatch.setattr(
+        collage,
+        "_solve_single_page_pool_fit_only",
+        lambda photos_arg, *_args, **_kwargs: collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg),
+            selected_photo_ids={p.id for p in photos_arg},
+        ),
+    )
     monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
 
     out_dir = tmp_path / "out"
-    resume_path = tmp_path / "resume.json"
     rc = collage.main(
         [
             str(tmp_path / "images"),
             "--out",
             str(out_dir),
             "--resume",
-            str(resume_path),
+            str(plan_path),
             "--no-render",
         ]
     )
@@ -538,44 +574,20 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
     assert called["photo_lookup_size"] == 1
     assert called["page_time"] == 1.0
     assert called["rough_time"] == 12.0
-    assert called["load_path"] == resume_path
 
 
 def test_main_with_resume_skips_final_reflow_when_final_time_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
-    resume_pages = [
-        PageLayout(
-            placements=[
-                Placement(
-                    photo_id=photo.id,
-                    path=photo.path,
-                    face_count=photo.face_count,
-                    outer=GridRect(18, 16, photo.outer_w_grid, photo.outer_h_grid),
-                    inner=GridRect(19, 17, photo.inner_w_grid, photo.inner_h_grid),
-                    face_rects_page=[],
-                    face_safe_rects_page=[],
-                    inner_area=photo.inner_w_grid * photo.inner_h_grid,
-                    occluded_area_est=0,
-                    inner_w_px=photo.inner_w_px,
-                    inner_h_px=photo.inner_h_px,
-                    crop_x=0,
-                    crop_y=0,
-                    crop_w=0,
-                    crop_h=0,
-                )
-            ]
-        )
-    ]
+    resume_pages = [make_lb_page([photo])]
     called: dict[str, bool] = {}
-
-    def fake_load_pages(path: Path, cfg: Config) -> list[PageLayout]:
-        return resume_pages
+    cfg = Config()
+    final_path = tmp_path / "final.jsonl"
+    write_final_jsonl(final_path, cfg, resume_pages)
 
     def fake_reflow(*_args: Any, **_kwargs: Any) -> list[PageLayout]:
         called["reflow_called"] = True
         return []
 
-    monkeypatch.setattr(collage, "load_pages_from_json", fake_load_pages)
     monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
 
     out_dir = tmp_path / "out"
@@ -585,7 +597,7 @@ def test_main_with_resume_skips_final_reflow_when_final_time_zero(tmp_path: Path
             "--out",
             str(out_dir),
             "--resume",
-            str(tmp_path / "resume.json"),
+            str(final_path),
             "--final-time",
             "0",
             "--no-render",
@@ -665,10 +677,16 @@ def test_main_writes_jpg_after_final_reflow_for_regular_planning(
         seed: int,
         max_pages: int | None,
         rough_time: float,
-        rough_pass_records: list[dict[str, Any]],
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        on_rough_attempt: Callable[[dict[str, Any]], None] | None = None,
+        page_index_offset: int = 0,
     ) -> list[PageLayout]:
+        _ = (photos, cfg, seed, max_pages, on_rough_attempt, page_index_offset)
         called["plan_called"] = True
         called["plan_rough_time"] = rough_time
+        if on_committed_page is not None:
+            for idx, page in enumerate(rough_pages):
+                on_committed_page(page, idx)
         return rough_pages
 
     def fake_reflow(
@@ -731,9 +749,9 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
     final_pages = [make_lb_page([make_test_photo(1, outer_w_grid=20, outer_h_grid=16)])]
     called: dict[str, Any] = {"reflow_called": False}
     render_calls: dict[str, Any] = {"count": 0}
-
-    def fake_load_pages(path: Path, cfg: Config) -> list[PageLayout]:
-        return resume_pages
+    cfg = Config()
+    plan_path = tmp_path / "resume-plan.jsonl"
+    write_plan_jsonl(plan_path, cfg, [[photo.id]])
 
     def fake_reflow(
         pages_arg: list[PageLayout],
@@ -754,7 +772,19 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
         render_calls["pages"] = pages_arg
         render_calls["out_dir"] = out_dir_arg
 
-    monkeypatch.setattr(collage, "load_pages_from_json", fake_load_pages)
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([photo], [], [photo]),
+    )
+    monkeypatch.setattr(
+        collage,
+        "_solve_single_page_pool_fit_only",
+        lambda photos_arg, *_args, **_kwargs: collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg),
+            selected_photo_ids={p.id for p in photos_arg},
+        ),
+    )
     monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
     monkeypatch.setattr(collage, "render_gpu_jpg_pages", fake_render_jpg_pages)
 
@@ -765,7 +795,7 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
             "--out",
             str(out_dir),
             "--resume",
-            str(tmp_path / "resume.json"),
+            str(plan_path),
             "--format",
             "jpg",
         ]
@@ -781,9 +811,84 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
 
 def test_resume_path_resolution_uses_out_dir_when_no_value():
     out_dir = Path("/tmp/book")
-    assert _resume_path_from_args("", out_dir) == out_dir / "placements.json"
+    assert _resume_path_from_args("", out_dir) == out_dir / "plan.jsonl"
     assert _resume_path_from_args(None, out_dir) is None
     assert _resume_path_from_args("x.json", out_dir) == Path("x.json")
+
+
+def test_resume_path_resolution_prefers_final_when_present(tmp_path: Path):
+    out_dir = tmp_path / "book"
+    out_dir.mkdir()
+    (out_dir / "final.jsonl").write_text("", "utf-8")
+    assert _resume_path_from_args("", out_dir) == out_dir / "final.jsonl"
+
+
+def test_main_with_partial_final_resume_only_reflows_remaining_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    p0 = make_test_photo(0)
+    p1 = make_test_photo(1)
+    p2 = make_test_photo(2)
+    p3 = make_test_photo(3)
+
+    plan_path = tmp_path / "plan.jsonl"
+    final_path = tmp_path / "final.jsonl"
+    write_plan_jsonl(plan_path, cfg, [[p0.id, p1.id], [p2.id, p3.id]])
+    write_final_jsonl(final_path, cfg, [make_lb_page([p0, p1])], complete=False)
+
+    called: dict[str, Any] = {}
+    reflow_result = [make_lb_page([p2, p3])]
+
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([p0, p1, p2, p3], [], [p0, p1, p2, p3]),
+    )
+    monkeypatch.setattr(
+        collage,
+        "_solve_single_page_pool_fit_only",
+        lambda photos_arg, *_args, **_kwargs: collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg),
+            selected_photo_ids={p.id for p in photos_arg},
+        ),
+    )
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+    ) -> list[PageLayout]:
+        called["pages_arg"] = pages_arg
+        called["photo_lookup_size"] = len(photo_lookup)
+        called["page_time"] = page_time
+        called["rough_time"] = rough_time
+        if on_committed_page is not None:
+            on_committed_page(reflow_result[0], 0)
+        return reflow_result
+
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(tmp_path / "out"),
+            "--resume",
+            str(final_path),
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    assert len(called["pages_arg"]) == 1
+    assert [pl.photo_id for pl in called["pages_arg"][0].placements] == [p2.id, p3.id]
+    pages, complete, _ = load_final_pages_from_jsonl(final_path, Config())
+    assert complete is True
+    assert len(pages) == 2
 
 
 def test_find_optimal_insertion_minimizes_adjacent_sort_distance():

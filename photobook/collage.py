@@ -271,6 +271,14 @@ class PageLayout:
     placements: list[Placement]
 
 
+@dataclass
+class _JsonlArtifactState:
+    kind: str
+    header: dict[str, Any]
+    page_records: list[dict[str, Any]]
+    complete_record: dict[str, Any] | None
+
+
 # --------------------------- EXIF / metadata ---------------------------
 
 
@@ -2151,7 +2159,8 @@ def plan_pages_for_photos(
     pinned_photo_ids: Optional[set[int]] = None,
     max_pages: int | None = None,
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
-    rough_pass_records: Optional[list[dict[str, Any]]] = None,
+    on_rough_attempt: Optional[Callable[[dict[str, Any]], None]] = None,
+    page_index_offset: int = 0,
 ) -> list[PageLayout]:
     if not photos:
         return []
@@ -2179,7 +2188,7 @@ def plan_pages_for_photos(
 
     try:
         while remaining and (max_pages is None or len(pages) < max_pages):
-            page_no = len(pages) + 1
+            page_no = page_index_offset + len(pages) + 1
             page_progress = None
             if progress_enabled:
                 page_progress = _tqdm(
@@ -2197,6 +2206,7 @@ def plan_pages_for_photos(
                     remaining,
                     cfg,
                     max_pages=1,
+                    page_index_offset=page_index_offset + len(pages),
                 )
                 solve_idx += 1
 
@@ -2324,25 +2334,26 @@ def plan_pages_for_photos(
                     )
                     solve_duration = time.perf_counter() - solve_start
                     solve_idx += 1
-                    if solved is not None and rough_pass_records is not None:
-                        rough_pass_records.append(
-                            {
-                                "ts": dt.datetime.utcnow().isoformat() + "Z",
-                                "page_no": page_no,
-                                "solve_attempt": solve_attempt,
-                                "seed": seed + solve_attempt,
-                                "required_chunks": required_end + 1,
-                                "optional_chunks": [optional_idx + 1] if optional_pool else [],
-                                "required_count": len(required_ids),
-                                "optional_count": len(optional_pool),
-                                "forced_count": len(forced) if forced is not None else 0,
-                                "page_time": solve_cfg.page_time,
-                                "duration_s": solve_duration,
-                                "selected_count": 0,
-                            }
-                        )
+                    rough_record = {
+                        "type": "attempt",
+                        "ts": dt.datetime.utcnow().isoformat() + "Z",
+                        "page_no": page_no,
+                        "solve_attempt": solve_attempt,
+                        "seed": seed + solve_attempt,
+                        "required_chunks": required_end + 1,
+                        "optional_chunks": [optional_idx + 1] if optional_pool else [],
+                        "required_count": len(required_ids),
+                        "optional_count": len(optional_pool),
+                        "forced_count": len(forced) if forced is not None else 0,
+                        "page_time": solve_cfg.page_time,
+                        "duration_s": solve_duration,
+                        "selected_count": 0,
+                    }
 
                     if solved is None:
+                        rough_record["result"] = "failed"
+                        if on_rough_attempt is not None:
+                            on_rough_attempt(rough_record)
                         _debug_pool_progress(
                             cfg,
                             f"solver failed: page={page_no} pool_size={len(solve_pool)}",
@@ -2360,8 +2371,10 @@ def plan_pages_for_photos(
                     selected_ids = solved.selected_photo_ids
                     if not selected_ids:
                         raise RuntimeError("Page solver produced empty selection")
-                    if rough_pass_records is not None and rough_pass_records:
-                        rough_pass_records[-1]["selected_count"] = len(selected_ids)
+                    rough_record["selected_count"] = len(selected_ids)
+                    rough_record["result"] = "success"
+                    if on_rough_attempt is not None:
+                        on_rough_attempt(rough_record)
                     best_solved = solved
                     if page_progress is not None:
                         selected_count = len(selected_ids)
@@ -2407,7 +2420,9 @@ def plan_pages_for_photos(
                 pages.append(solved.page)
                 selected_ids = solved.selected_photo_ids
                 if on_committed_page is not None:
-                    on_committed_page(solved.page, len(pages) - 1)
+                    on_committed_page(
+                        solved.page, page_index_offset + len(pages) - 1
+                    )
                 _debug_pool_progress(
                     cfg,
                     (
@@ -2707,12 +2722,31 @@ def render_pdf(pages: list[PageLayout], cfg: Config, out_pdf: Path) -> None:
 
 # --------------------------- Layout serialization (optional) ---------------------------
 
-def pages_to_json(
-    pages: list[PageLayout],
-    cfg: Config,
-    group_boundaries: Optional[list[int]] = None,
-) -> dict[str, Any]:
-    from photobook.rect import GRID_INCHES, grid_to_inches
+JSONL_LAYOUT_VERSION = 1
+
+
+def _layout_metadata(cfg: Config) -> dict[str, Any]:
+    from photobook.rect import GRID_INCHES
+
+    return {
+        "grid_inches": GRID_INCHES,
+        "page_w_in": cfg.page_w_in,
+        "page_h_in": cfg.page_h_in,
+        "page_w_grid": cfg.page_w_grid,
+        "page_h_grid": cfg.page_h_grid,
+        "dpi": cfg.dpi,
+        "margin_in": cfg.margin_in,
+        "margin_grid": cfg.margin_grid,
+        "page_margin_in": cfg.page_margin_in,
+        "page_margin_grid": cfg.page_margin_grid,
+        "face_safe_in": cfg.face_safe_in,
+        "overlap_max": cfg.overlap_max,
+        "scale": cfg.scale,
+    }
+
+
+def _placement_to_json_obj(pl: Placement) -> dict[str, Any]:
+    from photobook.rect import grid_to_inches
 
     def rect_grid(r: GridRect) -> dict[str, int]:
         return {
@@ -2730,51 +2764,44 @@ def pages_to_json(
             "h": grid_to_inches(r.h),
         }
 
+    return {
+        "photo_id": pl.photo_id,
+        "path": pl.path,
+        "face_count": pl.face_count,
+        "outer_grid": rect_grid(pl.outer),
+        "inner_grid": rect_grid(pl.inner),
+        "outer_in": rect_inches(pl.outer),
+        "inner_in": rect_inches(pl.inner),
+        "inner_px": {"w": pl.inner_w_px, "h": pl.inner_h_px},
+        "faces_grid": [rect_grid(fr) for fr in pl.face_rects_page],
+        "faces_in": [rect_inches(fr) for fr in pl.face_rects_page],
+        "face_safe_grid": [rect_grid(fr) for fr in pl.face_safe_rects_page],
+        "face_safe_in": [rect_inches(fr) for fr in pl.face_safe_rects_page],
+        "inner_area": pl.inner_area,
+        "occluded_area_est": pl.occluded_area_est,
+        "crop": {
+            "x": pl.crop_x,
+            "y": pl.crop_y,
+            "w": pl.crop_w,
+            "h": pl.crop_h,
+        },
+    }
+
+
+def pages_to_json(
+    pages: list[PageLayout],
+    cfg: Config,
+    group_boundaries: Optional[list[int]] = None,
+) -> dict[str, Any]:
     if group_boundaries is None:
         group_boundaries = []
 
     return {
-        "grid_inches": GRID_INCHES,
-        "page_w_in": cfg.page_w_in,
-        "page_h_in": cfg.page_h_in,
-        "page_w_grid": cfg.page_w_grid,
-        "page_h_grid": cfg.page_h_grid,
-        "dpi": cfg.dpi,
-        "margin_in": cfg.margin_in,
-        "margin_grid": cfg.margin_grid,
-        "page_margin_in": cfg.page_margin_in,
-        "page_margin_grid": cfg.page_margin_grid,
-        "face_safe_in": cfg.face_safe_in,
-        "overlap_max": cfg.overlap_max,
-        "scale": cfg.scale,
+        **_layout_metadata(cfg),
         "group_boundaries": group_boundaries,
         "pages": [
             {
-                "placements": [
-                    {
-                        "photo_id": pl.photo_id,
-                        "path": pl.path,
-                        "face_count": pl.face_count,
-                        "outer_grid": rect_grid(pl.outer),
-                        "inner_grid": rect_grid(pl.inner),
-                        "outer_in": rect_inches(pl.outer),
-                        "inner_in": rect_inches(pl.inner),
-                        "inner_px": {"w": pl.inner_w_px, "h": pl.inner_h_px},
-                        "faces_grid": [rect_grid(fr) for fr in pl.face_rects_page],
-                        "faces_in": [rect_inches(fr) for fr in pl.face_rects_page],
-                        "face_safe_grid": [rect_grid(fr) for fr in pl.face_safe_rects_page],
-                        "face_safe_in": [rect_inches(fr) for fr in pl.face_safe_rects_page],
-                        "inner_area": pl.inner_area,
-                        "occluded_area_est": pl.occluded_area_est,
-                        "crop": {
-                            "x": pl.crop_x,
-                            "y": pl.crop_y,
-                            "w": pl.crop_w,
-                            "h": pl.crop_h,
-                        },
-                    }
-                    for pl in pg.placements
-                ]
+                "placements": [_placement_to_json_obj(pl) for pl in pg.placements]
             }
             for pg in pages
         ],
@@ -2820,7 +2847,10 @@ def _resume_path_from_args(resume_arg: Optional[str], out_dir: Path) -> Optional
     if resume_arg is None:
         return None
     if resume_arg == "":
-        return out_dir / "placements.json"
+        final_path = out_dir / "final.jsonl"
+        if final_path.exists():
+            return final_path
+        return out_dir / "plan.jsonl"
     return Path(resume_arg)
 
 
@@ -2889,6 +2919,218 @@ def _apply_layout_metadata_to_config(cfg: Config, data: dict[str, Any]) -> None:
         cfg.page_margin_in = float(data["page_margin_in"])
     elif "page_margin_grid" in data:
         cfg.page_margin_in = int(data["page_margin_grid"]) * cfg.grid_in
+
+
+def _append_jsonl_record(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(record, sort_keys=True))
+        fp.write("\n")
+
+
+def _initialize_jsonl_artifact(
+    path: Path,
+    *,
+    kind: str,
+    cfg: Config,
+    stage_page_time: float | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fp:
+        header = {
+            "type": "header",
+            "version": JSONL_LAYOUT_VERSION,
+            "kind": kind,
+            **_layout_metadata(cfg),
+        }
+        if stage_page_time is not None:
+            header["stage_page_time"] = stage_page_time
+        fp.write(json.dumps(header, sort_keys=True))
+        fp.write("\n")
+
+
+def _append_jsonl_complete(path: Path, *, page_count: int) -> None:
+    _append_jsonl_record(
+        path,
+        {
+            "type": "complete",
+            "page_count": page_count,
+        },
+    )
+
+
+def append_plan_page_jsonl(path: Path, photo_ids: list[int], page_index: int) -> None:
+    _append_jsonl_record(
+        path,
+        {
+            "type": "page",
+            "page_no": page_index + 1,
+            "photo_ids": list(photo_ids),
+        },
+    )
+
+
+def append_final_page_jsonl(path: Path, page: PageLayout, page_index: int) -> None:
+    _append_jsonl_record(
+        path,
+        {
+            "type": "page",
+            "page_no": page_index + 1,
+            "placements": [_placement_to_json_obj(pl) for pl in page.placements],
+        },
+    )
+
+
+def append_rough_attempt_jsonl(path: Path, record: dict[str, Any]) -> None:
+    _append_jsonl_record(path, record)
+
+
+def _load_jsonl_artifact(path: Path, cfg: Config) -> _JsonlArtifactState:
+    try:
+        lines = path.read_text("utf-8").splitlines()
+    except FileNotFoundError as e:
+        raise ValueError(f"Resume placements file not found: {path}") from e
+
+    if not lines:
+        raise ValueError(f"Resume placements file is empty: {path}")
+
+    try:
+        records = [json.loads(line) for line in lines if line.strip()]
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid JSON in resume placements file: {path}: {e}") from e
+
+    if not records:
+        raise ValueError(f"Resume placements file is empty: {path}")
+
+    header = records[0]
+    if header.get("type") != "header":
+        raise ValueError(f"Resume placements file missing header record: {path}")
+    if int(header.get("version", 0)) != JSONL_LAYOUT_VERSION:
+        raise ValueError(
+            f"Unsupported resume placements version {header.get('version')} in {path}"
+        )
+    kind = header.get("kind")
+    if kind not in {"rough", "plan", "final"}:
+        raise ValueError(f"Unknown resume placements kind {kind!r}: {path}")
+
+    _apply_layout_metadata_to_config(cfg, header)
+
+    page_records: list[dict[str, Any]] = []
+    complete_record: dict[str, Any] | None = None
+    for record in records[1:]:
+        rec_type = record.get("type")
+        if rec_type == "page":
+            page_records.append(record)
+        elif rec_type == "complete":
+            complete_record = record
+        else:
+            raise ValueError(f"Unknown record type {rec_type!r} in {path}")
+
+    return _JsonlArtifactState(
+        kind=str(kind),
+        header=header,
+        page_records=page_records,
+        complete_record=complete_record,
+    )
+
+
+def load_plan_pages_from_jsonl(path: Path, cfg: Config) -> tuple[list[list[int]], bool, dict[str, Any]]:
+    state = _load_jsonl_artifact(path, cfg)
+    if state.kind != "plan":
+        raise ValueError(f"Expected plan.jsonl artifact, got {state.kind}: {path}")
+
+    pages: list[list[int]] = []
+    for idx, record in enumerate(state.page_records, start=1):
+        page_no = int(record.get("page_no", idx))
+        if page_no != idx:
+            raise ValueError(f"Non-contiguous page numbering in {path}: expected {idx}, got {page_no}")
+        photo_ids = record.get("photo_ids")
+        if not isinstance(photo_ids, list) or not all(isinstance(v, int) for v in photo_ids):
+            raise ValueError(f"Invalid plan page record in {path}: {record}")
+        if not photo_ids:
+            raise ValueError(f"Empty plan page in {path}: page_no={page_no}")
+        pages.append(list(photo_ids))
+
+    return pages, state.complete_record is not None, state.header
+
+
+def load_final_pages_from_jsonl(path: Path, cfg: Config) -> tuple[list[PageLayout], bool, dict[str, Any]]:
+    state = _load_jsonl_artifact(path, cfg)
+    if state.kind != "final":
+        raise ValueError(f"Expected final.jsonl artifact, got {state.kind}: {path}")
+
+    pages: list[PageLayout] = []
+    for idx, record in enumerate(state.page_records, start=1):
+        page_no = int(record.get("page_no", idx))
+        if page_no != idx:
+            raise ValueError(f"Non-contiguous page numbering in {path}: expected {idx}, got {page_no}")
+        placements = record.get("placements")
+        if not isinstance(placements, list):
+            raise ValueError(f"Invalid final page record in {path}: {record}")
+        pages.append(PageLayout(placements=[_placement_from_json(pl) for pl in placements]))
+
+    return pages, state.complete_record is not None, state.header
+
+
+def write_heros_json(
+    path: Path,
+    *,
+    hero_ids: list[int],
+    regular_ids: list[int],
+    cfg: Config,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": JSONL_LAYOUT_VERSION,
+        **_layout_metadata(cfg),
+        "hero_ids": list(hero_ids),
+        "regular_ids": list(regular_ids),
+    }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True), "utf-8")
+
+
+def load_heros_json(path: Path, cfg: Config) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError as e:
+        raise ValueError(f"Hero metadata file not found: {path}") from e
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid JSON in hero metadata file: {path}: {e}") from e
+
+    if int(data.get("version", 0)) != JSONL_LAYOUT_VERSION:
+        raise ValueError(f"Unsupported hero metadata version {data.get('version')} in {path}")
+    _apply_layout_metadata_to_config(cfg, data)
+    hero_ids = data.get("hero_ids")
+    regular_ids = data.get("regular_ids")
+    if not isinstance(hero_ids, list) or not all(isinstance(v, int) for v in hero_ids):
+        raise ValueError(f"Invalid hero_ids in {path}")
+    if not isinstance(regular_ids, list) or not all(isinstance(v, int) for v in regular_ids):
+        raise ValueError(f"Invalid regular_ids in {path}")
+    return data
+
+
+def _validate_matching_layout_metadata(
+    lhs: dict[str, Any],
+    rhs: dict[str, Any],
+    *,
+    lhs_name: str,
+    rhs_name: str,
+) -> None:
+    for key in (
+        "page_w_in",
+        "page_h_in",
+        "dpi",
+        "margin_in",
+        "page_margin_in",
+        "face_safe_in",
+        "overlap_max",
+        "scale",
+    ):
+        if lhs.get(key) != rhs.get(key):
+            raise ValueError(
+                f"Mismatched {key} between {lhs_name} and {rhs_name}: "
+                f"{lhs.get(key)!r} != {rhs.get(key)!r}"
+            )
 
 
 def load_pages_from_json(path: Path, cfg: Config) -> list[PageLayout]:
@@ -2984,6 +3226,180 @@ def _print_rough_time_histogram(durations: list[float]) -> None:
             f" {lo:.3f}-{hi:.3f}: {bar:<40} ({value})",
             file=sys.stderr,
         )
+
+
+def _reconstruct_page_from_photo_ids(
+    photo_ids: list[int],
+    photo_map: dict[int, Photo],
+    cfg: Config,
+    *,
+    rough_time: float,
+    seed: int,
+) -> PageLayout:
+    page_photos: list[Photo] = []
+    for photo_id in photo_ids:
+        photo = photo_map.get(photo_id)
+        if photo is None:
+            raise ValueError(f"Resume page references unknown photo_id={photo_id}")
+        page_photos.append(photo)
+
+    if rough_time > 0.0:
+        solve_cfg = replace(cfg, page_time=rough_time)
+        solved = _solve_single_page_pool_fit_only(
+            page_photos,
+            solve_cfg,
+            seed=seed,
+            require_all=True,
+        )
+        if solved is None:
+            raise RuntimeError(
+                "Failed to reconstruct rough page from plan.jsonl "
+                f"(photo_ids={photo_ids})"
+            )
+        return solved.page
+
+    from photobook.lower_bound import solve_lower_bound_page
+
+    lb_result = solve_lower_bound_page(page_photos, cfg)
+    if [pl.photo_id for pl in lb_result.placements] != photo_ids:
+        raise RuntimeError(
+            "Lower-bound resume reconstruction diverged from plan.jsonl "
+            f"(expected={photo_ids}, got={[pl.photo_id for pl in lb_result.placements]})"
+        )
+    return PageLayout(lb_result.placements)
+
+
+def _reconstruct_pages_from_plan_records(
+    plan_photo_ids: list[list[int]],
+    photo_map: dict[int, Photo],
+    cfg: Config,
+    *,
+    rough_time: float,
+    seed: int,
+) -> list[PageLayout]:
+    pages: list[PageLayout] = []
+    for idx, photo_ids in enumerate(plan_photo_ids):
+        pages.append(
+            _reconstruct_page_from_photo_ids(
+                photo_ids,
+                photo_map,
+                cfg,
+                rough_time=rough_time,
+                seed=seed + idx,
+            )
+        )
+    return pages
+
+
+def _load_source_photos_for_layout(
+    input_dir: Path,
+    cfg: Config,
+    *,
+    threads: int,
+    faces_backend: str,
+    gpus: str | None,
+    det_size: int,
+    det_thresh: float,
+    min_face_score: int,
+    use_heros: bool,
+) -> tuple[list[Photo], list[Photo], list[Photo]]:
+    if not input_dir.exists():
+        raise ValueError(f"Input directory does not exist: {input_dir}")
+    if min_face_score < 1 or min_face_score > 3:
+        raise ValueError(f"--min-face-score must be between 1 and 3 (got {min_face_score})")
+
+    paths = discover_images(input_dir)
+    if not paths:
+        raise ValueError("No supported images found.")
+
+    cache_base = faces.default_cache_base(input_dir)
+    cache_base.mkdir(parents=True, exist_ok=True)
+
+    meta_cache_path = cache_base / "meta.json"
+    cv_cache_path = faces.face_cache_path(cache_base)
+
+    meta_cache, meta_mtime = load_cache(meta_cache_path)
+    cv_cache, cv_mtime = load_cache(cv_cache_path)
+
+    metas = Photo.read_photos(
+        paths, max_workers=threads, cache=meta_cache, cache_mtime=meta_mtime
+    )
+
+    if faces_backend == "insightface":
+        records = cv_cache.setdefault("records", {})
+        with _tqdm(total=len(metas), desc="Faces: detect", unit="img") as pbar:
+            faces.detect_faces(
+                metas,
+                records,
+                cache_mtime=cv_mtime,
+                gpus=gpus,
+                det_size=det_size,
+                det_thresh=det_thresh,
+                progress=pbar,
+            )
+        det_size_valid = (det_size // 32) * 32
+        score_cache = faces.ensure_flash_scores(
+            metas,
+            cache_base=cache_base,
+            det_size=det_size_valid,
+            det_thresh=det_thresh,
+            threads=threads,
+        )
+        curated_count = faces.apply_flash_curation(
+            metas,
+            score_cache,
+            det_size=det_size_valid,
+            det_thresh=det_thresh,
+            min_face_score=min_face_score,
+        )
+        assert curated_count == len(metas), (
+            f"Flash curation expected for all photos, got {curated_count}/{len(metas)}"
+        )
+        print(
+            f"Applied Flash curation to {curated_count} photos",
+            file=sys.stderr,
+        )
+    else:
+        from PIL import Image, ImageOps
+
+        for m in tqdm(metas, desc="Sizes: read", unit="img"):
+            with Image.open(m.path) as im0:
+                m.w_px, m.h_px = ImageOps.exif_transpose(im0).size
+            m.face_boxes_px = []
+
+    save_cache(meta_cache_path, meta_cache)
+    save_cache(cv_cache_path, cv_cache)
+
+    for m in metas:
+        try:
+            m.populate_sizes(cfg)
+        except Exception as exc:
+            raise RuntimeError(f"populate_sizes failed for image: {m.path}") from exc
+
+    metas = _sort_photos(metas)
+    if not use_heros:
+        return metas, [], metas
+
+    hero_threshold_in = 8.0
+    heroes: list[Photo] = []
+    regular: list[Photo] = []
+    for m in metas:
+        short_px = min(m.w_px, m.h_px)
+        if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
+            heroes.append(m)
+        else:
+            regular.append(m)
+
+    if heroes:
+        print(
+            (
+                f"Hero photos extracted from sorted photos: {len(heroes)} "
+                "(queued for post-limit insertion)"
+            ),
+            file=sys.stderr,
+        )
+
+    return metas, heroes, regular if heroes else metas
 
 
 # --------------------------- CLI ---------------------------
@@ -3147,7 +3563,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         nargs="?",
         const="",
         default=None,
-        help="Resume from placements JSON. If provided without a path, uses <out>/placements.json.",
+        help=(
+            "Resume from plan/final JSONL. If provided without a path, "
+            "uses <out>/final.jsonl when present, otherwise <out>/plan.jsonl."
+        ),
     )
 
     p.add_argument(
@@ -3177,7 +3596,9 @@ def _plan_regular_pages(
     seed: int,
     max_pages: int | None,
     rough_time: float,
-    rough_pass_records: list[dict[str, Any]],
+    on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
+    on_rough_attempt: Optional[Callable[[dict[str, Any]], None]] = None,
+    page_index_offset: int = 0,
 ) -> list[PageLayout]:
     if rough_time > 0.0:
         return plan_pages_for_photos(
@@ -3185,7 +3606,9 @@ def _plan_regular_pages(
             cfg,
             seed=seed,
             max_pages=max_pages,
-            rough_pass_records=rough_pass_records,
+            on_committed_page=on_committed_page,
+            on_rough_attempt=on_rough_attempt,
+            page_index_offset=page_index_offset,
         )
 
     from photobook.lower_bound import solve_pages_lower_bound
@@ -3194,6 +3617,8 @@ def _plan_regular_pages(
         photos,
         cfg,
         max_pages=max_pages,
+        on_committed_page=on_committed_page,
+        page_index_offset=page_index_offset,
     )
 
 
@@ -3297,167 +3722,340 @@ def main(argv: list[str]) -> int:
         print(f"Error: --pages must be >= 1 (got {args.pages})", file=sys.stderr)
         return 1
     resume_path = _resume_path_from_args(args.resume, out_dir)
-    pages: list[PageLayout] = []
+    artifact_dir = resume_path.parent if resume_path is not None else out_dir
+
+    plan_path = artifact_dir / "plan.jsonl"
+    final_path = artifact_dir / "final.jsonl"
+    rough_stats_path = artifact_dir / "rough.jsonl"
+    heros_path = artifact_dir / "heros.json"
+
+    regular_pages: list[PageLayout] = []
     heroes: list[Photo] = []
     regular_metas_set: list[Photo] = []
     photo_map: dict[int, Photo] = {}
-    rough_pass_records: list[dict[str, Any]] = []
+    rough_durations: list[float] = []
+
+    resume_plan_ids: list[list[int]] = []
+    resume_plan_complete = False
+    resume_plan_header: dict[str, Any] | None = None
+    resume_plan_path: Path | None = None
+    resume_final_pages: list[PageLayout] = []
+    resume_final_complete = False
+    resume_final_header: dict[str, Any] | None = None
+    resume_final_path: Path | None = None
 
     if resume_path is not None:
         try:
-            pages = load_pages_from_json(resume_path, cfg)
+            resume_state = _load_jsonl_artifact(resume_path, cfg)
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
-        print(
-            f"Resumed placements: {resume_path} "
-            f"(pages={len(pages)}, photos={sum(len(pg.placements) for pg in pages)})",
-            file=sys.stderr,
-        )
-        photo_map = _build_photo_lookup_from_pages(pages, cfg)
-    else:
-        input_dir = Path(args.input_dir)
-        if not input_dir.exists():
-            print(f"Input directory does not exist: {input_dir}", file=sys.stderr)
-            return 2
-        if int(args.min_face_score) < 1 or int(args.min_face_score) > 3:
-            print(
-                f"Error: --min-face-score must be between 1 and 3 (got {args.min_face_score})",
-                file=sys.stderr,
-            )
-            return 2
 
-        paths = discover_images(input_dir)
-        if not paths:
-            print("No supported images found.", file=sys.stderr)
-            return 1
-
-        cache_base = faces.default_cache_base(input_dir)
-        cache_base.mkdir(parents=True, exist_ok=True)
-
-        meta_cache_path = cache_base / "meta.json"
-        cv_cache_path = faces.face_cache_path(cache_base)
-
-        meta_cache, meta_mtime = load_cache(meta_cache_path)
-        cv_cache, cv_mtime = load_cache(cv_cache_path)
-
-        metas = Photo.read_photos(
-            paths, max_workers=int(args.threads), cache=meta_cache, cache_mtime=meta_mtime
-        )
-
-        # Face detection (and also determine oriented sizes)
-        if args.faces == "insightface":
-            records = cv_cache.setdefault("records", {})
-            with _tqdm(total=len(metas), desc="Faces: detect", unit="img") as pbar:
-                try:
-                    faces.detect_faces(
-                        metas,
-                        records,
-                        cache_mtime=cv_mtime,
-                        gpus=args.gpus,
-                        det_size=int(args.det_size),
-                        det_thresh=float(args.det_thresh),
-                        progress=pbar,
-                    )
-                except ValueError as e:
-                    print(f"Error: {e}", file=sys.stderr)
-                    return 1
-            det_size_valid = (int(args.det_size) // 32) * 32
+        if resume_state.kind == "plan":
             try:
-                score_cache = faces.ensure_flash_scores(
-                    metas,
-                    cache_base=cache_base,
-                    det_size=det_size_valid,
-                    det_thresh=float(args.det_thresh),
-                    threads=int(args.threads),
+                resume_plan_ids, resume_plan_complete, resume_plan_header = load_plan_pages_from_jsonl(
+                    resume_path, cfg
                 )
             except ValueError as e:
                 print(f"Error: {e}", file=sys.stderr)
                 return 1
-            curated_count = faces.apply_flash_curation(
-                metas,
-                score_cache,
-                det_size=det_size_valid,
-                det_thresh=float(args.det_thresh),
-                min_face_score=int(args.min_face_score),
-            )
-            assert curated_count == len(metas), (
-                f"Flash curation expected for all photos, got {curated_count}/{len(metas)}"
-            )
+            resume_plan_path = resume_path
             print(
-                f"Applied Flash curation to {curated_count} photos",
+                f"Resumed plan: {resume_path} "
+                f"(pages={len(resume_plan_ids)}, photos={sum(len(pg) for pg in resume_plan_ids)})",
                 file=sys.stderr,
             )
+
+            sibling_final = resume_path.with_name("final.jsonl")
+            if sibling_final.exists():
+                try:
+                    resume_final_pages, resume_final_complete, resume_final_header = load_final_pages_from_jsonl(
+                        sibling_final, cfg
+                    )
+                except ValueError as e:
+                    print(f"Error: {e}", file=sys.stderr)
+                    return 1
+                resume_final_path = sibling_final
+                assert resume_plan_header is not None
+                assert resume_final_header is not None
+                try:
+                    _validate_matching_layout_metadata(
+                        resume_plan_header,
+                        resume_final_header,
+                        lhs_name=str(resume_plan_path),
+                        rhs_name=str(resume_final_path),
+                    )
+                except ValueError as e:
+                    print(f"Error: {e}", file=sys.stderr)
+                    return 1
         else:
-            from PIL import Image, ImageOps
-
-            for m in tqdm(metas, desc="Sizes: read", unit="img"):
-                with Image.open(m.path) as im0:
-                    m.w_px, m.h_px = ImageOps.exif_transpose(im0).size
-                m.face_boxes_px = []
-
-        save_cache(meta_cache_path, meta_cache)
-        save_cache(cv_cache_path, cv_cache)
-
-        for m in metas:
             try:
-                m.populate_sizes(cfg)
-            except Exception as exc:
-                raise RuntimeError(f"populate_sizes failed for image: {m.path}") from exc
+                resume_final_pages, resume_final_complete, resume_final_header = load_final_pages_from_jsonl(
+                    resume_path, cfg
+                )
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+            resume_final_path = resume_path
+            print(
+                f"Resumed final: {resume_path} "
+                f"(pages={len(resume_final_pages)}, photos={sum(len(pg.placements) for pg in resume_final_pages)})",
+                file=sys.stderr,
+            )
+            if not resume_final_complete:
+                sibling_plan = resume_path.with_name("plan.jsonl")
+                try:
+                    resume_plan_ids, resume_plan_complete, resume_plan_header = load_plan_pages_from_jsonl(
+                        sibling_plan, cfg
+                    )
+                except ValueError as e:
+                    print(f"Error: {e}", file=sys.stderr)
+                    return 1
+                resume_plan_path = sibling_plan
+                assert resume_plan_header is not None
+                assert resume_final_header is not None
+                try:
+                    _validate_matching_layout_metadata(
+                        resume_plan_header,
+                        resume_final_header,
+                        lhs_name=str(resume_plan_path),
+                        rhs_name=str(resume_final_path),
+                    )
+                except ValueError as e:
+                    print(f"Error: {e}", file=sys.stderr)
+                    return 1
 
-        # Keep processing order deterministic before grouping/hero extraction.
-        metas = _sort_photos(metas)
+    need_source_photos = (
+        resume_path is None
+        or resume_plan_path is not None
+        or not resume_final_complete
+        or heros_path.exists()
+    )
+    use_heros = args.heros if resume_path is None else (args.heros or heros_path.exists())
 
-        if args.heros:
-            # Extract hero photos (5+ faces with sufficient resolution for large display)
-            hero_threshold_in = 8.0  # same as 3+ face threshold
-            for m in metas:
-                short_px = min(m.w_px, m.h_px)
-                if m.face_count >= 5 and short_px / cfg.dpi > hero_threshold_in:
-                    heroes.append(m)
-                else:
-                    regular_metas_set.append(m)
+    if need_source_photos:
+        try:
+            _all_metas, heroes, regular_metas_set = _load_source_photos_for_layout(
+                Path(args.input_dir),
+                cfg,
+                threads=int(args.threads),
+                faces_backend=args.faces,
+                gpus=args.gpus,
+                det_size=int(args.det_size),
+                det_thresh=float(args.det_thresh),
+                min_face_score=int(args.min_face_score),
+                use_heros=use_heros,
+            )
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 2 if "Input directory does not exist" in str(e) or "--min-face-score" in str(e) else 1
+        except RuntimeError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
 
-            if heroes:
+        photo_map = {m.id: m for m in regular_metas_set}
+
+        if resume_path is None and args.heros:
+            write_heros_json(
+                heros_path,
+                hero_ids=[p.id for p in heroes],
+                regular_ids=[p.id for p in regular_metas_set],
+                cfg=cfg,
+            )
+        elif heros_path.exists():
+            try:
+                heros_meta = load_heros_json(heros_path, cfg)
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+            assert isinstance(heros_meta, dict)
+            try:
+                _validate_matching_layout_metadata(
+                    heros_meta,
+                    _layout_metadata(cfg),
+                    lhs_name=str(heros_path),
+                    rhs_name="current-config",
+                )
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+            if heros_meta["hero_ids"] != [p.id for p in heroes]:
                 print(
                     (
-                        f"Hero photos extracted from sorted photos: {len(heroes)} "
-                        "(queued for post-limit insertion)"
+                        f"Error: hero metadata does not match current source scan: {heros_path} "
+                        f"(expected {heros_meta['hero_ids']}, got {[p.id for p in heroes]})"
                     ),
                     file=sys.stderr,
                 )
-            else:
-                regular_metas_set = metas
-        else:
-            regular_metas_set = metas
+                return 1
+            if heros_meta["regular_ids"] != [p.id for p in regular_metas_set]:
+                print(
+                    (
+                        f"Error: regular photo ids in hero metadata do not match current source scan: {heros_path}"
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
 
-        photo_map = {m.id: m for m in regular_metas_set}
-        pages = _plan_regular_pages(
+    if resume_plan_path is not None and resume_final_pages:
+        if len(resume_final_pages) > len(resume_plan_ids):
+            print(
+                "Error: final.jsonl has more pages than plan.jsonl",
+                file=sys.stderr,
+            )
+            return 1
+        for idx, page in enumerate(resume_final_pages):
+            expected_ids = resume_plan_ids[idx]
+            actual_ids = [pl.photo_id for pl in page.placements]
+            if actual_ids != expected_ids:
+                print(
+                    (
+                        f"Error: final/page prefix does not match plan at page {idx + 1}: "
+                        f"expected {expected_ids}, got {actual_ids}"
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+
+    def _on_rough_attempt(record: dict[str, Any]) -> None:
+        append_rough_attempt_jsonl(rough_stats_path, record)
+        duration = record.get("duration_s")
+        if isinstance(duration, (int, float)):
+            rough_durations.append(float(duration))
+
+    if resume_path is None:
+        if rough_time > 0.0:
+            _initialize_jsonl_artifact(
+                rough_stats_path,
+                kind="rough",
+                cfg=cfg,
+                stage_page_time=rough_time,
+            )
+        _initialize_jsonl_artifact(
+            plan_path,
+            kind="plan",
+            cfg=cfg,
+            stage_page_time=rough_time,
+        )
+        regular_pages = _plan_regular_pages(
             regular_metas_set,
             cfg,
             seed=int(args.seed),
             max_pages=args.pages,
             rough_time=rough_time,
-            rough_pass_records=rough_pass_records,
+            on_committed_page=lambda page, idx: append_plan_page_jsonl(
+                plan_path, [pl.photo_id for pl in page.placements], idx
+            ),
+            on_rough_attempt=_on_rough_attempt if rough_time > 0.0 else None,
         )
+        _append_jsonl_complete(plan_path, page_count=len(regular_pages))
+    else:
+        if resume_plan_path is not None:
+            selected_ids = {photo_id for page_ids in resume_plan_ids for photo_id in page_ids}
+            if not resume_plan_complete:
+                if resume_plan_path != plan_path:
+                    plan_path = resume_plan_path
+                if rough_time > 0.0 and not rough_stats_path.exists():
+                    _initialize_jsonl_artifact(
+                        rough_stats_path,
+                        kind="rough",
+                        cfg=cfg,
+                        stage_page_time=rough_time,
+                    )
+                remaining_regular = [
+                    photo for photo in regular_metas_set if photo.id not in selected_ids
+                ]
+                new_pages = _plan_regular_pages(
+                    remaining_regular,
+                    cfg,
+                    seed=int(args.seed),
+                    max_pages=None if args.pages is None else max(0, args.pages - len(resume_plan_ids)),
+                    rough_time=rough_time,
+                    on_committed_page=lambda page, idx: append_plan_page_jsonl(
+                        plan_path, [pl.photo_id for pl in page.placements], idx
+                    ),
+                    on_rough_attempt=_on_rough_attempt if rough_time > 0.0 else None,
+                    page_index_offset=len(resume_plan_ids),
+                )
+                resume_plan_ids.extend(
+                    [[pl.photo_id for pl in page.placements] for page in new_pages]
+                )
+                _append_jsonl_complete(plan_path, page_count=len(resume_plan_ids))
+                resume_plan_complete = True
 
-        if not pages and not (args.heros and heroes):
-            print("No pages produced.", file=sys.stderr)
+            if photo_map:
+                regular_pages = _reconstruct_pages_from_plan_records(
+                    resume_plan_ids,
+                    photo_map,
+                    cfg,
+                    rough_time=rough_time,
+                    seed=int(args.seed),
+                )
+        elif resume_final_complete:
+            regular_pages = resume_final_pages
+        else:
+            print(
+                "Error: incomplete final.jsonl requires a matching plan.jsonl",
+                file=sys.stderr,
+            )
             return 1
 
-    if final_time > 0.0 and pages:
-        pages = reflow_pages_with_page_time(
-            pages,
-            photo_map,
-            cfg,
-            page_time=final_time,
-            rough_time=rough_time,
-        )
+    if not regular_pages and not (use_heros and heroes):
+        print("No pages produced.", file=sys.stderr)
+        return 1
 
-    # Cap regular pages first. Hero pages are inserted only after this.
-    pages = _apply_page_limit(pages, args.pages)
+    regular_pages = _apply_page_limit(regular_pages, args.pages)
+    if resume_final_pages:
+        resume_final_pages = _apply_page_limit(resume_final_pages, args.pages)
 
-    if args.heros and heroes and resume_path is None:
+    if resume_final_complete:
+        regular_pages = resume_final_pages
+    else:
+        final_stage_time = final_time
+        if resume_final_pages and final_stage_time <= 0.0:
+            final_stage_time = float(
+                (resume_final_header or {}).get("stage_page_time", 1.0)
+            )
+
+        if resume_final_path is None:
+            _initialize_jsonl_artifact(
+                final_path,
+                kind="final",
+                cfg=cfg,
+                stage_page_time=final_stage_time,
+            )
+            final_prefix_pages: list[PageLayout] = []
+            final_target_path = final_path
+        else:
+            final_prefix_pages = list(resume_final_pages)
+            final_target_path = resume_final_path
+
+        remaining_pages = regular_pages[len(final_prefix_pages) :]
+        if final_stage_time > 0.0 and remaining_pages:
+            new_final_pages = reflow_pages_with_page_time(
+                remaining_pages,
+                photo_map,
+                cfg,
+                on_committed_page=lambda page, idx: append_final_page_jsonl(
+                    final_target_path,
+                    page,
+                    len(final_prefix_pages) + idx,
+                ),
+                page_time=final_stage_time,
+                rough_time=rough_time,
+            )
+        else:
+            new_final_pages = remaining_pages
+            for idx, page in enumerate(new_final_pages, start=len(final_prefix_pages)):
+                append_final_page_jsonl(final_target_path, page, idx)
+
+        regular_pages = final_prefix_pages + new_final_pages
+        if resume_final_path is None or not resume_final_complete:
+            _append_jsonl_complete(final_target_path, page_count=len(regular_pages))
+
+    pages = list(_apply_page_limit(regular_pages, args.pages))
+
+    if use_heros and heroes:
         all_photo_map = {p.id: p for p in regular_metas_set + heroes}
         hero_pages = [(h, create_hero_page(h, cfg)) for h in heroes]
         hero_pages.sort(key=lambda hp: hp[0].capture_dt, reverse=True)
@@ -3478,10 +4076,6 @@ def main(argv: list[str]) -> int:
         file=sys.stderr,
     )
 
-    placements_path = out_dir / "placements.json"
-    write_pages_json(placements_path, pages, cfg)
-    print(f"Wrote placements: {placements_path}", file=sys.stderr)
-
     # Optional layout JSON
     if args.layout_json:
         payload = pages_to_json(pages, cfg)
@@ -3491,14 +4085,9 @@ def main(argv: list[str]) -> int:
     if cfg.debug_ascii:
         render_ascii_debug(pages, cfg)
 
-    rough_stats_path = out_dir / "rough.jsonl"
-    if rough_time > 0.0 and rough_pass_records:
-        wrote = append_rough_stats_jsonl(
-            rough_stats_path,
-            rough_pass_records,
-        )
-        print(f"Wrote rough solve stats: {rough_stats_path} (+{wrote})", file=sys.stderr)
-        _print_rough_time_histogram([r["duration_s"] for r in rough_pass_records])
+    if rough_time > 0.0 and rough_durations:
+        print(f"Wrote rough solve stats: {rough_stats_path}", file=sys.stderr)
+        _print_rough_time_histogram(rough_durations)
 
     _render_requested_outputs(pages, cfg, args.format, out_dir)
 

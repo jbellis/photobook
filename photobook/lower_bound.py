@@ -352,6 +352,8 @@ def solve_pages_lower_bound(
     cfg: Any,
     *,
     max_pages: int | None = None,
+    on_committed_page: Any | None = None,
+    page_index_offset: int = 0,
 ) -> list[Any]:
     """Run the fast lower-bound planner across all photos page-by-page."""
     from photobook.collage import PageLayout
@@ -372,6 +374,8 @@ def solve_pages_lower_bound(
 
         page_layout = PageLayout(result.placements)
         pages.append(page_layout)
+        if on_committed_page is not None:
+            on_committed_page(page_layout, page_index_offset + len(pages) - 1)
         selected_ids = result.selected_ids
         remaining = [photo for photo in remaining if photo.id not in selected_ids]
         if not selected_ids:
