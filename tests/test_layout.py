@@ -1436,3 +1436,19 @@ class TestCoverageAndReflow:
         assert scaled.inner_h_px == int(round(photo.inner_h_px * snapped))
         assert scaled.inner_w_px % grid_to_pixels(1, cfg.dpi) == 0
         assert scaled.inner_h_px % grid_to_pixels(1, cfg.dpi) == 0
+
+    def test_scaled_page_photo_forces_minimum_grid_growth_after_noop_snap(
+        self, default_config: Config, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg = default_config
+        photo = make_test_photo(
+            photo_id=1,
+            outer_w_grid=20,
+            outer_h_grid=16,
+        )
+
+        monkeypatch.setattr(collage, "_quantize_scale_to_grid_units", lambda *_args: 1.0)
+
+        scaled = _scaled_page_photo(photo, cfg, 1.2)
+
+        assert scaled.inner_w_grid > photo.inner_w_grid or scaled.inner_h_grid > photo.inner_h_grid

@@ -1466,6 +1466,9 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
             nominal_w_px = int(round(nominal_w_px * scale_face))
             nominal_h_px = int(round(nominal_h_px * scale_face))
 
+    max_nominal_w_px = nominal_w_px
+    max_nominal_h_px = nominal_h_px
+
     target_scale = min(
         nominal_w_px / float(photo.inner_w_px),
         nominal_h_px / float(photo.inner_h_px),
@@ -1477,6 +1480,34 @@ def _scaled_page_photo(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
             nominal_h_px = max(1, int(round(photo.inner_h_px * snapped_scale)))
 
     scaled._apply_grid_constrained_size(cfg, nominal_w_px, nominal_h_px)
+    if (
+        scaled.inner_w_grid <= photo.inner_w_grid
+        and scaled.inner_h_grid <= photo.inner_h_grid
+    ):
+        grid_px = grid_to_pixels(1, cfg.dpi)
+        assert grid_px > 0
+        max_grid_w = max(photo.inner_w_grid, max_nominal_w_px // grid_px)
+        max_grid_h = max(photo.inner_h_grid, max_nominal_h_px // grid_px)
+        growth_candidates: list[tuple[int, int]] = []
+        if max_grid_w > photo.inner_w_grid:
+            growth_candidates.append((photo.inner_w_grid + 1, photo.inner_h_grid))
+        if max_grid_h > photo.inner_h_grid:
+            growth_candidates.append((photo.inner_w_grid, photo.inner_h_grid + 1))
+        growth_candidates.sort(key=lambda dims: (dims[0] * dims[1], dims[0] + dims[1]))
+
+        for cand_w_grid, cand_h_grid in growth_candidates:
+            trial = replace(photo)
+            trial._apply_grid_constrained_size(
+                cfg,
+                grid_to_pixels(cand_w_grid, cfg.dpi),
+                grid_to_pixels(cand_h_grid, cfg.dpi),
+            )
+            if (
+                trial.inner_w_grid > photo.inner_w_grid
+                or trial.inner_h_grid > photo.inner_h_grid
+            ):
+                scaled = trial
+                break
 
     return scaled
 
