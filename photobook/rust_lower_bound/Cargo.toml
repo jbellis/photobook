@@ -8,5 +8,4 @@ name = "photobook_lower_bound"
 crate-type = ["cdylib"]
 
 [dependencies]
-binpack2d = "1.0.1"
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py310"] }

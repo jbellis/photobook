@@ -67,6 +67,7 @@ def _placement_for_photo(photo_id: int, outer: GridRect) -> Placement:
         face_rects_page=[],
         face_safe_rects_page=[],
         inner_area=inner.w * inner.h,
+        occluded_area_est=0,
     )
 
 
@@ -88,7 +89,9 @@ def _simple_page_layout() -> PageLayout:
     return PageLayout(placements=[_placement_for_photo(20, GridRect(18, 16, 20, 16))])
 
 
-def _make_page_for_photo_outer(photo_id: int, outer: GridRect) -> PageLayout:
+def _make_page_for_photo_outer(
+    photo_id: int, outer: GridRect
+) -> PageLayout:
     return PageLayout([_placement_for_photo(photo_id, outer)])
 
 
@@ -149,8 +152,12 @@ def test_reflow_runs_two_rounds_for_incomplete_coverage(
 ):
     cfg = default_config
     first = _simple_page_layout()
-    second = _make_page_for_photo_outer(20, GridRect(18, 10, 44, 34))
-    third = _make_page_for_photo_outer(20, GridRect(2, 2, 52, 40))
+    second = _make_page_for_photo_outer(
+        20, GridRect(18, 10, 44, 34)
+    )
+    third = _make_page_for_photo_outer(
+        20, GridRect(2, 2, 52, 40)
+    )
     solved_layouts = [first, second, third]
 
     photos = [make_test_photo(photo_id=20, outer_w_grid=20, outer_h_grid=16)]
@@ -246,9 +253,7 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_c
 
 
 def test_reflow_debug_reports_two_round_coverage(
-    default_config: Config,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    default_config: Config, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     cfg = default_config
     cfg.debug_ascii = True
