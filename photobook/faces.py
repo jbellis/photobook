@@ -213,25 +213,42 @@ def detect_faces(
     progress: Any | None = None,
 ) -> None:
     """Populate each photo's face boxes and oriented dimensions using cache + workers."""
-    cached = 0
     uncached_jobs: list[tuple[int, str]] = []
     det_size_valid = (int(det_size) // 32) * 32
 
-    for idx, photo in enumerate(photos):
+    def _probe_cache(
+        idx_photo: tuple[int, Photo],
+    ) -> tuple[int, bool, int, int, list[tuple[float, float, float, float]]]:
+        idx, photo = idx_photo
         p = Path(photo.path)
         st = p.stat()
         key = _face_cache_key(photo.path, det_size_valid, det_thresh)
         rec = records.get(key)
         if rec and st.st_mtime <= cache_mtime and "faces" in rec:
-            photo.w_px = int(rec.get("w", 0))
-            photo.h_px = int(rec.get("h", 0))
-            photo.face_boxes_px = [tuple(map(float, bb)) for bb in rec.get("faces", [])]
-            cached += 1
-            continue
-        uncached_jobs.append((idx, photo.path))
+            return (
+                idx,
+                True,
+                int(rec.get("w", 0)),
+                int(rec.get("h", 0)),
+                [tuple(map(float, bb)) for bb in rec.get("faces", [])],
+            )
+        return (idx, False, 0, 0, [])
 
-    if progress is not None and cached:
-        progress.update(cached)
+    if photos:
+        max_workers = min(DEFAULT_THREADS, len(photos))
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            for idx, is_cached, w_px, h_px, face_boxes_px in ex.map(
+                _probe_cache, enumerate(photos)
+            ):
+                photo = photos[idx]
+                if is_cached:
+                    photo.w_px = w_px
+                    photo.h_px = h_px
+                    photo.face_boxes_px = face_boxes_px
+                    if progress is not None:
+                        progress.update(1)
+                    continue
+                uncached_jobs.append((idx, photo.path))
 
     if not uncached_jobs:
         return

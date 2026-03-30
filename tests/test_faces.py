@@ -254,6 +254,52 @@ def test_detect_faces_uses_cached_boxes_as_is(tmp_path: Path) -> None:
     ]
 
 
+def test_detect_faces_uses_threaded_cache_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image_path = tmp_path / "cached-threaded.jpg"
+    image_path.write_bytes(b"jpeg")
+    photo = make_photo(path=str(image_path))
+    det_size = 1024
+    det_thresh = 0.2
+    key = faces._face_cache_key(photo.path, det_size, det_thresh)
+    records = {
+        key: {
+            "w": 400,
+            "h": 200,
+            "faces": [[1.0, 2.0, 3.0, 4.0]],
+        }
+    }
+    used_workers: dict[str, int] = {}
+
+    class FakeThreadPoolExecutor:
+        def __init__(self, *, max_workers: int):
+            used_workers["count"] = max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def map(self, fn, iterable):
+            return [fn(item) for item in iterable]
+
+    monkeypatch.setattr(faces, "ThreadPoolExecutor", FakeThreadPoolExecutor)
+
+    faces.detect_faces(
+        [photo],
+        records,
+        cache_mtime=float("inf"),
+        gpus=None,
+        det_size=det_size,
+        det_thresh=det_thresh,
+    )
+
+    assert used_workers["count"] == 1
+    assert photo.face_boxes_px == [(1.0, 2.0, 3.0, 4.0)]
+
+
 def test_call_gemini_flash_runs_localization_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
