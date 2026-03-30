@@ -679,7 +679,6 @@ def ensure_flash_scores(
 ) -> dict[str, dict[str, Any]]:
     score_path = score_cache_path(cache_base)
     scored_cache = _load_score_cache(score_path)
-    api_key = resolve_gemini_api_key()
 
     to_score: list[Photo] = []
     for photo in photos:
@@ -691,6 +690,7 @@ def ensure_flash_scores(
         to_score.append(photo)
 
     if to_score:
+        api_key = resolve_gemini_api_key()
         with tqdm(total=len(to_score), desc="Faces: score", unit="img") as pbar:
             with ThreadPoolExecutor(max_workers=int(threads)) as ex:
                 futures = {
@@ -1255,15 +1255,6 @@ def main(argv: list[str]) -> int:
     _save_json_cache(meta_cache_path, meta_cache)
     _save_json_cache(face_cache_path, face_cache)
 
-    try:
-        api_key = resolve_gemini_api_key()
-    except ValueError:
-        print(
-            "Error: Gemini API key missing. Set GEMINI_API_KEY or GOOGLE_API_KEY.",
-            file=sys.stderr,
-        )
-        return 2
-
     run_records: list[dict[str, Any]] = []
     to_score: list[Photo] = []
     for photo in photos:
@@ -1289,6 +1280,15 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 0
+
+    try:
+        api_key = resolve_gemini_api_key()
+    except ValueError:
+        print(
+            "Error: Gemini API key missing. Set GEMINI_API_KEY or GOOGLE_API_KEY.",
+            file=sys.stderr,
+        )
+        return 2
 
     total_scored = len(run_records)
     total_fp0 = sum(int(record["FP0"]) for record in run_records)
