@@ -1,10 +1,11 @@
 import datetime as dt
+import time
 from pathlib import Path
 
 import httpx
 import pytest
 
-from photobook import faces
+from photobook import collage, faces
 from photobook.photo import Photo
 
 
@@ -37,8 +38,16 @@ def test_curate_face_boxes_filters_by_min_face_score() -> None:
         ],
         missing_faces=[
             {"description": "background", "classification": 1, "quadrant": ""},
-            {"description": "kid on right", "classification": 2, "quadrants": ["R1C3", "R1C4"]},
-            {"description": "main face lower right", "classification": 3, "quadrants": ["R4C4"]},
+            {
+                "description": "kid on right",
+                "classification": 2,
+                "quadrants": ["R1C3", "R1C4"],
+            },
+            {
+                "description": "main face lower right",
+                "classification": 3,
+                "quadrants": ["R4C4"],
+            },
         ],
         min_face_score=2,
     )
@@ -68,7 +77,9 @@ def test_score_photo_falls_back_to_raw_fd_for_prohibited_content(
         "_build_overlay_bytes",
         lambda _photo, **_kwargs: b"overlay",
     )
-    monkeypatch.setattr(faces, "_bbox_output_path", lambda _photo: faces.Path("/tmp/bbox.jpg"))
+    monkeypatch.setattr(
+        faces, "_bbox_output_path", lambda _photo: faces.Path("/tmp/bbox.jpg")
+    )
 
     record = faces._score_photo(
         photo,
@@ -109,7 +120,9 @@ def test_score_photo_falls_back_to_raw_fd_for_timeout(
         "_build_overlay_bytes",
         lambda _photo, **_kwargs: b"overlay",
     )
-    monkeypatch.setattr(faces, "_bbox_output_path", lambda _photo: faces.Path("/tmp/bbox.jpg"))
+    monkeypatch.setattr(
+        faces, "_bbox_output_path", lambda _photo: faces.Path("/tmp/bbox.jpg")
+    )
 
     record = faces._score_photo(
         photo,
@@ -148,7 +161,10 @@ def test_gemini_generate_content_maps_deadline_exceeded_to_timeout(
                         "status": "DEADLINE_EXCEEDED",
                     }
                 },
-                httpx.Response(status_code=504, request=httpx.Request("POST", "https://example.com")),
+                httpx.Response(
+                    status_code=504,
+                    request=httpx.Request("POST", "https://example.com"),
+                ),
             )
 
     class FakeClient:
@@ -201,6 +217,120 @@ def test_apply_flash_curation_uses_min_face_score() -> None:
         faces.quadrant16_box(400, 200, "R4C1"),
         faces.quadrant16_box(400, 200, "R4C2"),
     ]
+
+
+def test_ensure_flash_curation_uses_unit_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_base = tmp_path / "cache"
+    cache_base.mkdir()
+    face_cache_path = cache_base / faces.versioned_cache_name("faces", ".json")
+    score_path = faces.score_cache_path(cache_base)
+    face_cache_path.write_text("{}", encoding="utf-8")
+    score_path.write_text("{}\n", encoding="utf-8")
+
+    photo = make_photo(
+        path=str(tmp_path / "apply.jpg"),
+        face_boxes_px=[(0, 0, 10, 10), (10, 10, 20, 20)],
+    )
+    curated = [
+        (10.0, 10.0, 20.0, 20.0),
+        faces.quadrant16_box(400, 200, "R4C1"),
+        faces.quadrant16_box(400, 200, "R4C2"),
+    ]
+    original = list(photo.face_boxes_px)
+    photo.face_boxes_px = curated
+    faces._save_curated_cache(
+        [photo],
+        cache_base=cache_base,
+        face_cache_path=face_cache_path,
+        det_size=1024,
+        det_thresh=0.2,
+        min_face_score=2,
+    )
+    photo.face_boxes_px = original
+
+    monkeypatch.setattr(
+        faces,
+        "apply_flash_curation",
+        lambda *_args, **_kwargs: pytest.fail("should use curated cache"),
+    )
+
+    applied = faces.ensure_flash_curation(
+        [photo],
+        {},
+        cache_base=cache_base,
+        face_cache_path=face_cache_path,
+        det_size=1024,
+        det_thresh=0.2,
+        min_face_score=2,
+    )
+
+    assert applied == 1
+    assert photo.face_boxes_px == curated
+
+
+def test_ensure_flash_curation_invalidates_as_a_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_base = tmp_path / "cache"
+    cache_base.mkdir()
+    face_cache_path = cache_base / faces.versioned_cache_name("faces", ".json")
+    score_path = faces.score_cache_path(cache_base)
+    face_cache_path.write_text("{}", encoding="utf-8")
+    score_path.write_text("{}\n", encoding="utf-8")
+
+    photo = make_photo(
+        path=str(tmp_path / "apply.jpg"),
+        face_boxes_px=[(0, 0, 10, 10), (10, 10, 20, 20)],
+    )
+    photo.face_boxes_px = [faces.quadrant16_box(400, 200, "R1C1")]
+    faces._save_curated_cache(
+        [photo],
+        cache_base=cache_base,
+        face_cache_path=face_cache_path,
+        det_size=1024,
+        det_thresh=0.2,
+        min_face_score=2,
+    )
+
+    rebuilt = [(10.0, 10.0, 20.0, 20.0)]
+    photo.face_boxes_px = [(0, 0, 10, 10), (10, 10, 20, 20)]
+    time.sleep(0.01)
+    score_path.write_text('{"changed":true}\n', encoding="utf-8")
+    called: list[bool] = []
+
+    def fake_apply(*_args, **_kwargs):
+        called.append(True)
+        photo.face_boxes_px = rebuilt
+        return 1
+
+    monkeypatch.setattr(faces, "apply_flash_curation", fake_apply)
+
+    applied = faces.ensure_flash_curation(
+        [photo],
+        {},
+        cache_base=cache_base,
+        face_cache_path=face_cache_path,
+        det_size=1024,
+        det_thresh=0.2,
+        min_face_score=2,
+    )
+
+    assert applied == 1
+    assert called == [True]
+    assert photo.face_boxes_px == rebuilt
+
+
+def test_save_cache_skips_rewriting_unchanged_json(tmp_path: Path) -> None:
+    cache_path = tmp_path / "cache.json"
+    data = {"version": 1, "records": {"a": {"b": 1}}}
+
+    collage.save_cache(cache_path, data)
+    first_mtime = cache_path.stat().st_mtime_ns
+    time.sleep(0.01)
+    collage.save_cache(cache_path, data)
+    second_mtime = cache_path.stat().st_mtime_ns
+
+    assert second_mtime == first_mtime
 
 
 def test_normalize_face_boxes_discards_tiny_slivers() -> None:

@@ -313,7 +313,10 @@ def load_cache(cache_path: Path) -> tuple[dict[str, Any], float]:
 
 def save_cache(cache_path: Path, data: dict[str, Any]) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(data, indent=2, sort_keys=True), "utf-8")
+    rendered = json.dumps(data, indent=2, sort_keys=True)
+    if cache_path.exists() and cache_path.read_text("utf-8") == rendered:
+        return
+    cache_path.write_text(rendered, "utf-8")
 
 
 # --------------------------- Layout planning (multiprocessing) ---------------------------
@@ -3345,9 +3348,11 @@ def _load_source_photos_for_layout(
             det_thresh=det_thresh,
             threads=threads,
         )
-        curated_count = faces.apply_flash_curation(
+        curated_count = faces.ensure_flash_curation(
             metas,
             score_cache,
+            cache_base=cache_base,
+            face_cache_path=cv_cache_path,
             det_size=det_size_valid,
             det_thresh=det_thresh,
             min_face_score=min_face_score,

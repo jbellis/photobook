@@ -260,12 +260,17 @@ def detect_faces(
         )
 
     gpu_ids = _parse_gpu_csv(gpus)
-    det_key_cache = {photo.path: _face_cache_key(photo.path, det_size_valid, det_thresh) for _, photo in enumerate(photos)}
+    det_key_cache = {
+        photo.path: _face_cache_key(photo.path, det_size_valid, det_thresh)
+        for _, photo in enumerate(photos)
+    }
 
     shards: list[list[tuple[int, str]]] = [[] for _ in gpu_ids]
     for job in uncached_jobs:
         filename = Path(job[1]).name
-        shard_idx = int(hashlib.sha1(filename.encode("utf-8")).hexdigest(), 16) % len(shards)
+        shard_idx = int(hashlib.sha1(filename.encode("utf-8")).hexdigest(), 16) % len(
+            shards
+        )
         shards[shard_idx].append(job)
 
     with ProcessPoolExecutor(
@@ -306,7 +311,10 @@ def _load_json_cache(path: Path) -> tuple[dict[str, Any], float]:
 
 def _save_json_cache(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True), "utf-8")
+    rendered = json.dumps(data, indent=2, sort_keys=True)
+    if path.exists() and path.read_text("utf-8") == rendered:
+        return
+    path.write_text(rendered, "utf-8")
 
 
 def _load_score_cache(path: Path) -> dict[str, dict[str, Any]]:
@@ -342,7 +350,9 @@ def _append_score_cache_record(path: Path, record: dict[str, Any]) -> None:
 
 
 def _default_cache_base(input_dir: Path) -> Path:
-    project_key = "".join(c if c.isalnum() else "_" for c in str(input_dir.resolve())).strip("_")
+    project_key = "".join(
+        c if c.isalnum() else "_" for c in str(input_dir.resolve())
+    ).strip("_")
     if not project_key:
         project_key = "photobook_faces"
     return Path("~/.cache/photobook").expanduser() / project_key
@@ -366,6 +376,104 @@ def face_cache_path(cache_base: Path) -> Path:
 
 def score_cache_path(cache_base: Path) -> Path:
     return cache_base / _versioned_cache_name("faces_scores", ".jsonl")
+
+
+def curated_cache_path(cache_base: Path) -> Path:
+    return cache_base / _versioned_cache_name("faces_curated", ".json")
+
+
+def _cache_dependency_signature(path: Path) -> dict[str, int]:
+    if not path.exists():
+        return {"mtime_ns": 0, "size": 0}
+    st = path.stat()
+    return {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+
+
+def _curation_cache_metadata(
+    *,
+    face_cache_path: Path,
+    score_path: Path,
+    det_size: int,
+    det_thresh: float,
+    min_face_score: int,
+) -> dict[str, Any]:
+    return {
+        "face_cache": _cache_dependency_signature(face_cache_path),
+        "score_cache": _cache_dependency_signature(score_path),
+        "det_size": det_size,
+        "det_thresh": det_thresh,
+        "min_face_score": min_face_score,
+    }
+
+
+def _load_curated_cache(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"version": 1, "metadata": {}, "records": {}}
+    return json.loads(path.read_text("utf-8"))
+
+
+def _try_apply_curated_cache(
+    photos: list[Photo],
+    *,
+    cache_base: Path,
+    face_cache_path: Path,
+    det_size: int,
+    det_thresh: float,
+    min_face_score: int,
+) -> int:
+    path = curated_cache_path(cache_base)
+    cached = _load_curated_cache(path)
+    expected = _curation_cache_metadata(
+        face_cache_path=face_cache_path,
+        score_path=score_cache_path(cache_base),
+        det_size=det_size,
+        det_thresh=det_thresh,
+        min_face_score=min_face_score,
+    )
+    if cached.get("metadata") != expected:
+        return 0
+
+    records = cached.get("records", {})
+    curated_faces: list[list[tuple[float, float, float, float]]] = []
+    for photo in photos:
+        key = _face_cache_key(photo.path, det_size, det_thresh)
+        boxes = records.get(key)
+        if boxes is None:
+            return 0
+        curated_faces.append([tuple(map(float, box)) for box in boxes])
+
+    for photo, boxes in zip(photos, curated_faces):
+        photo.face_boxes_px = boxes
+    return len(photos)
+
+
+def _save_curated_cache(
+    photos: list[Photo],
+    *,
+    cache_base: Path,
+    face_cache_path: Path,
+    det_size: int,
+    det_thresh: float,
+    min_face_score: int,
+) -> None:
+    records = {
+        _face_cache_key(photo.path, det_size, det_thresh): [list(bb) for bb in photo.face_boxes_px]
+        for photo in photos
+    }
+    _save_json_cache(
+        curated_cache_path(cache_base),
+        {
+            "version": 1,
+            "metadata": _curation_cache_metadata(
+                face_cache_path=face_cache_path,
+                score_path=score_cache_path(cache_base),
+                det_size=det_size,
+                det_thresh=det_thresh,
+                min_face_score=min_face_score,
+            ),
+            "records": records,
+        },
+    )
 
 
 def discover_images(input_dir: Path) -> list[Path]:
@@ -415,7 +523,9 @@ def _build_score_payload(num_faces: int) -> str:
 def _extract_gemini_text(payload: dict[str, Any]) -> str:
     prompt_feedback = payload.get("promptFeedback", {})
     if prompt_feedback.get("blockReason") == "PROHIBITED_CONTENT":
-        raise ProhibitedContentError("Gemini blocked the request with PROHIBITED_CONTENT.")
+        raise ProhibitedContentError(
+            "Gemini blocked the request with PROHIBITED_CONTENT."
+        )
 
     candidates = payload.get("candidates", [])
     for candidate in candidates:
@@ -460,9 +570,7 @@ def _normalize_quadrant16_label(value: Any) -> str:
     label = str(value).strip().upper()
     match = re.fullmatch(r"R([1-4])C([1-4])", label)
     if not match:
-        raise ValueError(
-            f"Invalid 4x4 quadrant label {value!r}; expected R1C1..R4C4"
-        )
+        raise ValueError(f"Invalid 4x4 quadrant label {value!r}; expected R1C1..R4C4")
     return label
 
 
@@ -480,9 +588,13 @@ def _parse_gemini_score_response(
     detections_raw = payload.get("detections", [])
     missing_raw = payload.get("missing_faces", [])
     if not isinstance(detections_raw, list):
-        raise ValueError(f"Expected detections list, got {type(detections_raw).__name__}")
+        raise ValueError(
+            f"Expected detections list, got {type(detections_raw).__name__}"
+        )
     if not isinstance(missing_raw, list):
-        raise ValueError(f"Expected missing_faces list, got {type(missing_raw).__name__}")
+        raise ValueError(
+            f"Expected missing_faces list, got {type(missing_raw).__name__}"
+        )
 
     detections: dict[int, int] = {}
     for det in detections_raw:
@@ -531,7 +643,9 @@ def _score_from_classes(
 
 def _bbox_output_path(photo: Photo) -> Path:
     out_dir = DEFAULT_BBOX_OUT_DIR.expanduser()
-    digest = hashlib.sha1(str(Path(photo.path).resolve()).encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha1(str(Path(photo.path).resolve()).encode("utf-8")).hexdigest()[
+        :12
+    ]
     return out_dir / f"{digest}_{Path(photo.path).name}"
 
 
@@ -541,7 +655,9 @@ def _detector_padding(w_px: int, h_px: int) -> tuple[int, int]:
     return pad_x, pad_y
 
 
-def quadrant_box(w_px: int, h_px: int, quadrant: str) -> tuple[float, float, float, float]:
+def quadrant_box(
+    w_px: int, h_px: int, quadrant: str
+) -> tuple[float, float, float, float]:
     mid_x = w_px / 2.0
     mid_y = h_px / 2.0
     normalized = _normalize_quadrant_label(quadrant)
@@ -600,8 +716,7 @@ def curate_face_boxes(
         detection_map = {int(k): int(v) for k, v in detections.items()}
     else:
         detection_map = {
-            int(item["id"]): int(item["classification"])
-            for item in detections
+            int(item["id"]): int(item["classification"]) for item in detections
         }
 
     curated: list[tuple[float, float, float, float]] = []
@@ -659,7 +774,9 @@ def apply_flash_curation(
         score_record = score_cache.get(key)
         if not score_record:
             continue
-        if score_record.get("signature") != _score_signature(photo, det_size, det_thresh):
+        if score_record.get("signature") != _score_signature(
+            photo, det_size, det_thresh
+        ):
             continue
         photo.face_boxes_px = curate_face_boxes_from_record(
             list(photo.face_boxes_px),
@@ -669,6 +786,45 @@ def apply_flash_curation(
             min_face_score=min_face_score,
         )
         applied += 1
+    return applied
+
+
+def ensure_flash_curation(
+    photos: list[Photo],
+    score_cache: dict[str, dict[str, Any]],
+    *,
+    cache_base: Path,
+    face_cache_path: Path,
+    det_size: int,
+    det_thresh: float,
+    min_face_score: int,
+) -> int:
+    cached = _try_apply_curated_cache(
+        photos,
+        cache_base=cache_base,
+        face_cache_path=face_cache_path,
+        det_size=det_size,
+        det_thresh=det_thresh,
+        min_face_score=min_face_score,
+    )
+    if cached == len(photos):
+        return cached
+
+    applied = apply_flash_curation(
+        photos,
+        score_cache,
+        det_size=det_size,
+        det_thresh=det_thresh,
+        min_face_score=min_face_score,
+    )
+    _save_curated_cache(
+        photos,
+        cache_base=cache_base,
+        face_cache_path=face_cache_path,
+        det_size=det_size,
+        det_thresh=det_thresh,
+        min_face_score=min_face_score,
+    )
     return applied
 
 
@@ -799,7 +955,12 @@ def _build_overlay_bytes(
                 label_x = max(0, min(out_w - text_w - 4, qx - (text_w // 2)))
                 label_y = max(0, min(out_h - text_h - 4, qy - (text_h // 2)))
                 draw.rectangle(
-                    [label_x - 2, label_y - 1, label_x + text_w + 2, label_y + text_h + 2],
+                    [
+                        label_x - 2,
+                        label_y - 1,
+                        label_x + text_w + 2,
+                        label_y + text_h + 2,
+                    ],
                     fill=(255, 255, 255),
                     outline=(0, 0, 0),
                 )
@@ -849,7 +1010,9 @@ def _missing_box_ids(detections: dict[int, int], num_faces: int) -> list[int]:
     return [idx for idx in range(1, num_faces + 1) if idx not in detections]
 
 
-def _followup_score_payload(num_faces: int, missing_ids: list[int], detections: dict[int, int]) -> str:
+def _followup_score_payload(
+    num_faces: int, missing_ids: list[int], detections: dict[int, int]
+) -> str:
     scored = ", ".join(f"{idx}:{detections[idx]}" for idx in sorted(detections))
     missing = ", ".join(str(idx) for idx in missing_ids)
     return (
@@ -937,23 +1100,37 @@ def _gemini_block_reason_name(value: Any) -> str | None:
 
 def _extract_gemini_text(response: Any) -> str:
     prompt_feedback = getattr(response, "prompt_feedback", None)
-    if _gemini_block_reason_name(getattr(prompt_feedback, "block_reason", None)) == "PROHIBITED_CONTENT":
-        raise ProhibitedContentError("Gemini blocked the request with PROHIBITED_CONTENT.")
+    if (
+        _gemini_block_reason_name(getattr(prompt_feedback, "block_reason", None))
+        == "PROHIBITED_CONTENT"
+    ):
+        raise ProhibitedContentError(
+            "Gemini blocked the request with PROHIBITED_CONTENT."
+        )
 
     candidates = getattr(response, "candidates", []) or []
     for candidate in candidates:
-        if _gemini_block_reason_name(getattr(candidate, "finish_reason", None)) == "PROHIBITED_CONTENT":
-            raise ProhibitedContentError("Gemini blocked the request with PROHIBITED_CONTENT.")
+        if (
+            _gemini_block_reason_name(getattr(candidate, "finish_reason", None))
+            == "PROHIBITED_CONTENT"
+        ):
+            raise ProhibitedContentError(
+                "Gemini blocked the request with PROHIBITED_CONTENT."
+            )
 
     try:
         text = response.text
     except ValueError:
-        finish_reasons = [getattr(candidate, "finish_reason", None) for candidate in candidates]
+        finish_reasons = [
+            getattr(candidate, "finish_reason", None) for candidate in candidates
+        ]
         raise ValueError(
             f"Gemini response did not contain text content. finishReason={finish_reasons!r}"
         ) from None
     if not isinstance(text, str) or not text:
-        finish_reasons = [getattr(candidate, "finish_reason", None) for candidate in candidates]
+        finish_reasons = [
+            getattr(candidate, "finish_reason", None) for candidate in candidates
+        ]
         raise ValueError(
             f"Gemini response did not contain text content. finishReason={finish_reasons!r}"
         )
@@ -1034,7 +1211,9 @@ def _call_gemini_flash(
         if attempt == 1:
             missing_faces = parsed_missing
 
-        contents.append(types.ModelContent(parts=[types.Part.from_text(text=output_text)]))
+        contents.append(
+            types.ModelContent(parts=[types.Part.from_text(text=output_text)])
+        )
         missing_ids = _missing_box_ids(all_detections, len(detections))
         if not missing_ids:
             return all_detections, missing_faces, image_bytes
@@ -1054,7 +1233,7 @@ def _call_gemini_flash(
                     )
                 ]
             )
-    )
+        )
 
     raise AssertionError("unreachable")
 
@@ -1147,7 +1326,8 @@ def _score_photo(
         "path": str(Path(photo.path).resolve()),
         "signature": _score_signature(photo, det_size, det_thresh),
         "detections": [
-            {"id": i, "classification": c} for i, c in sorted(detections.items(), key=lambda item: item[0])
+            {"id": i, "classification": c}
+            for i, c in sorted(detections.items(), key=lambda item: item[0])
         ],
         "missing_faces": missing,
         "M2": m2,
@@ -1172,7 +1352,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("input_dir", type=str, help="Directory containing source photos.")
+    parser.add_argument(
+        "input_dir", type=str, help="Directory containing source photos."
+    )
     parser.add_argument(
         "--threads",
         type=int,
@@ -1231,7 +1413,11 @@ def main(argv: list[str]) -> int:
         print("No supported images found.", file=sys.stderr)
         return 1
 
-    cache_base = Path(args.cache_dir).expanduser() if args.cache_dir else _default_cache_base(input_dir)
+    cache_base = (
+        Path(args.cache_dir).expanduser()
+        if args.cache_dir
+        else _default_cache_base(input_dir)
+    )
     cache_base.mkdir(parents=True, exist_ok=True)
     meta_cache_path = cache_base / "meta.json"
     face_cache_path = cache_base / _versioned_cache_name("faces", ".json")
@@ -1241,7 +1427,9 @@ def main(argv: list[str]) -> int:
     face_cache, face_mtime = _load_json_cache(face_cache_path)
     scored_cache = _load_score_cache(score_cache_path)
 
-    photos = Photo.read_photos(paths, max_workers=int(args.threads), cache=meta_cache, cache_mtime=meta_mtime)
+    photos = Photo.read_photos(
+        paths, max_workers=int(args.threads), cache=meta_cache, cache_mtime=meta_mtime
+    )
     if args.limit is not None:
         if args.limit <= 0:
             print(f"Error: --limit must be >= 1 (got {args.limit})", file=sys.stderr)
