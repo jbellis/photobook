@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import time
 from pathlib import Path
 
@@ -318,6 +319,104 @@ def test_ensure_flash_curation_invalidates_as_a_unit(
     assert applied == 1
     assert called == [True]
     assert photo.face_boxes_px == rebuilt
+
+
+def test_ensure_flash_scores_uses_snapshot_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_base = tmp_path / "cache"
+    cache_base.mkdir()
+    faces.face_cache_path(cache_base).write_text("{}", encoding="utf-8")
+
+    photo = make_photo(
+        path=str(tmp_path / "apply.jpg"),
+        face_boxes_px=[(0, 0, 10, 10), (10, 10, 20, 20)],
+    )
+    key = faces._face_cache_key(photo.path, 1024, 0.2)
+    record = {
+        "cache_key": key,
+        "signature": faces._score_signature(photo, 1024, 0.2),
+        "path": str(Path(photo.path).resolve()),
+        "detections": [{"id": 1, "classification": 2}],
+        "missing_faces": [],
+        "M2": 1,
+        "M3": 0,
+        "FN2": 0,
+        "FN3": 0,
+        "FP0": 0,
+        "score": 1,
+        "bbox_path": "/tmp/bbox.jpg",
+        "used_raw_fd": False,
+    }
+    faces._save_score_snapshot(
+        [photo],
+        {key: record},
+        cache_base=cache_base,
+        det_size=1024,
+        det_thresh=0.2,
+    )
+
+    monkeypatch.setattr(
+        faces,
+        "_load_score_cache",
+        lambda _path: pytest.fail("should use score snapshot"),
+    )
+
+    loaded = faces.ensure_flash_scores(
+        [photo],
+        cache_base=cache_base,
+        det_size=1024,
+        det_thresh=0.2,
+        threads=1,
+    )
+
+    assert loaded == {key: record}
+
+
+def test_ensure_flash_scores_backfills_snapshot_from_jsonl(tmp_path: Path) -> None:
+    cache_base = tmp_path / "cache"
+    cache_base.mkdir()
+    faces.face_cache_path(cache_base).write_text("{}", encoding="utf-8")
+
+    photo = make_photo(
+        path=str(tmp_path / "apply.jpg"),
+        face_boxes_px=[(0, 0, 10, 10), (10, 10, 20, 20)],
+    )
+    key = faces._face_cache_key(photo.path, 1024, 0.2)
+    record = {
+        "cache_key": key,
+        "signature": faces._score_signature(photo, 1024, 0.2),
+        "path": str(Path(photo.path).resolve()),
+        "detections": [{"id": 1, "classification": 2}],
+        "missing_faces": [],
+        "M2": 1,
+        "M3": 0,
+        "FN2": 0,
+        "FN3": 0,
+        "FP0": 0,
+        "score": 1,
+        "bbox_path": "/tmp/bbox.jpg",
+        "used_raw_fd": False,
+    }
+    faces.score_cache_path(cache_base).write_text(
+        json.dumps(record, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = faces.ensure_flash_scores(
+        [photo],
+        cache_base=cache_base,
+        det_size=1024,
+        det_thresh=0.2,
+        threads=1,
+    )
+
+    snapshot = json.loads(
+        faces.score_snapshot_path(cache_base).read_text(encoding="utf-8")
+    )
+
+    assert loaded == {key: record}
+    assert snapshot["records"] == {key: record}
 
 
 def test_save_cache_skips_rewriting_unchanged_json(tmp_path: Path) -> None:

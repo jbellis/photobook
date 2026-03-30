@@ -378,6 +378,10 @@ def score_cache_path(cache_base: Path) -> Path:
     return cache_base / _versioned_cache_name("faces_scores", ".jsonl")
 
 
+def score_snapshot_path(cache_base: Path) -> Path:
+    return cache_base / _versioned_cache_name("faces_scores_snapshot", ".json")
+
+
 def curated_cache_path(cache_base: Path) -> Path:
     return cache_base / _versioned_cache_name("faces_curated", ".json")
 
@@ -404,6 +408,86 @@ def _curation_cache_metadata(
         "det_thresh": det_thresh,
         "min_face_score": min_face_score,
     }
+
+
+def _score_snapshot_metadata(
+    *,
+    face_cache_path: Path,
+    det_size: int,
+    det_thresh: float,
+) -> dict[str, Any]:
+    return {
+        "face_cache": _cache_dependency_signature(face_cache_path),
+        "det_size": det_size,
+        "det_thresh": det_thresh,
+    }
+
+
+def _load_score_snapshot(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"version": 1, "metadata": {}, "records": {}}
+    return json.loads(path.read_text("utf-8"))
+
+
+def _try_load_score_snapshot(
+    photos: list[Photo],
+    *,
+    cache_base: Path,
+    det_size: int,
+    det_thresh: float,
+) -> dict[str, dict[str, Any]] | None:
+    cached = _load_score_snapshot(score_snapshot_path(cache_base))
+    expected = _score_snapshot_metadata(
+        face_cache_path=face_cache_path(cache_base),
+        det_size=det_size,
+        det_thresh=det_thresh,
+    )
+    if cached.get("metadata") != expected:
+        return None
+
+    records = cached.get("records", {})
+    out: dict[str, dict[str, Any]] = {}
+    for photo in photos:
+        key = _face_cache_key(photo.path, det_size, det_thresh)
+        record = records.get(key)
+        if record is None:
+            return None
+        if record.get("signature") != _score_signature(photo, det_size, det_thresh):
+            return None
+        out[key] = record
+    return out
+
+
+def _save_score_snapshot(
+    photos: list[Photo],
+    score_cache: dict[str, dict[str, Any]],
+    *,
+    cache_base: Path,
+    det_size: int,
+    det_thresh: float,
+) -> None:
+    records: dict[str, dict[str, Any]] = {}
+    for photo in photos:
+        key = _face_cache_key(photo.path, det_size, det_thresh)
+        record = score_cache.get(key)
+        if record is None:
+            raise ValueError(f"Missing score cache record for {photo.path}")
+        if record.get("signature") != _score_signature(photo, det_size, det_thresh):
+            raise ValueError(f"Stale score cache record for {photo.path}")
+        records[key] = record
+
+    _save_json_cache(
+        score_snapshot_path(cache_base),
+        {
+            "version": 1,
+            "metadata": _score_snapshot_metadata(
+                face_cache_path=face_cache_path(cache_base),
+                det_size=det_size,
+                det_thresh=det_thresh,
+            ),
+            "records": records,
+        },
+    )
 
 
 def _load_curated_cache(path: Path) -> dict[str, Any]:
@@ -457,7 +541,9 @@ def _save_curated_cache(
     min_face_score: int,
 ) -> None:
     records = {
-        _face_cache_key(photo.path, det_size, det_thresh): [list(bb) for bb in photo.face_boxes_px]
+        _face_cache_key(photo.path, det_size, det_thresh): [
+            list(bb) for bb in photo.face_boxes_px
+        ]
         for photo in photos
     }
     _save_json_cache(
@@ -846,7 +932,14 @@ def ensure_flash_scores(
     threads: int,
 ) -> dict[str, dict[str, Any]]:
     score_path = score_cache_path(cache_base)
-    scored_cache = _load_score_cache(score_path)
+    scored_cache = _try_load_score_snapshot(
+        photos,
+        cache_base=cache_base,
+        det_size=det_size,
+        det_thresh=det_thresh,
+    )
+    if scored_cache is None:
+        scored_cache = _load_score_cache(score_path)
 
     to_score: list[Photo] = []
     for photo in photos:
@@ -899,6 +992,13 @@ def ensure_flash_scores(
         raise ValueError(
             f"Flash curation missing for {len(missing_paths)} photos. Sample: {sample}"
         )
+    _save_score_snapshot(
+        photos,
+        scored_cache,
+        cache_base=cache_base,
+        det_size=det_size,
+        det_thresh=det_thresh,
+    )
     return scored_cache
 
 

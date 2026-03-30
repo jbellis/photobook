@@ -401,6 +401,73 @@ def test_main_without_heros_still_plans_pages(tmp_path: Path):
     assert len(pages[0].placements) == 1
 
 
+def test_load_source_photos_saves_face_cache_before_flash_cache_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    cache_base = tmp_path / "cache"
+    face_cache_name = collage.faces.face_cache_path(cache_base).name
+
+    photo = make_test_photo(1)
+    photo.path = str(input_dir / "one.jpg")
+    photo.face_boxes_px = [(0.0, 0.0, 10.0, 10.0)]
+    key = collage.faces._face_cache_key(photo.path, 1024, 0.2)
+    score_record = {
+        key: {
+            "cache_key": key,
+            "signature": collage.faces._score_signature(photo, 1024, 0.2),
+            "detections": [{"id": 1, "classification": 2}],
+            "missing_faces": [],
+        }
+    }
+    events: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(collage, "discover_images", lambda _input_dir: [Path(photo.path)])
+    monkeypatch.setattr(collage.faces, "default_cache_base", lambda _input_dir: cache_base)
+    monkeypatch.setattr(
+        collage.Photo,
+        "read_photos",
+        staticmethod(lambda *_args, **_kwargs: [photo]),
+    )
+    monkeypatch.setattr(collage.faces, "detect_faces", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        collage.faces,
+        "ensure_flash_scores",
+        lambda *_args, **_kwargs: events.append(("scores", "scores")) or score_record,
+    )
+    monkeypatch.setattr(
+        collage.faces,
+        "ensure_flash_curation",
+        lambda metas, *_args, **_kwargs: len(metas),
+    )
+    monkeypatch.setattr(
+        collage,
+        "save_cache",
+        lambda path, _data: events.append(("save", path.name)),
+    )
+
+    metas, heroes, regular = collage._load_source_photos_for_layout(
+        input_dir,
+        Config(),
+        threads=1,
+        faces_backend="insightface",
+        gpus=None,
+        det_size=1024,
+        det_thresh=0.2,
+        min_face_score=2,
+        use_heros=False,
+    )
+
+    face_save_idx = events.index(("save", face_cache_name))
+    score_idx = events.index(("scores", "scores"))
+
+    assert face_save_idx < score_idx
+    assert metas == [photo]
+    assert heroes == []
+    assert regular == [photo]
+
+
 def test_main_rejects_margin_over_one_quarter(capsys: pytest.CaptureFixture[str]):
     rc = collage.main(["/tmp/does_not_matter", "--margin", "0.3", "--no-render"])
     assert rc == 1

@@ -3371,6 +3371,8 @@ def _load_source_photos_for_layout(
                 det_thresh=det_thresh,
                 progress=pbar,
             )
+        save_cache(meta_cache_path, meta_cache)
+        save_cache(cv_cache_path, cv_cache)
         det_size_valid = (det_size // 32) * 32
         score_cache = faces.ensure_flash_scores(
             metas,
