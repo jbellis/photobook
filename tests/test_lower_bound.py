@@ -2,6 +2,7 @@
 
 import photobook.lower_bound as lower_bound
 from photobook.collage import Config, PageState, add_placement_to_page
+from photobook.rect import GridRect
 from conftest import make_test_photo
 
 
@@ -48,7 +49,8 @@ def test_lower_bound_first_photo_is_anchored_to_live_top():
     result = lower_bound.solve_lower_bound_page(photos, cfg)
 
     assert result.placements
-    assert result.placements[0].outer.y == PageState(cfg=cfg).live_rect().y
+    bbox = lower_bound._visible_bbox_for_lower_bound(photos[0], cfg)
+    assert result.placements[0].outer.y + bbox.y == PageState(cfg=cfg).live_rect().y
 
 
 def test_solve_lower_bound_page_is_deterministic():
@@ -105,3 +107,66 @@ def test_solve_lower_bound_page_skips_large_then_places_smaller_later():
 
     assert len(result.placements) == 3
     assert result.selected_ids == {1, 2, 3}
+
+
+def test_lower_bound_uses_visible_bbox_for_packing() -> None:
+    cfg = Config(page_w_in=20.0, page_h_in=20.0, overlap_max=0.5)
+    photos = [
+        make_test_photo(1, outer_w_grid=20, outer_h_grid=16, face_count=0),
+        make_test_photo(
+            2,
+            outer_w_grid=20,
+            outer_h_grid=16,
+            face_count=1,
+            face_rects_grid=[GridRect(0, 4, 3, 3)],
+        ),
+    ]
+    captured_specs: list[tuple[int, int, int]] = []
+
+    def fake_pack_no_overlap(page_w: int, page_h: int, photo_specs: list[tuple[int, int, int]]):
+        del page_w, page_h
+        captured_specs.extend(photo_specs)
+        return []
+
+    lower_bound._pack_no_overlap_rust.cache_clear()
+    original = lower_bound._pack_no_overlap_rust
+    lower_bound._pack_no_overlap_rust = lambda: fake_pack_no_overlap
+    try:
+        result = lower_bound.solve_lower_bound_page(photos, cfg)
+    finally:
+        lower_bound._pack_no_overlap_rust = original
+
+    assert result.placements == []
+    assert captured_specs == [
+        (1, 14, 10),
+        (2, 16, 10),
+    ]
+
+
+def test_lower_bound_reconstructs_outer_origin_from_visible_bbox() -> None:
+    cfg = Config(page_w_in=20.0, page_h_in=20.0, overlap_max=0.5)
+    photo = make_test_photo(
+        1,
+        outer_w_grid=20,
+        outer_h_grid=16,
+        face_count=1,
+        face_rects_grid=[GridRect(0, 4, 3, 3)],
+    )
+
+    def fake_pack_no_overlap(page_w: int, page_h: int, photo_specs: list[tuple[int, int, int]]):
+        del page_w, page_h
+        assert photo_specs == [(1, 16, 10)]
+        return [(1, 5, 7, 16, 10)]
+
+    lower_bound._pack_no_overlap_rust.cache_clear()
+    original = lower_bound._pack_no_overlap_rust
+    lower_bound._pack_no_overlap_rust = lambda: fake_pack_no_overlap
+    try:
+        result = lower_bound.solve_lower_bound_page([photo], cfg)
+    finally:
+        lower_bound._pack_no_overlap_rust = original
+
+    live = PageState(cfg=cfg).live_rect()
+    assert len(result.placements) == 1
+    assert result.placements[0].outer.x == live.x + 5
+    assert result.placements[0].outer.y == live.y + 5

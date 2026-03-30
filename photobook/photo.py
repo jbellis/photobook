@@ -182,7 +182,9 @@ class Photo:
             inner_h_in_actual *= s2
             nominal_w_px = int(round(inner_w_in_actual * cfg.dpi))
             nominal_h_px = int(round(inner_h_in_actual * cfg.dpi))
-        face_rects_in_temp = self._faces_for_inner_px(nominal_w_px, nominal_h_px, cfg.dpi)
+        face_rects_in_temp = self._faces_for_inner_px(
+            nominal_w_px, nominal_h_px, cfg.dpi
+        )
 
         if face_rects_in_temp:
             min_x = min(fr.x for fr in face_rects_in_temp)
@@ -203,14 +205,20 @@ class Photo:
 
         self._apply_grid_constrained_size(cfg, nominal_w_px, nominal_h_px)
 
-    def _apply_grid_constrained_size(self, cfg: Any, nominal_w_px: int, nominal_h_px: int) -> None:
+    def _apply_grid_constrained_size(
+        self, cfg: Any, nominal_w_px: int, nominal_h_px: int
+    ) -> None:
         """Snap a nominal scaled size onto the optimizer grid via crop/expand."""
         assert nominal_w_px > 0 and nominal_h_px > 0
 
-        primary = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=True)
+        primary = self._grid_crop_candidate(
+            cfg, nominal_w_px, nominal_h_px, expand_long_axis=True
+        )
         chosen = primary
         if primary is None:
-            chosen = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=False)
+            chosen = self._grid_crop_candidate(
+                cfg, nominal_w_px, nominal_h_px, expand_long_axis=False
+            )
         else:
             secondary = self._grid_crop_candidate(
                 cfg, nominal_w_px, nominal_h_px, expand_long_axis=False
@@ -372,10 +380,18 @@ class Photo:
             "crop_axis": crop_axis,
         }
 
-    def _force_grid_crop_candidate(self, cfg: Any, nominal_w_px: int, nominal_h_px: int) -> dict[str, Any]:
-        primary = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=True)
-        secondary = self._grid_crop_candidate(cfg, nominal_w_px, nominal_h_px, expand_long_axis=False)
-        candidates = [candidate for candidate in (primary, secondary) if candidate is not None]
+    def _force_grid_crop_candidate(
+        self, cfg: Any, nominal_w_px: int, nominal_h_px: int
+    ) -> dict[str, Any]:
+        primary = self._grid_crop_candidate(
+            cfg, nominal_w_px, nominal_h_px, expand_long_axis=True
+        )
+        secondary = self._grid_crop_candidate(
+            cfg, nominal_w_px, nominal_h_px, expand_long_axis=False
+        )
+        candidates = [
+            candidate for candidate in (primary, secondary) if candidate is not None
+        ]
         assert candidates
 
         best_candidate = candidates[0]
@@ -433,7 +449,9 @@ class Photo:
             return (0, 0)
 
         safe_pad_px = cfg.face_safe_in * cfg.dpi
-        cap_a, cap_b = self._crop_capacities(axis, safe_pad_px, target_w_px, target_h_px)
+        cap_a, cap_b = self._crop_capacities(
+            axis, safe_pad_px, target_w_px, target_h_px
+        )
         lower_a = max(0, total_crop - cap_b)
         upper_a = min(cap_a, total_crop)
         if lower_a > upper_a:
@@ -458,7 +476,9 @@ class Photo:
         if axis == "y":
             scale = target_w_px / float(self.w_px)
             safe_pad_source = safe_pad_px / scale
-            first_cap = min((y1 - safe_pad_source) for _x1, y1, _x2, _y2 in self.face_boxes_px)
+            first_cap = min(
+                (y1 - safe_pad_source) for _x1, y1, _x2, _y2 in self.face_boxes_px
+            )
             second_cap = min(
                 (self.h_px - (y2 + safe_pad_source))
                 for _x1, _y1, _x2, y2 in self.face_boxes_px
@@ -466,7 +486,9 @@ class Photo:
         else:
             scale = target_h_px / float(self.h_px)
             safe_pad_source = safe_pad_px / scale
-            first_cap = min((x1 - safe_pad_source) for x1, _y1, _x2, _y2 in self.face_boxes_px)
+            first_cap = min(
+                (x1 - safe_pad_source) for x1, _y1, _x2, _y2 in self.face_boxes_px
+            )
             second_cap = min(
                 (self.w_px - (x2 + safe_pad_source))
                 for _x1, _y1, x2, _y2 in self.face_boxes_px
@@ -477,18 +499,30 @@ class Photo:
     def _best_forced_crop_edge(self, crop_axis: Optional[str]) -> tuple[str, float]:
         if crop_axis == "x":
             edges = (
-                ("left", min(((x1 + x2) / 2.0) for x1, _y1, x2, _y2 in self.face_boxes_px)),
+                (
+                    "left",
+                    min(((x1 + x2) / 2.0) for x1, _y1, x2, _y2 in self.face_boxes_px),
+                ),
                 (
                     "right",
-                    min((self.w_px - ((x1 + x2) / 2.0)) for x1, _y1, x2, _y2 in self.face_boxes_px),
+                    min(
+                        (self.w_px - ((x1 + x2) / 2.0))
+                        for x1, _y1, x2, _y2 in self.face_boxes_px
+                    ),
                 ),
             )
         elif crop_axis == "y":
             edges = (
-                ("top", min(((y1 + y2) / 2.0) for _x1, y1, _x2, y2 in self.face_boxes_px)),
+                (
+                    "top",
+                    min(((y1 + y2) / 2.0) for _x1, y1, _x2, y2 in self.face_boxes_px),
+                ),
                 (
                     "bottom",
-                    min((self.h_px - ((y1 + y2) / 2.0)) for _x1, y1, _x2, y2 in self.face_boxes_px),
+                    min(
+                        (self.h_px - ((y1 + y2) / 2.0))
+                        for _x1, y1, _x2, y2 in self.face_boxes_px
+                    ),
                 ),
             )
         else:
