@@ -225,12 +225,7 @@ def detect_faces(
         if rec and st.st_mtime <= cache_mtime and "faces" in rec:
             photo.w_px = int(rec.get("w", 0))
             photo.h_px = int(rec.get("h", 0))
-            photo.face_boxes_px = _normalize_face_boxes(
-                [tuple(map(float, bb)) for bb in rec.get("faces", [])],
-                w_px=photo.w_px,
-                h_px=photo.h_px,
-            )
-            rec["faces"] = [list(bb) for bb in photo.face_boxes_px]
+            photo.face_boxes_px = [tuple(map(float, bb)) for bb in rec.get("faces", [])]
             cached += 1
             continue
         uncached_jobs.append((idx, photo.path))

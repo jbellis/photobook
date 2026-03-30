@@ -217,7 +217,7 @@ def test_normalize_face_boxes_discards_tiny_slivers() -> None:
     assert boxes == [(15.0, 25.0, 90.0, 120.0)]
 
 
-def test_detect_faces_filters_tiny_cached_boxes(tmp_path: Path) -> None:
+def test_detect_faces_uses_cached_boxes_as_is(tmp_path: Path) -> None:
     image_path = tmp_path / "cached.jpg"
     image_path.write_bytes(b"jpeg")
     photo = make_photo(path=str(image_path))
@@ -244,8 +244,14 @@ def test_detect_faces_filters_tiny_cached_boxes(tmp_path: Path) -> None:
         det_thresh=det_thresh,
     )
 
-    assert photo.face_boxes_px == [(15.0, 25.0, 90.0, 120.0)]
-    assert records[key]["faces"] == [[15.0, 25.0, 90.0, 120.0]]
+    assert photo.face_boxes_px == [
+        (0.0, 10.0, 0.023345947265625, 50.0),
+        (15.0, 25.0, 90.0, 120.0),
+    ]
+    assert records[key]["faces"] == [
+        [0.0, 10.0, 0.023345947265625, 50.0],
+        [15.0, 25.0, 90.0, 120.0],
+    ]
 
 
 def test_call_gemini_flash_runs_localization_pass(
