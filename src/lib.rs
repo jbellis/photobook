@@ -315,34 +315,88 @@ fn for_each_candidate_position<F: FnMut(i32, i32)>(
     let Some(bounds) = placement_bounds(photo, cfg) else {
         return;
     };
-    for y in bounds.y0..=bounds.y1 {
-        let row_start = max(0, y) as usize;
-        let row_end = min(cfg.page_h_grid, y + photo.inner_h) as usize;
-        let mut x = bounds.x0;
-        while x <= bounds.x1 {
-            let mask = row_mask(max(0, x), min(cfg.page_w_grid, x + photo.inner_w));
-            debug_assert!(mask != 0, "candidate span must overlap the page");
+    let start_count = (bounds.x1 - bounds.x0 + 1) as usize;
+    assert!(start_count > 0);
+    assert!(start_count <= 64);
+    let all_starts = low_bits(start_count);
+    let mut window = [0_u64; 64];
+    let mut head = 0_usize;
+    let mut len = 0_usize;
+    let initial_row_start = max(0, bounds.y0) as usize;
+    let initial_row_end = min(cfg.page_h_grid, bounds.y0 + photo.inner_h) as usize;
+    for row in initial_row_start..initial_row_end {
+        window[len] = invalid_start_mask_for_row(
+            state.protected_rows[row],
+            bounds.x0,
+            photo.inner_w,
+            start_count,
+            cfg.page_w_grid,
+        );
+        len += 1;
+    }
 
-            let mut jumped = false;
-            for row in row_start..row_end {
-                let overlap = state.protected_rows[row] & mask;
-                if overlap == 0 {
-                    continue;
-                }
-                let rightmost_overlap = 63_i32 - (overlap.leading_zeros() as i32);
-                x = max(
-                    x + 1,
-                    rightmost_overlap + 1,
-                );
-                jumped = true;
-                break;
-            }
-            if !jumped {
-                f(x, y);
-                x += 1;
-            }
+    for y in bounds.y0..=bounds.y1 {
+        let mut blocked = 0_u64;
+        for idx in 0..len {
+            blocked |= window[(head + idx) % window.len()];
+        }
+        let mut valid = all_starts & !blocked;
+        while valid != 0 {
+            let bit = valid.trailing_zeros() as usize;
+            f(bounds.x0 + bit as i32, y);
+            valid &= valid - 1;
+        }
+
+        if y == bounds.y1 {
+            break;
+        }
+        if y >= 0 && len > 0 {
+            head = (head + 1) % window.len();
+            len -= 1;
+        }
+        let incoming_row = y + photo.inner_h;
+        if incoming_row < cfg.page_h_grid {
+            let tail = (head + len) % window.len();
+            window[tail] = invalid_start_mask_for_row(
+                state.protected_rows[incoming_row as usize],
+                bounds.x0,
+                photo.inner_w,
+                start_count,
+                cfg.page_w_grid,
+            );
+            len += 1;
         }
     }
+}
+
+fn low_bits(count: usize) -> u64 {
+    if count == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << count) - 1
+    }
+}
+
+fn invalid_start_mask_for_row(
+    existing: u64,
+    x0: i32,
+    inner_w: i32,
+    start_count: usize,
+    page_w: i32,
+) -> u64 {
+    if existing == 0 {
+        return 0;
+    }
+    let mut blocked = 0_u64;
+    for bit in 0..start_count {
+        let x = x0 + bit as i32;
+        let mask = row_mask(max(0, x), min(page_w, x + inner_w));
+        debug_assert!(mask != 0, "candidate span must overlap the page");
+        if existing & mask != 0 {
+            blocked |= 1_u64 << bit;
+        }
+    }
+    blocked
 }
 
 fn remove_index(remaining: &[usize], branch_idx: usize) -> Vec<usize> {
@@ -884,8 +938,10 @@ mod tests {
         let mut candidates = Vec::new();
         for_each_candidate_position(&base, &placed, &cfg, |x, y| candidates.push((x, y)));
         assert!(!candidates.contains(&(0, 0)));
+        assert!(!candidates.contains(&(0, 1)));
         assert!(!candidates.contains(&(15, 0)));
         assert!(candidates.contains(&(16, 0)));
+        assert!(candidates.contains(&(16, 1)));
     }
 
     #[test]
