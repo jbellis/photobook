@@ -27,7 +27,7 @@ from photobook.collage import (
     pages_from_json,
     pages_to_json,
     _apply_page_limit,
-    _resume_path_from_args,
+    _resume_artifact_dir_from_args,
     load_pages_from_json,
     load_final_pages_from_jsonl,
     load_plan_pages_from_jsonl,
@@ -577,21 +577,26 @@ def test_apply_page_limit():
     assert _apply_page_limit(pages, 1) == [pages[0]]
 
 
-def test_parse_args_resume_default_path_mode():
-    args = parse_args(["/tmp", "--resume"])
-    assert args.resume == ""
+def test_parse_args_resume_mode():
+    args = parse_args(["/tmp", "--resume", "rough"])
+    assert args.resume == "rough"
 
 
-def test_parse_args_resume_explicit_path():
-    args = parse_args(["/tmp", "--resume", "saved.json"])
-    assert args.resume == "saved.json"
+def test_parse_args_resume_out():
+    args = parse_args(["/tmp", "--resume", "final", "--resume-out", "saved"])
+    assert args.resume == "final"
+    assert args.resume_out == "saved"
 
 
-def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_main_with_resume_final_runs_final_reflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
     cfg = Config()
     called: dict[str, Any] = {}
-    plan_path = tmp_path / "resume-plan.jsonl"
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    plan_path = resume_dir / "plan.jsonl"
     write_plan_jsonl(plan_path, cfg, [[photo.id]])
 
     def fake_reflow(
@@ -631,7 +636,9 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
             "--out",
             str(out_dir),
             "--resume",
-            str(plan_path),
+            "final",
+            "--resume-out",
+            str(resume_dir),
             "--no-render",
         ]
     )
@@ -643,12 +650,16 @@ def test_main_with_resume_runs_final_reflow(tmp_path: Path, monkeypatch: pytest.
     assert called["rough_time"] == 12.0
 
 
-def test_main_with_resume_skips_final_reflow_when_final_time_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_main_with_resume_final_skips_final_reflow_when_final_time_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
     resume_pages = [make_lb_page([photo])]
     called: dict[str, bool] = {}
     cfg = Config()
-    final_path = tmp_path / "final.jsonl"
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    final_path = resume_dir / "final.jsonl"
     write_final_jsonl(final_path, cfg, resume_pages)
 
     def fake_reflow(*_args: Any, **_kwargs: Any) -> list[PageLayout]:
@@ -664,7 +675,9 @@ def test_main_with_resume_skips_final_reflow_when_final_time_zero(tmp_path: Path
             "--out",
             str(out_dir),
             "--resume",
-            str(final_path),
+            "final",
+            "--resume-out",
+            str(resume_dir),
             "--final-time",
             "0",
             "--no-render",
@@ -808,7 +821,7 @@ def test_main_writes_jpg_after_final_reflow_for_regular_planning(
     assert render_calls["out_dir"] == out_dir / "quick_jpg"
 
 
-def test_main_with_resume_writes_jpg_after_final_reflow(
+def test_main_with_resume_final_writes_jpg_after_final_reflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     photo = make_test_photo(0, outer_w_grid=20, outer_h_grid=16, face_count=0)
@@ -817,7 +830,9 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
     called: dict[str, Any] = {"reflow_called": False}
     render_calls: dict[str, Any] = {"count": 0}
     cfg = Config()
-    plan_path = tmp_path / "resume-plan.jsonl"
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    plan_path = resume_dir / "plan.jsonl"
     write_plan_jsonl(plan_path, cfg, [[photo.id]])
 
     def fake_reflow(
@@ -862,7 +877,9 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
             "--out",
             str(out_dir),
             "--resume",
-            str(plan_path),
+            "final",
+            "--resume-out",
+            str(resume_dir),
             "--format",
             "jpg",
         ]
@@ -876,18 +893,78 @@ def test_main_with_resume_writes_jpg_after_final_reflow(
     assert render_calls["out_dir"] == out_dir / "quick_jpg"
 
 
-def test_resume_path_resolution_uses_out_dir_when_no_value():
+def test_resume_artifact_dir_resolution_uses_out_dir_when_no_value():
     out_dir = Path("/tmp/book")
-    assert _resume_path_from_args("", out_dir) == out_dir / "plan.jsonl"
-    assert _resume_path_from_args(None, out_dir) is None
-    assert _resume_path_from_args("x.json", out_dir) == Path("x.json")
+    assert _resume_artifact_dir_from_args(None, out_dir) == out_dir
+    assert _resume_artifact_dir_from_args("/tmp/resume", out_dir) == Path(
+        "/tmp/resume"
+    )
 
 
-def test_resume_path_resolution_prefers_final_when_present(tmp_path: Path):
-    out_dir = tmp_path / "book"
-    out_dir.mkdir()
-    (out_dir / "final.jsonl").write_text("", "utf-8")
-    assert _resume_path_from_args("", out_dir) == out_dir / "final.jsonl"
+def test_main_with_resume_rough_restarts_final_even_when_final_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    p0 = make_test_photo(0)
+    p1 = make_test_photo(1)
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    out_dir = tmp_path / "out"
+    plan_path = resume_dir / "plan.jsonl"
+    final_path = resume_dir / "final.jsonl"
+    write_plan_jsonl(plan_path, cfg, [[p0.id], [p1.id]])
+    write_final_jsonl(final_path, cfg, [make_lb_page([p0])], complete=False)
+
+    called: dict[str, Any] = {}
+
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([p0, p1], [], [p0, p1]),
+    )
+    monkeypatch.setattr(
+        collage,
+        "_solve_single_page_pool_fit_only",
+        lambda photos_arg, *_args, **_kwargs: collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg),
+            selected_photo_ids={p.id for p in photos_arg},
+        ),
+    )
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+    ) -> list[PageLayout]:
+        called["pages_arg"] = pages_arg
+        if on_committed_page is not None:
+            for idx, page in enumerate(pages_arg):
+                on_committed_page(page, idx)
+        return pages_arg
+
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            "rough",
+            "--resume-out",
+            str(resume_dir),
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    assert len(called["pages_arg"]) == 2
+    pages, complete, _ = load_final_pages_from_jsonl(out_dir / "final.jsonl", Config())
+    assert complete is True
+    assert len(pages) == 2
 
 
 def test_main_with_partial_final_resume_only_reflows_remaining_pages(
@@ -899,8 +976,11 @@ def test_main_with_partial_final_resume_only_reflows_remaining_pages(
     p2 = make_test_photo(2)
     p3 = make_test_photo(3)
 
-    plan_path = tmp_path / "plan.jsonl"
-    final_path = tmp_path / "final.jsonl"
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    out_dir = tmp_path / "out"
+    plan_path = resume_dir / "plan.jsonl"
+    final_path = resume_dir / "final.jsonl"
     write_plan_jsonl(plan_path, cfg, [[p0.id, p1.id], [p2.id, p3.id]])
     write_final_jsonl(final_path, cfg, [make_lb_page([p0, p1])], complete=False)
 
@@ -943,9 +1023,11 @@ def test_main_with_partial_final_resume_only_reflows_remaining_pages(
         [
             str(tmp_path / "images"),
             "--out",
-            str(tmp_path / "out"),
+            str(out_dir),
             "--resume",
-            str(final_path),
+            "final",
+            "--resume-out",
+            str(resume_dir),
             "--no-render",
         ]
     )
@@ -953,7 +1035,7 @@ def test_main_with_partial_final_resume_only_reflows_remaining_pages(
     assert rc == 0
     assert len(called["pages_arg"]) == 1
     assert [pl.photo_id for pl in called["pages_arg"][0].placements] == [p2.id, p3.id]
-    pages, complete, _ = load_final_pages_from_jsonl(final_path, Config())
+    pages, complete, _ = load_final_pages_from_jsonl(out_dir / "final.jsonl", Config())
     assert complete is True
     assert len(pages) == 2
 
