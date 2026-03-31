@@ -1766,6 +1766,7 @@ def reflow_pages_with_page_time(
     rough_time: float | None = None,
     log_dir: Path | None = None,
     page_index_offset: int = 0,
+    page_numbers: list[int] | None = None,
 ) -> list[PageLayout]:
     """Run an iterative re-solve pass then one final solve."""
     if not pages:
@@ -1780,7 +1781,10 @@ def reflow_pages_with_page_time(
     def _emit(page: PageLayout) -> None:
         refined.append(page)
         if on_committed_page is not None:
-            on_committed_page(page, len(refined) - 1)
+            if page_numbers is not None:
+                on_committed_page(page, page_numbers[len(refined) - 1] - 1)
+            else:
+                on_committed_page(page, len(refined) - 1)
 
     if final_solve_time <= 0 and rough_solve_time <= 0:
         for idx, page in enumerate(pages):
@@ -1800,7 +1804,11 @@ def reflow_pages_with_page_time(
         iter_pages = target_pages
 
     for local_page_num, page in enumerate(iter_pages, start=1):
-        page_num = page_index_offset + local_page_num
+        page_num = (
+            page_numbers[local_page_num - 1]
+            if page_numbers is not None
+            else page_index_offset + local_page_num
+        )
         page_log_lines = [f"page={page_num:04d}"]
         layout_records: list[dict[str, Any]] = []
         if not page.placements:
@@ -3302,6 +3310,19 @@ def append_final_page_jsonl(path: Path, page: PageLayout, page_index: int) -> No
     )
 
 
+def append_final_page_jsonl_for_page_no(
+    path: Path, page: PageLayout, page_no: int
+) -> None:
+    _append_jsonl_record(
+        path,
+        {
+            "type": "page",
+            "page_no": page_no,
+            "placements": [_placement_to_json_obj(pl) for pl in page.placements],
+        },
+    )
+
+
 def append_rough_attempt_jsonl(path: Path, record: dict[str, Any]) -> None:
     _append_jsonl_record(path, record)
 
@@ -3344,6 +3365,26 @@ def _write_final_jsonl_artifact(
         append_final_page_jsonl(path, page, idx)
     if complete:
         _append_jsonl_complete(path, page_count=len(pages))
+
+
+def _write_final_page_records_artifact(
+    path: Path,
+    page_records: list[tuple[int, PageLayout]],
+    *,
+    cfg: Config,
+    stage_page_time: float | None,
+    complete: bool,
+) -> None:
+    _initialize_jsonl_artifact(
+        path,
+        kind="final",
+        cfg=cfg,
+        stage_page_time=stage_page_time,
+    )
+    for page_no, page in page_records:
+        append_final_page_jsonl_for_page_no(path, page, page_no)
+    if complete:
+        _append_jsonl_complete(path, page_count=len(page_records))
 
 
 def _load_jsonl_artifact(path: Path, cfg: Config) -> _JsonlArtifactState:
@@ -3424,22 +3465,42 @@ def load_plan_pages_from_jsonl(
     return pages, state.complete_record is not None, state.header
 
 
-def load_final_pages_from_jsonl(path: Path, cfg: Config) -> tuple[list[PageLayout], bool, dict[str, Any]]:
+def load_final_page_records_from_jsonl(
+    path: Path, cfg: Config
+) -> tuple[list[tuple[int, PageLayout]], bool, dict[str, Any]]:
     state = _load_jsonl_artifact(path, cfg)
     if state.kind != "final":
         raise ValueError(f"Expected final.jsonl artifact, got {state.kind}: {path}")
 
-    pages: list[PageLayout] = []
+    page_records: list[tuple[int, PageLayout]] = []
+    seen_page_nos: set[int] = set()
     for idx, record in enumerate(state.page_records, start=1):
         page_no = int(record.get("page_no", idx))
-        if page_no != idx:
-            raise ValueError(f"Non-contiguous page numbering in {path}: expected {idx}, got {page_no}")
+        if page_no < 1:
+            raise ValueError(f"Invalid final page number in {path}: {page_no}")
+        if page_no in seen_page_nos:
+            raise ValueError(f"Duplicate final page number in {path}: {page_no}")
+        seen_page_nos.add(page_no)
         placements = record.get("placements")
         if not isinstance(placements, list):
             raise ValueError(f"Invalid final page record in {path}: {record}")
-        pages.append(PageLayout(placements=[_placement_from_json(pl) for pl in placements]))
+        page_records.append(
+            (
+                page_no,
+                PageLayout(placements=[_placement_from_json(pl) for pl in placements]),
+            )
+        )
 
-    return pages, state.complete_record is not None, state.header
+    page_records.sort(key=lambda item: item[0])
+
+    return page_records, state.complete_record is not None, state.header
+
+
+def load_final_pages_from_jsonl(path: Path, cfg: Config) -> tuple[list[PageLayout], bool, dict[str, Any]]:
+    page_records, complete, header = load_final_page_records_from_jsonl(path, cfg)
+    pages = [page for _, page in page_records]
+
+    return pages, complete, header
 
 
 def write_heros_json(
@@ -4016,16 +4077,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Read resume artifacts from this out dir instead of --out.",
     )
     p.add_argument(
-        "--resume-page",
-        type=int,
-        default=None,
-        help=(
-            "Reprocess the resumed phase starting with this 1-based page number "
-            "instead of the first missing page."
-        ),
-    )
-
-    p.add_argument(
         "--print-requirements",
         action="store_true",
         help="Print dependency names (no versions) and exit.",
@@ -4044,23 +4095,6 @@ def _apply_page_limit(
         return []
 
     return pages[:max_pages]
-
-
-def _resume_prefix_page_count(
-    resume_page: int | None, existing_page_count: int, phase_name: str
-) -> int:
-    if resume_page is None:
-        return existing_page_count
-    if resume_page < 1:
-        raise ValueError(f"--resume-page must be >= 1 (got {resume_page})")
-
-    max_resume_page = existing_page_count + 1
-    if resume_page > max_resume_page:
-        raise ValueError(
-            f"--resume-page {resume_page} is out of range for --resume {phase_name} "
-            f"(saved pages={existing_page_count}; allowed range 1-{max_resume_page})"
-        )
-    return resume_page - 1
 
 
 def _plan_regular_pages(
@@ -4195,9 +4229,6 @@ def main(argv: list[str]) -> int:
         print(f"Error: --maxpage must be >= 1 (got {args.maxpage})", file=sys.stderr)
         return 1
     resume_mode = args.resume
-    if args.resume_page is not None and resume_mode is None:
-        print("Error: --resume-page requires --resume", file=sys.stderr)
-        return 1
     resume_artifact_dir = _resume_artifact_dir_from_args(args.resume_out, out_dir)
 
     plan_path = out_dir / "plan.jsonl"
@@ -4217,13 +4248,10 @@ def main(argv: list[str]) -> int:
     resume_plan_complete = False
     resume_plan_header: dict[str, Any] | None = None
     resume_plan_path: Path | None = None
-    resume_final_pages: list[PageLayout] = []
+    resume_final_page_records: list[tuple[int, PageLayout]] = []
     resume_final_complete = False
     resume_final_header: dict[str, Any] | None = None
     resume_final_path: Path | None = None
-    resume_plan_prefix_count: int | None = None
-    resume_final_prefix_count: int | None = None
-
     if resume_mode == "rough":
         resume_plan_path = resume_artifact_dir / "plan.jsonl"
         try:
@@ -4238,40 +4266,25 @@ def main(argv: list[str]) -> int:
             f"(pages={len(resume_plan_pages)}, photos={sum(len(pg.placements) for pg in resume_plan_pages)})",
             file=sys.stderr,
         )
-        try:
-            resume_plan_prefix_count = _resume_prefix_page_count(
-                args.resume_page, len(resume_plan_pages), "rough"
-            )
-        except ValueError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            return 1
     elif resume_mode == "final":
         resume_final_candidate = resume_artifact_dir / "final.jsonl"
         if resume_final_candidate.exists():
             try:
-                resume_final_pages, resume_final_complete, resume_final_header = (
-                    load_final_pages_from_jsonl(resume_final_candidate, cfg)
-                )
+                (
+                    resume_final_page_records,
+                    resume_final_complete,
+                    resume_final_header,
+                ) = load_final_page_records_from_jsonl(resume_final_candidate, cfg)
             except ValueError as e:
                 print(f"Error: {e}", file=sys.stderr)
                 return 1
             resume_final_path = resume_final_candidate
             print(
                 f"Resumed final: {resume_final_candidate} "
-                f"(pages={len(resume_final_pages)}, photos={sum(len(pg.placements) for pg in resume_final_pages)})",
+                f"(pages={len(resume_final_page_records)}, photos={sum(len(pg.placements) for _, pg in resume_final_page_records)})",
                 file=sys.stderr,
             )
-            try:
-                resume_final_prefix_count = _resume_prefix_page_count(
-                    args.resume_page, len(resume_final_pages), "final"
-                )
-            except ValueError as e:
-                print(f"Error: {e}", file=sys.stderr)
-                return 1
-            if (
-                not resume_final_complete
-                or resume_final_prefix_count < len(resume_final_pages)
-            ):
+            if not resume_final_complete:
                 resume_plan_path = resume_artifact_dir / "plan.jsonl"
                 try:
                     resume_plan_pages, resume_plan_complete, resume_plan_header = (
@@ -4299,13 +4312,6 @@ def main(argv: list[str]) -> int:
                     print(f"Error: {e}", file=sys.stderr)
                     return 1
         else:
-            try:
-                resume_final_prefix_count = _resume_prefix_page_count(
-                    args.resume_page, 0, "final"
-                )
-            except ValueError as e:
-                print(f"Error: {e}", file=sys.stderr)
-                return 1
             resume_plan_path = resume_artifact_dir / "plan.jsonl"
             try:
                 resume_plan_pages, resume_plan_complete, resume_plan_header = (
@@ -4414,20 +4420,20 @@ def main(argv: list[str]) -> int:
                 cfg=cfg,
             )
 
-    if resume_plan_path is not None and resume_final_pages:
-        if len(resume_final_pages) > len(resume_plan_pages):
+    if resume_plan_path is not None and resume_final_page_records:
+        if any(page_no > len(resume_plan_pages) for page_no, _ in resume_final_page_records):
             print(
                 "Error: final.jsonl has more pages than plan.jsonl",
                 file=sys.stderr,
             )
             return 1
-        for idx, page in enumerate(resume_final_pages):
-            expected_ids = [pl.photo_id for pl in resume_plan_pages[idx].placements]
+        for page_no, page in resume_final_page_records:
+            expected_ids = [pl.photo_id for pl in resume_plan_pages[page_no - 1].placements]
             actual_ids = [pl.photo_id for pl in page.placements]
             if actual_ids != expected_ids:
                 print(
                     (
-                        f"Error: final/page prefix does not match plan at page {idx + 1}: "
+                        f"Error: final/page entry does not match plan at page {page_no}: "
                         f"expected {expected_ids}, got {actual_ids}"
                     ),
                     file=sys.stderr,
@@ -4476,18 +4482,12 @@ def main(argv: list[str]) -> int:
     else:
         if resume_mode == "rough":
             assert resume_plan_path is not None
-            assert resume_plan_prefix_count is not None
-            original_plan_page_count = len(resume_plan_pages)
-            resume_plan_pages = list(resume_plan_pages[:resume_plan_prefix_count])
             selected_ids = {
                 pl.photo_id
                 for page in resume_plan_pages
                 for pl in page.placements
             }
-            needs_rough_replan = (
-                resume_plan_prefix_count < original_plan_page_count
-                or not resume_plan_complete
-            )
+            needs_rough_replan = not resume_plan_complete
             if resume_plan_path != plan_path or needs_rough_replan:
                 _write_plan_jsonl_artifact(
                     plan_path,
@@ -4537,7 +4537,7 @@ def main(argv: list[str]) -> int:
                 )
             regular_pages = list(resume_plan_pages)
         elif resume_final_complete:
-            regular_pages = resume_final_pages
+            regular_pages = [page for _, page in resume_final_page_records]
         else:
             print(
                 "Error: incomplete final.jsonl requires a matching plan.jsonl",
@@ -4550,45 +4550,50 @@ def main(argv: list[str]) -> int:
         return 1
 
     regular_pages = _apply_page_limit(regular_pages, args.maxpage)
-    if resume_final_pages:
-        resume_final_pages = _apply_page_limit(resume_final_pages, args.maxpage)
+    if resume_final_page_records and args.maxpage is not None:
+        resume_final_page_records = [
+            (page_no, page)
+            for page_no, page in resume_final_page_records
+            if page_no <= args.maxpage
+        ]
 
     final_stage_time = final_time
-    if resume_final_pages and final_stage_time <= 0.0:
+    if resume_final_page_records and final_stage_time <= 0.0:
         final_stage_time = float((resume_final_header or {}).get("stage_page_time", 1.0))
 
-    final_prefix_pages = list(resume_final_pages)
-    if resume_mode == "final" and resume_final_prefix_count is not None:
-        final_prefix_pages = list(
-            resume_final_pages[: min(resume_final_prefix_count, len(resume_final_pages))]
-        )
-
-    remaining_pages = regular_pages[len(final_prefix_pages) :]
+    saved_final_page_records = list(resume_final_page_records)
+    saved_final_page_map = {page_no: page for page_no, page in saved_final_page_records}
+    remaining_page_numbers = [
+        page_no
+        for page_no in range(1, len(regular_pages) + 1)
+        if page_no not in saved_final_page_map
+    ]
+    remaining_pages = [regular_pages[page_no - 1] for page_no in remaining_page_numbers]
     if not remaining_pages:
         if (
             resume_final_path is None
             or resume_final_path != final_path
-            or resume_final_pages != final_prefix_pages
+            or resume_final_page_records != saved_final_page_records
             or not resume_final_complete
         ):
-            _write_final_jsonl_artifact(
+            _write_final_page_records_artifact(
                 final_path,
-                final_prefix_pages,
+                saved_final_page_records,
                 cfg=cfg,
                 stage_page_time=final_stage_time,
-                complete=True,
+                complete=len(saved_final_page_records) == len(regular_pages),
             )
-        regular_pages = final_prefix_pages
+        regular_pages = [saved_final_page_map[page_no] for page_no in range(1, len(regular_pages) + 1)]
     else:
         if (
             resume_final_path is None
             or resume_final_path != final_path
-            or resume_final_pages != final_prefix_pages
+            or resume_final_page_records != saved_final_page_records
             or resume_final_complete
         ):
-            _write_final_jsonl_artifact(
+            _write_final_page_records_artifact(
                 final_path,
-                final_prefix_pages,
+                saved_final_page_records,
                 cfg=cfg,
                 stage_page_time=final_stage_time,
                 complete=False,
@@ -4605,19 +4610,24 @@ def main(argv: list[str]) -> int:
                 on_committed_page=lambda page, idx: append_final_page_jsonl(
                     final_target_path,
                     page,
-                    len(final_prefix_pages) + idx,
+                    idx,
                 ),
                 page_time=final_stage_time,
                 rough_time=rough_time,
                 log_dir=out_dir / "log",
-                page_index_offset=len(final_prefix_pages),
+                page_numbers=remaining_page_numbers,
             )
         else:
             new_final_pages = remaining_pages
-            for idx, page in enumerate(new_final_pages, start=len(final_prefix_pages)):
-                append_final_page_jsonl(final_target_path, page, idx)
+            for page_no, page in zip(remaining_page_numbers, new_final_pages):
+                append_final_page_jsonl_for_page_no(final_target_path, page, page_no)
 
-        regular_pages = final_prefix_pages + new_final_pages
+        for page_no, page in zip(remaining_page_numbers, new_final_pages):
+            saved_final_page_map[page_no] = page
+        regular_pages = [
+            saved_final_page_map[page_no]
+            for page_no in range(1, len(regular_pages) + 1)
+        ]
         _append_jsonl_complete(final_target_path, page_count=len(regular_pages))
 
     pages = list(_apply_page_limit(regular_pages, args.maxpage))
