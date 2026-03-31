@@ -574,6 +574,63 @@ def test_reflow_pages_with_page_time_suppresses_progress_bar_when_debug_enabled(
     assert len(created) == 0
 
 
+def test_reflow_pages_with_page_time_writes_detailed_page_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    photo = make_test_photo(1)
+    page = make_lb_page([photo])
+    page_a = make_lb_page([photo])
+    page_b = make_lb_page([photo])
+    page_c = make_lb_page([photo])
+    photo_lookup = {photo.id: photo}
+    solve_results = iter([[page_a], [page_b], [page_c]])
+    coverage_values = iter([0.90, 0.95, 0.95, 0.94, 0.94, 0.96, 0.96, 0.96])
+
+    monkeypatch.setattr(
+        collage,
+        "_solve_single_page_with_budget",
+        lambda *_args, **_kwargs: next(solve_results),
+    )
+    monkeypatch.setattr(
+        collage,
+        "_embiggen_photos_to_reverse",
+        lambda photos, *_args, **_kwargs: ([collage._scaled_page_photo(photos[0], cfg, 1.1)], True),
+    )
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda *_args, **_kwargs: next(coverage_values),
+    )
+
+    result = reflow_pages_with_page_time(
+        [page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+        log_dir=tmp_path / "log",
+    )
+
+    assert result == [page_c]
+    log_text = (tmp_path / "log" / "0001.log").read_text(encoding="utf-8")
+    log_records = [
+        json.loads(line)
+        for line in (tmp_path / "log" / "0001.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+
+    assert "incoming coverage=0.900" in log_text
+    assert "rough_local_solve coverage=0.950" in log_text
+    assert "scale_ratio=" in log_text
+    assert "final_solve coverage=0.960" in log_text
+    assert "output coverage=0.960" in log_text
+    assert [record["stage"] for record in log_records] == [
+        "rough_local_solve",
+        "reflow_iter_solve",
+        "final_solve",
+    ]
+
+
 def test_parse_args_heros_flag_defaults_off():
     args = parse_args(["/tmp"])
     assert args.heros is False
@@ -622,7 +679,10 @@ def test_main_with_resume_final_runs_final_reflow(
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
     ) -> list[PageLayout]:
+        _ = (log_dir, page_index_offset)
         called["reflow_called"] = True
         called["photo_lookup_size"] = len(photo_lookup)
         called["page_time"] = page_time
@@ -792,7 +852,10 @@ def test_main_writes_jpg_after_final_reflow_for_regular_planning(
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
     ) -> list[PageLayout]:
+        _ = (photo_lookup, cfg, on_committed_page, page_time, rough_time, log_dir, page_index_offset)
         called["reflow_called"] = True
         called["reflow_input_pages"] = pages_arg
         called["reflow_page_time"] = page_time
@@ -858,7 +921,10 @@ def test_main_with_resume_final_writes_jpg_after_final_reflow(
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
     ) -> list[PageLayout]:
+        _ = (photo_lookup, cfg, on_committed_page, page_time, rough_time, log_dir, page_index_offset)
         called["reflow_called"] = True
         called["reflow_input_pages"] = pages_arg
         return final_pages
@@ -955,7 +1021,10 @@ def test_main_with_resume_rough_restarts_final_even_when_final_exists(
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
     ) -> list[PageLayout]:
+        _ = (photo_lookup, cfg, page_time, rough_time, log_dir, page_index_offset)
         called["pages_arg"] = pages_arg
         if on_committed_page is not None:
             for idx, page in enumerate(pages_arg):
@@ -1026,7 +1095,10 @@ def test_main_with_partial_final_resume_only_reflows_remaining_pages(
         on_committed_page: Callable[[PageLayout, int], None] | None = None,
         page_time: float | None = None,
         rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
     ) -> list[PageLayout]:
+        _ = (cfg, on_committed_page, log_dir, page_index_offset)
         called["pages_arg"] = pages_arg
         called["photo_lookup_size"] = len(photo_lookup)
         called["page_time"] = page_time
@@ -1142,6 +1214,26 @@ def test_resume_invalid_json_raises(tmp_path: Path):
     p.write_text("{not-json", "utf-8")
     with pytest.raises(ValueError):
         load_pages_from_json(p, cfg)
+
+
+def test_print_rough_time_histogram_uses_success_samples_only(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    collage._print_rough_time_histogram([0.2, 0.4, 0.6])
+
+    err = capsys.readouterr().err
+    assert "rough timing summary: samples=3" in err
+    assert "rough timing histogram (seconds):" in err
+
+
+def test_print_rough_success_count_histogram(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    collage._print_rough_success_count_histogram([1, 2, 2, 4])
+
+    err = capsys.readouterr().err
+    assert "rough success-count summary: samples=4" in err
+    assert "rough success-count histogram (successes/page):" in err
 
 
 def test_config_time_defaults():
@@ -1470,7 +1562,7 @@ class TestCoverageAndReflow:
             embiggen_calls["count"] += 1
             return _photos, False
 
-        coverage_values = iter([0.95, 0.9995])
+        coverage_values = iter([0.95, 0.9995, 0.9995, 0.9996, 0.9996, 0.9996])
 
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)

@@ -1695,6 +1695,8 @@ def reflow_pages_with_page_time(
     on_committed_page: Optional[Callable[[PageLayout, int], None]] = None,
     page_time: float | None = None,
     rough_time: float | None = None,
+    log_dir: Path | None = None,
+    page_index_offset: int = 0,
 ) -> list[PageLayout]:
     """Run an iterative re-solve pass then one final solve."""
     if not pages:
@@ -1730,8 +1732,19 @@ def reflow_pages_with_page_time(
     else:
         iter_pages = target_pages
 
-    for page_num, page in enumerate(iter_pages, start=1):
+    for local_page_num, page in enumerate(iter_pages, start=1):
+        page_num = page_index_offset + local_page_num
+        page_log_lines = [f"page={page_num:04d}"]
+        layout_records: list[dict[str, Any]] = []
         if not page.placements:
+            page_log_lines.append("incoming_layout=empty")
+            if log_dir is not None:
+                _write_reflow_page_logs(
+                    log_dir,
+                    page_num=page_num,
+                    lines=page_log_lines,
+                    layout_records=layout_records,
+                )
             _emit(page)
             continue
 
@@ -1743,10 +1756,21 @@ def reflow_pages_with_page_time(
             page_photos.append(photo)
 
         if len(page_photos) != len(page.placements):
+            page_log_lines.append("incoming_layout=skipped missing_photo_lookup")
+            if log_dir is not None:
+                _write_reflow_page_logs(
+                    log_dir,
+                    page_num=page_num,
+                    lines=page_log_lines,
+                    layout_records=layout_records,
+                )
             _emit(page)
             continue
 
         incoming_cover = calculate_page_coverage(page, cfg)
+        page_log_lines.append(
+            f"incoming coverage={incoming_cover:.3f} photos={len(page.placements)}"
+        )
         import copy
 
         rough_solve_cfg = copy.copy(cfg)
@@ -1762,11 +1786,24 @@ def reflow_pages_with_page_time(
         if first_pass:
             first_layout = first_pass[0]
             first_cover = calculate_page_coverage(first_layout, cfg)
+            layout_records.append(
+                _reflow_layout_record(
+                    first_layout,
+                    cfg,
+                    page_num=page_num,
+                    stage="rough_local_solve",
+                    solver="rough",
+                )
+            )
+            page_log_lines.append(
+                f"rough_local_solve coverage={first_cover:.3f} delta={first_cover - incoming_cover:+.3f}"
+            )
         else:
             # Keep the incoming page as the rough baseline if the first
             # local rough solve fails, then continue iterative + final passes.
             first_layout = page
             first_cover = incoming_cover
+            page_log_lines.append("rough_local_solve failed; using incoming layout")
 
         if cfg.debug_ascii and first_pass:
             uncovered_ratio = clamp(1.0 - first_cover, 0.0, 1.0)
@@ -1834,6 +1871,9 @@ def reflow_pages_with_page_time(
                             f"Page {page_num}: iter {iteration}: stopping ({target_percent}% target reached "
                             f"at {best_cover:.3f})"
                         )
+                    page_log_lines.append(
+                        f"iter={iteration} stop=target_reached coverage={best_cover:.3f}"
+                    )
                     break
 
                 eligible = _eligible_scaleable_photos(best_photos)
@@ -1842,6 +1882,9 @@ def reflow_pages_with_page_time(
                         print(
                             f"Page {page_num}: iter {iteration}: stopping (no DPI-flexible photos)"
                         )
+                    page_log_lines.append(
+                        f"iter={iteration} stop=no_dpi_flexible_photos coverage={best_cover:.3f}"
+                    )
                     break
 
                 if fallback_scale_count is None:
@@ -1854,6 +1897,9 @@ def reflow_pages_with_page_time(
                                 f"Page {page_num}: iter {iteration}: stopping "
                                 "(target subset reduced to 0)"
                             )
+                        page_log_lines.append(
+                            f"iter={iteration} stop=target_subset_zero coverage={best_cover:.3f}"
+                        )
                         break
 
                 if fallback_scale_count is None:
@@ -1869,6 +1915,23 @@ def reflow_pages_with_page_time(
                         f"Page {page_num}: iter {iteration}: scaling {target_size_desc}"
                     )
 
+                targeted_ids = (
+                    {photo.id for photo in best_photos}
+                    if target_ids is None
+                    else set(target_ids)
+                )
+                no_res_to_scale = [
+                    photo.id
+                    for photo in best_photos
+                    if photo.id in targeted_ids
+                    and _max_scale_to_keep_300_dpi(photo, cfg) <= 1.0
+                ]
+                dpi_limited = [
+                    photo.id
+                    for photo in best_photos
+                    if photo.id in targeted_ids
+                    and 1.0 < _max_scale_to_keep_300_dpi(photo, cfg) < reverse_scale
+                ]
                 second_photos, did_scale = _embiggen_photos_to_reverse(
                     best_photos,
                     cfg,
@@ -1878,11 +1941,35 @@ def reflow_pages_with_page_time(
                     reverse_scale=reverse_scale,
                     target_indices=target_ids,
                 )
+                changed_photo_ids = [
+                    after.id
+                    for before, after in zip(best_photos, second_photos)
+                    if (
+                        after.inner_w_px != before.inner_w_px
+                        or after.inner_h_px != before.inner_h_px
+                    )
+                ]
+                page_log_lines.append(
+                    " ".join(
+                        [
+                            f"iter={iteration}",
+                            f"incoming_coverage={best_cover:.3f}",
+                            f"scale_ratio={reverse_scale:.3f}",
+                            f"target={sorted(targeted_ids)}",
+                            f"changed={changed_photo_ids}",
+                            f"no_res_to_scale={no_res_to_scale}",
+                            f"dpi_limited={dpi_limited}",
+                        ]
+                    )
+                )
                 if not did_scale:
                     if cfg.debug_ascii:
                         print(
                             f"Page {page_num}: iter {iteration}: stopping (no effective reverse scale)"
                         )
+                    page_log_lines.append(
+                        f"iter={iteration} stop=no_effective_scale coverage={best_cover:.3f}"
+                    )
                     if fallback_scale_count is not None:
                         fallback_scale_count //= 2
                         if fallback_scale_count <= 0:
@@ -1898,10 +1985,27 @@ def reflow_pages_with_page_time(
                         print(
                             f"Page {page_num}: iter {iteration}: stopping (SAT solve failed)"
                         )
+                    page_log_lines.append(
+                        f"iter={iteration} solve_failed after_scale_ratio={reverse_scale:.3f}"
+                    )
                     break
 
                 second_layout = second_pass[0]
                 second_cover = calculate_page_coverage(second_layout, cfg)
+                layout_records.append(
+                    _reflow_layout_record(
+                        second_layout,
+                        cfg,
+                        page_num=page_num,
+                        stage="reflow_iter_solve",
+                        solver="rough",
+                        iteration=iteration,
+                        scale_ratio=reverse_scale,
+                    )
+                )
+                page_log_lines.append(
+                    f"iter={iteration} solved_coverage={second_cover:.3f} delta={second_cover - best_cover:+.3f}"
+                )
                 if cfg.debug_ascii:
                     second_delta = second_cover - best_cover
                     print(
@@ -1914,6 +2018,9 @@ def reflow_pages_with_page_time(
                         print(
                             f"Page {page_num}: iter {iteration}: stopping (no improvement)"
                         )
+                    page_log_lines.append(
+                        f"iter={iteration} stop=no_improvement coverage={second_cover:.3f}"
+                    )
                     if fallback_scale_count is None:
                         fallback_scale_count = len(eligible) // 2
                     else:
@@ -1931,6 +2038,31 @@ def reflow_pages_with_page_time(
             final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
             if final_pass:
                 best_layout = final_pass[0]
+                final_cover = calculate_page_coverage(best_layout, cfg)
+                layout_records.append(
+                    _reflow_layout_record(
+                        best_layout,
+                        cfg,
+                        page_num=page_num,
+                        stage="final_solve",
+                        solver="final",
+                    )
+                )
+                page_log_lines.append(
+                    f"final_solve coverage={final_cover:.3f} delta={final_cover - best_cover:+.3f}"
+                )
+            else:
+                page_log_lines.append("final_solve failed; using best pre-final layout")
+
+        output_cover = calculate_page_coverage(best_layout, cfg)
+        page_log_lines.append(f"output coverage={output_cover:.3f}")
+        if log_dir is not None:
+            _write_reflow_page_logs(
+                log_dir,
+                page_num=page_num,
+                lines=page_log_lines,
+                layout_records=layout_records,
+            )
 
         _emit(best_layout)
 
@@ -3248,48 +3380,48 @@ def append_rough_stats_jsonl(path: Path, records: list[dict[str, Any]]) -> int:
     return len(records)
 
 
-def _print_rough_time_histogram(durations: list[float]) -> None:
-    if not durations:
+def _print_histogram(values: list[float], *, heading: str, label: str) -> None:
+    if not values:
         return
 
-    count = len(durations)
-    durations_sorted = sorted(durations)
-    min_d = durations_sorted[0]
-    max_d = durations_sorted[-1]
-    mean_d = sum(durations_sorted) / count
+    count = len(values)
+    values_sorted = sorted(values)
+    min_v = values_sorted[0]
+    max_v = values_sorted[-1]
+    mean_v = sum(values_sorted) / count
 
     def _quantile(p: float) -> float:
         idx = int((count - 1) * p)
         if idx < 0:
-            return durations_sorted[0]
+            return values_sorted[0]
         if idx >= count:
-            return durations_sorted[-1]
-        return durations_sorted[idx]
+            return values_sorted[-1]
+        return values_sorted[idx]
 
     p50 = _quantile(0.50)
     p95 = _quantile(0.95)
     print(
         (
-            f"rough timing summary: samples={count} "
-            f"min={min_d:.3f} max={max_d:.3f} mean={mean_d:.3f} "
+            f"{heading} summary: samples={count} "
+            f"min={min_v:.3f} max={max_v:.3f} mean={mean_v:.3f} "
             f"p50={p50:.3f} p95={p95:.3f}"
         ),
         file=sys.stderr,
     )
 
     bins = 10
-    if max_d == min_d:
-        print("rough timing histogram:", file=sys.stderr)
+    if max_v == min_v:
+        print(f"{heading} histogram:", file=sys.stderr)
         print(
-            f"{min_d:.3f}-{max_d:.3f}: {'#' * count} ({count})",
+            f"{min_v:.3f}-{max_v:.3f}: {'#' * count} ({count})",
             file=sys.stderr,
         )
         return
 
-    bucket = (max_d - min_d) / bins
+    bucket = (max_v - min_v) / bins
     hist = [0] * bins
-    for duration in durations:
-        idx = int((duration - min_d) / bucket)
+    for value in values:
+        idx = int((value - min_v) / bucket)
         if idx >= bins:
             idx = bins - 1
         hist[idx] += 1
@@ -3298,15 +3430,76 @@ def _print_rough_time_histogram(durations: list[float]) -> None:
     scale = 40 // max_count if max_count > 40 else 1
     if scale == 0:
         scale = 1
-    print("rough timing histogram (seconds):", file=sys.stderr)
+    print(f"{heading} histogram ({label}):", file=sys.stderr)
     for i, value in enumerate(hist):
-        lo = min_d + (bucket * i)
-        hi = lo + bucket if i + 1 < bins else max_d
+        lo = min_v + (bucket * i)
+        hi = lo + bucket if i + 1 < bins else max_v
         bar = "#" * (value // scale)
         print(
             f" {lo:.3f}-{hi:.3f}: {bar:<40} ({value})",
             file=sys.stderr,
         )
+
+
+def _print_rough_time_histogram(durations: list[float]) -> None:
+    _print_histogram(
+        durations,
+        heading="rough timing",
+        label="seconds",
+    )
+
+
+def _print_rough_success_count_histogram(success_counts: list[int]) -> None:
+    _print_histogram(
+        [float(count) for count in success_counts],
+        heading="rough success-count",
+        label="successes/page",
+    )
+
+
+def _reflow_page_log_base(log_dir: Path, page_num: int) -> Path:
+    return log_dir / f"{page_num:04d}"
+
+
+def _reflow_layout_record(
+    page: PageLayout,
+    cfg: Config,
+    *,
+    page_num: int,
+    stage: str,
+    solver: str,
+    iteration: int | None = None,
+    scale_ratio: float | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "type": "layout",
+        "page_no": page_num,
+        "stage": stage,
+        "solver": solver,
+        "coverage": calculate_page_coverage(page, cfg),
+        "placements": [_placement_to_json_obj(pl) for pl in page.placements],
+    }
+    if iteration is not None:
+        record["iteration"] = iteration
+    if scale_ratio is not None:
+        record["scale_ratio"] = scale_ratio
+    return record
+
+
+def _write_reflow_page_logs(
+    log_dir: Path,
+    *,
+    page_num: int,
+    lines: list[str],
+    layout_records: list[dict[str, Any]],
+) -> None:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_base = _reflow_page_log_base(log_dir, page_num)
+    log_base.with_suffix(".log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with log_base.with_suffix(".jsonl").open("w", encoding="utf-8") as fp:
+        for record in layout_records:
+            fp.write(json.dumps(record, sort_keys=True))
+            fp.write("\n")
 
 
 def _reconstruct_page_from_photo_ids(
@@ -3826,7 +4019,8 @@ def main(argv: list[str]) -> int:
     heroes: list[Photo] = []
     regular_metas_set: list[Photo] = []
     photo_map: dict[int, Photo] = {}
-    rough_durations: list[float] = []
+    rough_success_durations: list[float] = []
+    rough_success_counts_by_page: dict[int, int] = {}
 
     resume_plan_pages: list[PageLayout] = []
     resume_plan_complete = False
@@ -4025,9 +4219,16 @@ def main(argv: list[str]) -> int:
 
     def _on_rough_attempt(record: dict[str, Any]) -> None:
         append_rough_attempt_jsonl(rough_stats_path, record)
+        if record.get("result") != "success":
+            return
         duration = record.get("duration_s")
         if isinstance(duration, (int, float)):
-            rough_durations.append(float(duration))
+            rough_success_durations.append(float(duration))
+        page_no = record.get("page_no")
+        if isinstance(page_no, int):
+            rough_success_counts_by_page[page_no] = (
+                rough_success_counts_by_page.get(page_no, 0) + 1
+            )
 
     if resume_mode is None:
         if rough_time > 0.0:
@@ -4170,6 +4371,8 @@ def main(argv: list[str]) -> int:
                 ),
                 page_time=final_stage_time,
                 rough_time=rough_time,
+                log_dir=out_dir / "log",
+                page_index_offset=len(final_prefix_pages),
             )
         else:
             new_final_pages = remaining_pages
@@ -4212,9 +4415,12 @@ def main(argv: list[str]) -> int:
     if cfg.debug_ascii:
         render_ascii_debug(pages, cfg)
 
-    if rough_time > 0.0 and rough_durations:
+    if rough_time > 0.0 and rough_success_durations:
         print(f"Wrote rough solve stats: {rough_stats_path}", file=sys.stderr)
-        _print_rough_time_histogram(rough_durations)
+        _print_rough_time_histogram(rough_success_durations)
+        _print_rough_success_count_histogram(
+            list(rough_success_counts_by_page.values())
+        )
 
     _render_requested_outputs(pages, cfg, args.format, out_dir)
 
