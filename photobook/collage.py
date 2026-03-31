@@ -2071,6 +2071,7 @@ def _run_reflow_page_pass(
             shrink_target_count = 1
             shrink_iteration = 0
             shrink_found_improvement = False
+            consecutive_worse_shrink_solves = 0
             while shrink_target_count <= shrinkable_count:
                 shrink_iteration += 1
                 if reflow_progress is not None:
@@ -2165,11 +2166,19 @@ def _run_reflow_page_pass(
                             best_attempt = shrink_iteration
                             best_phase_label = "shrink"
                             shrink_found_improvement = True
-                        elif shrink_found_improvement:
-                            page_log_lines.append(
-                                f"shrink={shrink_target_count} stop=worse_after_improvement coverage={best_cover:.3f}"
-                            )
-                            break
+                            consecutive_worse_shrink_solves = 0
+                        elif shrink_cover < best_cover:
+                            consecutive_worse_shrink_solves += 1
+                            if shrink_found_improvement:
+                                page_log_lines.append(
+                                    f"shrink={shrink_target_count} stop=worse_after_improvement coverage={best_cover:.3f}"
+                                )
+                                break
+                            if consecutive_worse_shrink_solves >= 2:
+                                page_log_lines.append(
+                                    f"shrink={shrink_target_count} stop=two_worse_in_a_row coverage={best_cover:.3f}"
+                                )
+                                break
 
                 if shrink_target_count >= shrinkable_count:
                     page_log_lines.append(
