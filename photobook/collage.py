@@ -1757,6 +1757,412 @@ def _solve_single_page_with_budget(photos: list[Photo], cfg: Config) -> list[Pag
         return []
 
 
+@dataclass
+class _ReflowPagePassResult:
+    layout: PageLayout
+    coverage: float
+    photos: list[Photo]
+    attempt: int
+    phase_label: str | None
+    log_lines: list[str]
+    layout_records: list[dict[str, Any]]
+
+
+def _run_reflow_page_pass(
+    page: PageLayout,
+    page_photos: list[Photo],
+    cfg: Config,
+    *,
+    page_num: int,
+    rough_solve_time: float,
+    final_solve_time: float,
+    reflow_progress: Any = None,
+    pass_no: int = 1,
+) -> _ReflowPagePassResult:
+    import copy
+
+    page_log_lines = [
+        f"pass={pass_no} rough_time={rough_solve_time:.3f} final_time={final_solve_time:.3f}"
+    ]
+    layout_records: list[dict[str, Any]] = []
+    incoming_cover = calculate_page_coverage(page, cfg)
+    page_log_lines.append(
+        f"incoming coverage={incoming_cover:.3f} photos={len(page.placements)}"
+    )
+
+    rough_solve_cfg = copy.copy(cfg)
+    rough_solve_cfg.page_time = rough_solve_time
+
+    final_solve_cfg = copy.copy(cfg)
+    final_solve_cfg.page_time = final_solve_time
+
+    live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
+        cfg.page_h_in - 2 * cfg.page_margin_in
+    )
+    first_layout = page
+    first_cover = incoming_cover
+    page_log_lines.append("rough_local_solve skipped; using incoming layout as baseline")
+
+    if cfg.debug_ascii:
+        print(
+            f"Reflow page {page_num}: "
+            f"iter0_incoming_coverage={incoming_cover:.3f}, "
+            "iter1_local_solve=SKIPPED (using incoming layout as rough baseline)"
+        )
+
+    best_cover = first_cover
+    best_layout = first_layout
+    best_photos = page_photos
+    best_attempt = 0
+    best_phase_label: str | None = None
+    grow_found_improvement = False
+    if first_cover < REFLOW_TARGET_COVERAGE:
+        reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
+        fixed_cover_for_reflow = first_cover
+        if cfg.debug_ascii:
+            print(
+                f"Page {page_num}: reflow_iter loop start: "
+                f"fixed reverse_scale={reverse_scale:.3f}, "
+                f"start_coverage={first_cover:.3f}"
+            )
+
+        iteration = 0
+        fallback_scale_count: int | None = None
+
+        def _eligible_scaleable_photos(
+            photos_for_selection: list[Photo],
+        ) -> list[int]:
+            indices = [
+                (i, pl)
+                for i, pl in enumerate(photos_for_selection)
+                if _max_scale_to_keep_300_dpi(pl, cfg) > 1.0
+            ]
+            indices.sort(key=lambda item: item[1].inner_w_px * item[1].inner_h_px)
+            return [i for i, _ in indices]
+
+        def _target_ids_for_iter(
+            photos_for_selection: list[Photo],
+        ) -> set[int]:
+            assert fallback_scale_count is not None
+            eligible = _eligible_scaleable_photos(photos_for_selection)
+            return {
+                photos_for_selection[i].id
+                for i in eligible[:fallback_scale_count]
+            }
+
+        def _fallback_after_unsuccessful_rough_solve(
+            reason: str,
+            extra: str = "",
+        ) -> bool:
+            nonlocal fallback_scale_count
+            suffix = f" {extra}" if extra else ""
+            page_log_lines.append(
+                f"iter={iteration} stop={reason}{suffix} coverage={best_cover:.3f}"
+            )
+            eligible = _eligible_scaleable_photos(best_photos)
+            if fallback_scale_count is None:
+                fallback_scale_count = len(eligible) // 2
+            else:
+                fallback_scale_count //= 2
+            return fallback_scale_count > 0
+
+        while True:
+            iteration += 1
+            best_attempt = iteration
+            if reflow_progress is not None:
+                reflow_progress.set_postfix_str(f"grow {iteration}: {best_cover:.3f}")
+            if best_cover >= REFLOW_TARGET_COVERAGE:
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: iter {iteration}: stopping ({REFLOW_TARGET_COVERAGE * 100:.1f}% target reached "
+                        f"at {best_cover:.3f})"
+                    )
+                page_log_lines.append(
+                    f"iter={iteration} stop=target_reached coverage={best_cover:.3f}"
+                )
+                break
+
+            eligible = _eligible_scaleable_photos(best_photos)
+            if not eligible:
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: iter {iteration}: stopping (no DPI-flexible photos)"
+                    )
+                page_log_lines.append(
+                    f"iter={iteration} stop=no_dpi_flexible_photos coverage={best_cover:.3f}"
+                )
+                break
+
+            if fallback_scale_count is None:
+                target_ids = None
+            else:
+                target_ids = set(_target_ids_for_iter(best_photos))
+                if fallback_scale_count <= 0 or len(target_ids) == 0:
+                    if cfg.debug_ascii:
+                        print(
+                            f"Page {page_num}: iter {iteration}: stopping "
+                            "(target subset reduced to 0)"
+                        )
+                    page_log_lines.append(
+                        f"iter={iteration} stop=target_subset_zero coverage={best_cover:.3f}"
+                    )
+                    break
+
+            if fallback_scale_count is None:
+                target_size_desc = "all photos"
+            else:
+                target_size_desc = f"smallest {fallback_scale_count} scalable photos"
+
+            if cfg.debug_ascii:
+                print(
+                    f"Page {page_num}: iter {iteration}: incoming_coverage={best_cover:.3f}"
+                )
+                print(
+                    f"Page {page_num}: iter {iteration}: scaling {target_size_desc}"
+                )
+
+            targeted_ids = (
+                {photo.id for photo in best_photos}
+                if target_ids is None
+                else set(target_ids)
+            )
+            no_res_to_scale = [
+                photo.id
+                for photo in best_photos
+                if photo.id in targeted_ids
+                and _max_scale_to_keep_300_dpi(photo, cfg) <= 1.0
+            ]
+            dpi_limited = [
+                photo.id
+                for photo in best_photos
+                if photo.id in targeted_ids
+                and 1.0 < _max_scale_to_keep_300_dpi(photo, cfg) < reverse_scale
+            ]
+            second_photos, did_scale = _embiggen_photos_to_reverse(
+                best_photos,
+                cfg,
+                fixed_cover_for_reflow,
+                debug=cfg.debug_ascii,
+                page_no=page_num,
+                reverse_scale=reverse_scale,
+                target_indices=target_ids,
+            )
+            changed_photo_sizes = [
+                f"{before.id}=({before.inner_w_px},{before.inner_h_px})->({after.inner_w_px},{after.inner_h_px})"
+                for before, after in zip(best_photos, second_photos)
+                if (
+                    after.inner_w_px != before.inner_w_px
+                    or after.inner_h_px != before.inner_h_px
+                )
+            ]
+            page_log_lines.append(
+                " ".join(
+                    [
+                        f"iter={iteration}",
+                        f"incoming_coverage={best_cover:.3f}",
+                        f"scale_ratio={reverse_scale:.3f}",
+                        f"target={sorted(targeted_ids)}",
+                        f"changed={changed_photo_sizes}",
+                        f"no_res_to_scale={no_res_to_scale}",
+                        f"dpi_limited={dpi_limited}",
+                    ]
+                )
+            )
+            if not did_scale:
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: iter {iteration}: stopping (no effective reverse scale)"
+                    )
+                page_log_lines.append(
+                    f"iter={iteration} stop=no_effective_scale coverage={best_cover:.3f}"
+                )
+                if fallback_scale_count is not None:
+                    fallback_scale_count //= 2
+                    if fallback_scale_count <= 0:
+                        break
+                    continue
+                break
+
+            second_pass = _solve_single_page_with_budget(second_photos, rough_solve_cfg)
+            if not second_pass:
+                if cfg.debug_ascii:
+                    print(f"Page {page_num}: iter {iteration}: rough solve failed")
+                if not _fallback_after_unsuccessful_rough_solve(
+                    "solve_failed",
+                    f"after_scale_ratio={reverse_scale:.3f}",
+                ):
+                    break
+                continue
+
+            second_layout = second_pass[0]
+            second_cover = calculate_page_coverage(second_layout, cfg)
+            layout_records.append(
+                _reflow_layout_record(
+                    second_layout,
+                    cfg,
+                    page_num=page_num,
+                    stage="reflow_iter_solve",
+                    solver="rough",
+                    iteration=iteration,
+                    scale_ratio=reverse_scale,
+                    pass_no=pass_no,
+                )
+            )
+            page_log_lines.append(
+                f"iter={iteration} solved_coverage={second_cover:.3f} delta={second_cover - best_cover:+.3f}"
+            )
+            if cfg.debug_ascii:
+                second_delta = second_cover - best_cover
+                print(
+                    f"Page {page_num}: iter {iteration}: solve={second_cover:.3f} "
+                    f"(Δ{second_delta:+.3f} / {second_delta * live_area:+.2f} sq in)"
+                )
+
+            if second_cover <= best_cover:
+                if cfg.debug_ascii:
+                    print(f"Page {page_num}: iter {iteration}: no improvement")
+                if not _fallback_after_unsuccessful_rough_solve("no_improvement"):
+                    break
+                continue
+
+            best_cover = second_cover
+            best_layout = second_layout
+            best_photos = second_photos
+            fallback_scale_count = None
+            best_attempt = iteration
+            best_phase_label = "grow"
+            grow_found_improvement = True
+
+        if not grow_found_improvement:
+            shrinkable_count = sum(
+                1
+                for photo in page_photos
+                if max(photo.inner_w_grid, photo.inner_h_grid) > 1
+            )
+            shrink_target_count = 1
+            shrink_iteration = 0
+            shrink_found_improvement = False
+            while shrink_target_count <= shrinkable_count:
+                shrink_iteration += 1
+                if reflow_progress is not None:
+                    reflow_progress.set_postfix_str(
+                        f"shrink {shrink_iteration}: {best_cover:.3f}"
+                    )
+
+                shrink_photos, shrink_target_ids, shrink_changed_sizes, did_shrink = (
+                    _shrink_largest_photos_once(page_photos, cfg, shrink_target_count)
+                )
+                page_log_lines.append(
+                    " ".join(
+                        [
+                            f"shrink={shrink_target_count}",
+                            f"incoming_coverage={first_cover:.3f}",
+                            f"target={shrink_target_ids}",
+                            f"changed={shrink_changed_sizes}",
+                        ]
+                    )
+                )
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: shrink {shrink_target_count}: "
+                        f"target={shrink_target_ids}"
+                    )
+
+                if not did_shrink:
+                    page_log_lines.append(
+                        f"shrink={shrink_target_count} stop=no_effective_shrink coverage={best_cover:.3f}"
+                    )
+                    if shrink_found_improvement:
+                        break
+                else:
+                    shrink_pass = _solve_single_page_with_budget(
+                        shrink_photos, rough_solve_cfg
+                    )
+                    if not shrink_pass:
+                        page_log_lines.append(
+                            f"shrink={shrink_target_count} solve_failed coverage={best_cover:.3f}"
+                        )
+                        if shrink_found_improvement:
+                            break
+                    else:
+                        shrink_layout = shrink_pass[0]
+                        shrink_cover = calculate_page_coverage(shrink_layout, cfg)
+                        layout_records.append(
+                            _reflow_layout_record(
+                                shrink_layout,
+                                cfg,
+                                page_num=page_num,
+                                stage="shrink_iter_solve",
+                                solver="rough",
+                                iteration=shrink_iteration,
+                                target_count=shrink_target_count,
+                                pass_no=pass_no,
+                            )
+                        )
+                        page_log_lines.append(
+                            f"shrink={shrink_target_count} solved_coverage={shrink_cover:.3f} "
+                            f"delta={shrink_cover - first_cover:+.3f}"
+                        )
+                        if cfg.debug_ascii:
+                            print(
+                                f"Page {page_num}: shrink {shrink_target_count}: "
+                                f"solve={shrink_cover:.3f} (Δ{shrink_cover - first_cover:+.3f})"
+                            )
+
+                        if shrink_cover > best_cover:
+                            best_cover = shrink_cover
+                            best_layout = shrink_layout
+                            best_photos = shrink_photos
+                            best_attempt = shrink_iteration
+                            best_phase_label = "shrink"
+                            shrink_found_improvement = True
+                        elif shrink_found_improvement:
+                            page_log_lines.append(
+                                f"shrink={shrink_target_count} stop=worse_after_improvement coverage={best_cover:.3f}"
+                            )
+                            break
+
+                if shrink_target_count >= shrinkable_count:
+                    page_log_lines.append(
+                        f"shrink={shrink_target_count} stop=all_tried coverage={best_cover:.3f}"
+                    )
+                    break
+                shrink_target_count = min(shrinkable_count, shrink_target_count * 2)
+
+    if final_solve_time > 0.0:
+        final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
+        if final_pass:
+            best_layout = final_pass[0]
+            final_cover = calculate_page_coverage(best_layout, cfg)
+            layout_records.append(
+                _reflow_layout_record(
+                    best_layout,
+                    cfg,
+                    page_num=page_num,
+                    stage="final_solve",
+                    solver="final",
+                    pass_no=pass_no,
+                )
+            )
+            page_log_lines.append(
+                f"final_solve coverage={final_cover:.3f} delta={final_cover - best_cover:+.3f}"
+            )
+        else:
+            page_log_lines.append("final_solve failed; using best pre-final layout")
+
+    output_cover = calculate_page_coverage(best_layout, cfg)
+    page_log_lines.append(f"output coverage={output_cover:.3f}")
+    return _ReflowPagePassResult(
+        layout=best_layout,
+        coverage=output_cover,
+        photos=best_photos,
+        attempt=best_attempt,
+        phase_label=best_phase_label,
+        log_lines=page_log_lines,
+        layout_records=layout_records,
+    )
+
+
 def reflow_pages_with_page_time(
     pages: list[PageLayout],
     photo_lookup: dict[int, Photo],
@@ -1842,385 +2248,63 @@ def reflow_pages_with_page_time(
             _emit(page)
             continue
 
-        incoming_cover = calculate_page_coverage(page, cfg)
-        page_log_lines.append(
-            f"incoming coverage={incoming_cover:.3f} photos={len(page.placements)}"
+        first_pass = _run_reflow_page_pass(
+            page,
+            page_photos,
+            cfg,
+            page_num=page_num,
+            rough_solve_time=rough_solve_time,
+            final_solve_time=final_solve_time,
+            reflow_progress=reflow_progress,
+            pass_no=1,
         )
-        import copy
+        page_log_lines.extend(first_pass.log_lines)
+        layout_records.extend(first_pass.layout_records)
+        best_result = first_pass
 
-        rough_solve_cfg = copy.copy(cfg)
-        rough_solve_cfg.page_time = rough_solve_time
-
-        final_solve_cfg = copy.copy(cfg)
-        final_solve_cfg.page_time = final_solve_time
-
-        live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
-            cfg.page_h_in - 2 * cfg.page_margin_in
-        )
-        first_layout = page
-        first_cover = incoming_cover
-        page_log_lines.append("rough_local_solve skipped; using incoming layout as baseline")
-
-        if cfg.debug_ascii:
-            print(
-                f"Reflow page {page_num}: "
-                f"iter0_incoming_coverage={incoming_cover:.3f}, "
-                "iter1_local_solve=SKIPPED (using incoming layout as rough baseline)"
+        if first_pass.coverage < REFLOW_TARGET_COVERAGE:
+            retry_rough_time = rough_solve_time * 2.0
+            retry_final_time = final_solve_time * 2.0
+            page_log_lines.append(
+                " ".join(
+                    [
+                        "retry_after_final_solve",
+                        f"coverage={first_pass.coverage:.3f}",
+                        f"rough_time={retry_rough_time:.3f}",
+                        f"final_time={retry_final_time:.3f}",
+                    ]
+                )
             )
-
-        best_cover = first_cover
-        best_layout = first_layout
-        best_photos = page_photos
-        best_attempt = 0
-        best_phase_label: str | None = None
-        grow_found_improvement = False
-        if first_cover < REFLOW_TARGET_COVERAGE:
-            reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
-            fixed_cover_for_reflow = first_cover
-            if cfg.debug_ascii:
-                print(
-                    f"Page {page_num}: reflow_iter loop start: "
-                    f"fixed reverse_scale={reverse_scale:.3f}, "
-                    f"start_coverage={first_cover:.3f}"
-                )
-
-            iteration = 0
-            fallback_scale_count: int | None = None
-
-            def _eligible_scaleable_photos(
-                photos_for_selection: list[Photo],
-            ) -> list[int]:
-                indices = [
-                    (i, pl)
-                    for i, pl in enumerate(photos_for_selection)
-                    if _max_scale_to_keep_300_dpi(pl, cfg) > 1.0
-                ]
-                indices.sort(key=lambda item: item[1].inner_w_px * item[1].inner_h_px)
-                return [i for i, _ in indices]
-
-            def _target_ids_for_iter(
-                photos_for_selection: list[Photo],
-            ) -> set[int]:
-                if fallback_scale_count is None:
-                    return {pl.id for pl in photos_for_selection}
-                eligible = _eligible_scaleable_photos(photos_for_selection)
-                return {
-                    photos_for_selection[i].id
-                    for i in eligible[:fallback_scale_count]
-                }
-
-            def _fallback_after_unsuccessful_rough_solve(
-                reason: str,
-                extra: str = "",
-            ) -> bool:
-                nonlocal fallback_scale_count
-                suffix = f" {extra}" if extra else ""
+            retry_pass = _run_reflow_page_pass(
+                page,
+                page_photos,
+                cfg,
+                page_num=page_num,
+                rough_solve_time=retry_rough_time,
+                final_solve_time=retry_final_time,
+                reflow_progress=reflow_progress,
+                pass_no=2,
+            )
+            page_log_lines.extend(retry_pass.log_lines)
+            layout_records.extend(retry_pass.layout_records)
+            if retry_pass.coverage > first_pass.coverage:
+                best_result = retry_pass
                 page_log_lines.append(
-                    f"iter={iteration} stop={reason}{suffix} coverage={best_cover:.3f}"
-                )
-                if fallback_scale_count is None:
-                    fallback_scale_count = len(eligible) // 2
-                else:
-                    fallback_scale_count //= 2
-                return fallback_scale_count > 0
-
-            while True:
-                iteration += 1
-                best_attempt = iteration
-                if reflow_progress is not None:
-                    reflow_progress.set_postfix_str(f"grow {iteration}: {best_cover:.3f}")
-                if best_cover >= REFLOW_TARGET_COVERAGE:
-                    if cfg.debug_ascii:
-                        print(
-                            f"Page {page_num}: iter {iteration}: stopping ({REFLOW_TARGET_COVERAGE * 100:.1f}% target reached "
-                            f"at {best_cover:.3f})"
-                        )
-                    page_log_lines.append(
-                        f"iter={iteration} stop=target_reached coverage={best_cover:.3f}"
-                    )
-                    break
-
-                eligible = _eligible_scaleable_photos(best_photos)
-                if not eligible:
-                    if cfg.debug_ascii:
-                        print(
-                            f"Page {page_num}: iter {iteration}: stopping (no DPI-flexible photos)"
-                        )
-                    page_log_lines.append(
-                        f"iter={iteration} stop=no_dpi_flexible_photos coverage={best_cover:.3f}"
-                    )
-                    break
-
-                if fallback_scale_count is None:
-                    target_ids = None
-                else:
-                    target_ids = set(_target_ids_for_iter(best_photos))
-                    if fallback_scale_count <= 0 or len(target_ids) == 0:
-                        if cfg.debug_ascii:
-                            print(
-                                f"Page {page_num}: iter {iteration}: stopping "
-                                "(target subset reduced to 0)"
-                            )
-                        page_log_lines.append(
-                            f"iter={iteration} stop=target_subset_zero coverage={best_cover:.3f}"
-                        )
-                        break
-
-                if fallback_scale_count is None:
-                    target_size_desc = "all photos"
-                else:
-                    target_size_desc = f"smallest {fallback_scale_count} scalable photos"
-
-                if cfg.debug_ascii:
-                    print(
-                        f"Page {page_num}: iter {iteration}: incoming_coverage={best_cover:.3f}"
-                    )
-                    print(
-                        f"Page {page_num}: iter {iteration}: scaling {target_size_desc}"
-                    )
-
-                targeted_ids = (
-                    {photo.id for photo in best_photos}
-                    if target_ids is None
-                    else set(target_ids)
-                )
-                no_res_to_scale = [
-                    photo.id
-                    for photo in best_photos
-                    if photo.id in targeted_ids
-                    and _max_scale_to_keep_300_dpi(photo, cfg) <= 1.0
-                ]
-                dpi_limited = [
-                    photo.id
-                    for photo in best_photos
-                    if photo.id in targeted_ids
-                    and 1.0 < _max_scale_to_keep_300_dpi(photo, cfg) < reverse_scale
-                ]
-                second_photos, did_scale = _embiggen_photos_to_reverse(
-                    best_photos,
-                    cfg,
-                    fixed_cover_for_reflow,
-                    debug=cfg.debug_ascii,
-                    page_no=page_num,
-                    reverse_scale=reverse_scale,
-                    target_indices=target_ids,
-                )
-                changed_photo_sizes = [
-                    f"{before.id}=({before.inner_w_px},{before.inner_h_px})->({after.inner_w_px},{after.inner_h_px})"
-                    for before, after in zip(best_photos, second_photos)
-                    if (
-                        after.inner_w_px != before.inner_w_px
-                        or after.inner_h_px != before.inner_h_px
-                    )
-                ]
-                page_log_lines.append(
-                    " ".join(
-                        [
-                            f"iter={iteration}",
-                            f"incoming_coverage={best_cover:.3f}",
-                            f"scale_ratio={reverse_scale:.3f}",
-                            f"target={sorted(targeted_ids)}",
-                            f"changed={changed_photo_sizes}",
-                            f"no_res_to_scale={no_res_to_scale}",
-                            f"dpi_limited={dpi_limited}",
-                        ]
-                    )
-                )
-                if not did_scale:
-                    if cfg.debug_ascii:
-                        print(
-                            f"Page {page_num}: iter {iteration}: stopping (no effective reverse scale)"
-                        )
-                    page_log_lines.append(
-                        f"iter={iteration} stop=no_effective_scale coverage={best_cover:.3f}"
-                    )
-                    if fallback_scale_count is not None:
-                        fallback_scale_count //= 2
-                        if fallback_scale_count <= 0:
-                            break
-                        continue
-                    break
-
-                second_pass = _solve_single_page_with_budget(
-                    second_photos, rough_solve_cfg
-                )
-                if not second_pass:
-                    if cfg.debug_ascii:
-                        print(
-                            f"Page {page_num}: iter {iteration}: rough solve failed"
-                        )
-                    if not _fallback_after_unsuccessful_rough_solve(
-                        "solve_failed",
-                        f"after_scale_ratio={reverse_scale:.3f}",
-                    ):
-                        break
-                    continue
-
-                second_layout = second_pass[0]
-                second_cover = calculate_page_coverage(second_layout, cfg)
-                layout_records.append(
-                    _reflow_layout_record(
-                        second_layout,
-                        cfg,
-                        page_num=page_num,
-                        stage="reflow_iter_solve",
-                        solver="rough",
-                        iteration=iteration,
-                        scale_ratio=reverse_scale,
-                    )
-                )
-                page_log_lines.append(
-                    f"iter={iteration} solved_coverage={second_cover:.3f} delta={second_cover - best_cover:+.3f}"
-                )
-                if cfg.debug_ascii:
-                    second_delta = second_cover - best_cover
-                    print(
-                        f"Page {page_num}: iter {iteration}: solve={second_cover:.3f} "
-                        f"(Δ{second_delta:+.3f} / {second_delta * live_area:+.2f} sq in)"
-                    )
-
-                if second_cover <= best_cover:
-                    if cfg.debug_ascii:
-                        print(
-                            f"Page {page_num}: iter {iteration}: no improvement"
-                        )
-                    if not _fallback_after_unsuccessful_rough_solve("no_improvement"):
-                        break
-                    continue
-
-                best_cover = second_cover
-                best_layout = second_layout
-                best_photos = second_photos
-                fallback_scale_count = None
-                best_attempt = iteration
-                best_phase_label = "grow"
-                grow_found_improvement = True
-
-            if not grow_found_improvement:
-                shrinkable_count = sum(
-                    1
-                    for photo in page_photos
-                    if max(photo.inner_w_grid, photo.inner_h_grid) > 1
-                )
-                shrink_target_count = 1
-                shrink_iteration = 0
-                shrink_found_improvement = False
-                while shrink_target_count <= shrinkable_count:
-                    shrink_iteration += 1
-                    if reflow_progress is not None:
-                        reflow_progress.set_postfix_str(
-                            f"shrink {shrink_iteration}: {best_cover:.3f}"
-                        )
-
-                    shrink_photos, shrink_target_ids, shrink_changed_sizes, did_shrink = (
-                        _shrink_largest_photos_once(
-                            page_photos, cfg, shrink_target_count
-                        )
-                    )
-                    page_log_lines.append(
-                        " ".join(
-                            [
-                                f"shrink={shrink_target_count}",
-                                f"incoming_coverage={first_cover:.3f}",
-                                f"target={shrink_target_ids}",
-                                f"changed={shrink_changed_sizes}",
-                            ]
-                        )
-                    )
-                    if cfg.debug_ascii:
-                        print(
-                            f"Page {page_num}: shrink {shrink_target_count}: "
-                            f"target={shrink_target_ids}"
-                        )
-
-                    if not did_shrink:
-                        page_log_lines.append(
-                            f"shrink={shrink_target_count} stop=no_effective_shrink coverage={best_cover:.3f}"
-                        )
-                        if shrink_found_improvement:
-                            break
-                    else:
-                        shrink_pass = _solve_single_page_with_budget(
-                            shrink_photos, rough_solve_cfg
-                        )
-                        if not shrink_pass:
-                            page_log_lines.append(
-                                f"shrink={shrink_target_count} solve_failed coverage={best_cover:.3f}"
-                            )
-                            if shrink_found_improvement:
-                                break
-                        else:
-                            shrink_layout = shrink_pass[0]
-                            shrink_cover = calculate_page_coverage(shrink_layout, cfg)
-                            layout_records.append(
-                                _reflow_layout_record(
-                                    shrink_layout,
-                                    cfg,
-                                    page_num=page_num,
-                                    stage="shrink_iter_solve",
-                                    solver="rough",
-                                    iteration=shrink_iteration,
-                                    target_count=shrink_target_count,
-                                )
-                            )
-                            page_log_lines.append(
-                                f"shrink={shrink_target_count} solved_coverage={shrink_cover:.3f} "
-                                f"delta={shrink_cover - first_cover:+.3f}"
-                            )
-                            if cfg.debug_ascii:
-                                print(
-                                    f"Page {page_num}: shrink {shrink_target_count}: "
-                                    f"solve={shrink_cover:.3f} (Δ{shrink_cover - first_cover:+.3f})"
-                                )
-
-                            if shrink_cover > best_cover:
-                                best_cover = shrink_cover
-                                best_layout = shrink_layout
-                                best_photos = shrink_photos
-                                best_attempt = shrink_iteration
-                                best_phase_label = "shrink"
-                                shrink_found_improvement = True
-                            elif shrink_found_improvement:
-                                page_log_lines.append(
-                                    f"shrink={shrink_target_count} stop=worse_after_improvement coverage={best_cover:.3f}"
-                                )
-                                break
-
-                    if shrink_target_count >= shrinkable_count:
-                        page_log_lines.append(
-                            f"shrink={shrink_target_count} stop=all_tried coverage={best_cover:.3f}"
-                        )
-                        break
-                    shrink_target_count = min(
-                        shrinkable_count, shrink_target_count * 2
-                    )
-
-        if final_solve_time > 0.0:
-            final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
-            if final_pass:
-                best_layout = final_pass[0]
-                final_cover = calculate_page_coverage(best_layout, cfg)
-                layout_records.append(
-                    _reflow_layout_record(
-                        best_layout,
-                        cfg,
-                        page_num=page_num,
-                        stage="final_solve",
-                        solver="final",
-                    )
-                )
-                page_log_lines.append(
-                    f"final_solve coverage={final_cover:.3f} delta={final_cover - best_cover:+.3f}"
+                    f"retry_selected=pass2 coverage={retry_pass.coverage:.3f}"
                 )
             else:
-                page_log_lines.append("final_solve failed; using best pre-final layout")
+                page_log_lines.append(
+                    f"retry_selected=pass1 coverage={first_pass.coverage:.3f}"
+                )
 
-        output_cover = calculate_page_coverage(best_layout, cfg)
-        if reflow_progress is not None and best_attempt > 0 and best_phase_label is not None:
+        if (
+            reflow_progress is not None
+            and best_result.attempt > 0
+            and best_result.phase_label is not None
+        ):
             reflow_progress.set_postfix_str(
-                f"{best_phase_label} {best_attempt}: {output_cover:.3f}"
+                f"{best_result.phase_label} {best_result.attempt}: {best_result.coverage:.3f}"
             )
-        page_log_lines.append(f"output coverage={output_cover:.3f}")
         if log_dir is not None:
             _write_reflow_page_logs(
                 log_dir,
@@ -2229,7 +2313,7 @@ def reflow_pages_with_page_time(
                 layout_records=layout_records,
             )
 
-        _emit(best_layout)
+        _emit(best_result.layout)
 
     if reflow_progress is not None:
         reflow_progress.close()
@@ -3686,6 +3770,7 @@ def _reflow_layout_record(
     page_num: int,
     stage: str,
     solver: str,
+    pass_no: int | None = None,
     iteration: int | None = None,
     scale_ratio: float | None = None,
     target_count: int | None = None,
@@ -3698,6 +3783,8 @@ def _reflow_layout_record(
         "coverage": calculate_page_coverage(page, cfg),
         "placements": [_placement_to_json_obj(pl) for pl in page.placements],
     }
+    if pass_no is not None:
+        record["pass_no"] = pass_no
     if iteration is not None:
         record["iteration"] = iteration
     if scale_ratio is not None:
@@ -4067,7 +4154,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=(
             "Resume from prior progress in --resume-out or --out. "
             "'rough' resumes/uses plan.jsonl and always restarts final.jsonl. "
-            "'final' resumes final.jsonl from the last completed page."
+            "'final' resumes final.jsonl by recomputing only missing cached pages."
         ),
     )
     p.add_argument(
@@ -4569,6 +4656,26 @@ def main(argv: list[str]) -> int:
         if page_no not in saved_final_page_map
     ]
     remaining_pages = [regular_pages[page_no - 1] for page_no in remaining_page_numbers]
+    if resume_mode == "final" and saved_final_page_records:
+        if remaining_page_numbers:
+            print(
+                (
+                    "Resume final cache: "
+                    f"using {len(saved_final_page_records)} cached pages, "
+                    f"recomputing {len(remaining_page_numbers)} missing pages "
+                    f"starting at page {remaining_page_numbers[0]}"
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                (
+                    "Resume final cache: "
+                    f"using all {len(saved_final_page_records)} cached pages; "
+                    "nothing to recompute"
+                ),
+                file=sys.stderr,
+            )
     if not remaining_pages:
         if (
             resume_final_path is None

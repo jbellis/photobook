@@ -165,3 +165,34 @@ def test_purge_main_reports_removed_pages_and_supports_page_flag(
         in out
     )
     assert f"Rewrote {final_path}: kept 2 pages" in out
+
+
+def test_purge_main_supports_page_all(tmp_path: Path, capsys):
+    cfg = Config()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    final_path = out_dir / "final.jsonl"
+    pages = [
+        _page_with_inner_rect(1, GridRect(2, 2, 52, 40)),
+        _page_with_inner_rect(2, GridRect(2, 2, 52, 40)),
+    ]
+    _write_final_jsonl_artifact(
+        final_path,
+        pages,
+        cfg=cfg,
+        stage_page_time=2.0,
+        complete=True,
+    )
+
+    rc = purge.main(["--out", str(out_dir), "--page", "all"])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Removed page 1:" in out
+    assert "Removed page 2:" in out
+    assert f"Rewrote {final_path}: kept 0 pages" in out
+    rewritten_records, complete, _ = purge.load_final_page_records_from_jsonl(
+        final_path, Config()
+    )
+    assert rewritten_records == []
+    assert complete is False

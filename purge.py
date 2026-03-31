@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Literal
 
 from photobook.collage import (
     REFLOW_TARGET_COVERAGE,
@@ -32,13 +33,19 @@ def filter_qualifying_final_pages(
 
 
 def purge_undercovered_final_pages(
-    out_dir: Path, page_no: int | None = None
+    out_dir: Path, page_no: int | Literal["all"] | None = None
 ) -> tuple[list[tuple[int, float]], int]:
     final_path = out_dir / "final.jsonl"
     cfg = Config()
     page_records, _, header = load_final_page_records_from_jsonl(final_path, cfg)
     if page_no is None:
         kept_pages, dropped_pages = filter_qualifying_final_pages(page_records, cfg)
+    elif page_no == "all":
+        kept_pages = []
+        dropped_pages = [
+            (saved_page_no, calculate_page_coverage(page, cfg))
+            for saved_page_no, page in page_records
+        ]
     else:
         kept_pages = []
         dropped_pages = []
@@ -76,16 +83,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--page",
-        type=int,
+        type=str,
         default=None,
-        help="Delete a specific saved final page entry by page number.",
+        help="Delete a specific saved final page entry by page number, or 'all'.",
     )
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out).expanduser()
+    page_arg: int | Literal["all"] | None
+    if args.page is None:
+        page_arg = None
+    elif args.page == "all":
+        page_arg = "all"
+    else:
+        try:
+            page_arg = int(args.page)
+        except ValueError:
+            print(f"Error: --page must be an integer or 'all' (got {args.page!r})", file=sys.stderr)
+            return 1
     try:
         dropped_pages, kept_count = purge_undercovered_final_pages(
-            out_dir, page_no=args.page
+            out_dir, page_no=page_arg
         )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)

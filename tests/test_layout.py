@@ -607,7 +607,7 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
         if candidate is page or candidate is page_b
         else 0.96
         if candidate is page_c
-        else 0.97,
+        else 1.0,
     )
 
     result = reflow_pages_with_page_time(
@@ -631,8 +631,8 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
     assert "shrink=1" in log_text
     assert "target=[1]" in log_text
     assert "shrink=1 solved_coverage=0.960" in log_text
-    assert "final_solve coverage=0.970" in log_text
-    assert "output coverage=0.970" in log_text
+    assert "final_solve coverage=1.000" in log_text
+    assert "output coverage=1.000" in log_text
     assert [record["stage"] for record in log_records] == [
         "reflow_iter_solve",
         "shrink_iter_solve",
@@ -710,7 +710,7 @@ def test_reflow_shrink_fallback_doubles_from_incoming_sizes_and_updates_tqdm(
         if candidate is shrink_page
         else 0.54
         if candidate is shrink_worse_page
-        else 0.57,
+        else 1.0,
     )
 
     result_pages = reflow_pages_with_page_time(
@@ -726,6 +726,67 @@ def test_reflow_shrink_fallback_doubles_from_incoming_sizes_and_updates_tqdm(
     assert any(text.startswith("grow 1:") for text in postfixes)
     assert any(text.startswith("shrink 1:") for text in postfixes)
     assert any(text.startswith("shrink 2:") for text in postfixes)
+
+
+def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    photo = make_test_photo(1, outer_w_grid=24, outer_h_grid=16)
+    incoming_page = make_lb_page([photo])
+    shrink_first = make_lb_page([photo])
+    final_first = make_lb_page([photo])
+    shrink_second = make_lb_page([photo])
+    final_second = make_lb_page([photo])
+    photo_lookup = {photo.id: photo}
+    solve_times: list[float] = []
+    solve_results = iter([[shrink_first], [final_first], [shrink_second], [final_second]])
+
+    monkeypatch.setattr(
+        collage,
+        "_embiggen_photos_to_reverse",
+        lambda photos_arg, *_args, **_kwargs: (photos_arg, False),
+    )
+    monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 1.0)
+
+    def fake_solve(_photos: list[Photo], cfg_arg: Config) -> list[PageLayout]:
+        solve_times.append(cfg_arg.page_time)
+        return next(solve_results)
+
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.50
+        if candidate is incoming_page
+        else 0.60
+        if candidate is shrink_first
+        else 0.70
+        if candidate is final_first
+        else 0.80
+        if candidate is shrink_second
+        else 1.0,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        rough_time=0.2,
+        page_time=0.3,
+        log_dir=tmp_path / "log",
+    )
+
+    assert result_pages == [final_second]
+    assert solve_times == [0.2, 0.3, 0.4, 0.6]
+    log_text = (tmp_path / "log" / "0001.log").read_text(encoding="utf-8")
+    log_records = [
+        json.loads(line)
+        for line in (tmp_path / "log" / "0001.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "retry_after_final_solve coverage=0.700 rough_time=0.400 final_time=0.600" in log_text
+    assert "retry_selected=pass2 coverage=1.000" in log_text
+    assert [record["pass_no"] for record in log_records] == [1, 1, 2, 2]
 
 
 def test_parse_args_heros_flag_defaults_off():
@@ -1340,6 +1401,56 @@ def test_main_with_sparse_final_resume_reflows_missing_pages_only(
         [p1.id],
         [p2.id],
     ]
+
+
+def test_main_with_sparse_final_resume_logs_cached_vs_missing_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    cfg = Config()
+    p0 = make_test_photo(0)
+    p1 = make_test_photo(1)
+    p2 = make_test_photo(2)
+    plan_pages = [make_lb_page([p0]), make_lb_page([p1]), make_lb_page([p2])]
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    out_dir = tmp_path / "out"
+    write_plan_jsonl(resume_dir / "plan.jsonl", cfg, plan_pages)
+    collage._write_final_page_records_artifact(
+        resume_dir / "final.jsonl",
+        [(1, plan_pages[0]), (3, plan_pages[2])],
+        cfg=cfg,
+        stage_page_time=1.0,
+        complete=False,
+    )
+
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([p0, p1, p2], [], [p0, p1, p2]),
+    )
+    monkeypatch.setattr(
+        collage,
+        "reflow_pages_with_page_time",
+        lambda pages_arg, *_args, **_kwargs: pages_arg,
+    )
+
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            "final",
+            "--resume-out",
+            str(resume_dir),
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "using 2 cached pages" in err
+    assert "recomputing 1 missing pages starting at page 2" in err
 
 
 def test_find_optimal_insertion_minimizes_adjacent_sort_distance():
