@@ -135,7 +135,7 @@ def test_purge_undercovered_final_pages_deletes_specific_page(tmp_path: Path):
     assert complete is False
 
 
-def test_purge_main_reports_removed_pages_and_supports_page_flag(
+def test_purge_main_dry_run_is_default_and_supports_page_flag(
     tmp_path: Path, capsys
 ):
     cfg = Config()
@@ -155,16 +155,50 @@ def test_purge_main_reports_removed_pages_and_supports_page_flag(
         complete=True,
     )
 
+    original_text = final_path.read_text(encoding="utf-8")
+
     rc = purge.main(["--out", str(out_dir), "--page", "2"])
 
     assert rc == 0
     out = capsys.readouterr().out
-    assert "Removed page 2:" in out
+    assert "Would remove page 2:" in out
     assert (
         f"coverage={calculate_page_coverage(pages[1], cfg):.3f}"
         in out
     )
+    assert f"Dry run only: would keep 2 pages in {final_path}" in out
+    assert final_path.read_text(encoding="utf-8") == original_text
+
+
+def test_purge_main_no_dry_run_mutates_file(tmp_path: Path, capsys):
+    cfg = Config()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    final_path = out_dir / "final.jsonl"
+    pages = [
+        _page_with_inner_rect(1, GridRect(2, 2, 52, 40)),
+        _page_with_inner_rect(2, GridRect(2, 2, 40, 30)),
+        _page_with_inner_rect(3, GridRect(2, 2, 52, 40)),
+    ]
+    _write_final_jsonl_artifact(
+        final_path,
+        pages,
+        cfg=cfg,
+        stage_page_time=2.0,
+        complete=True,
+    )
+
+    rc = purge.main(["--out", str(out_dir), "--no-dry-run", "--page", "2"])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Removed page 2:" in out
     assert f"Rewrote {final_path}: kept 2 pages" in out
+    rewritten_records, complete, _ = purge.load_final_page_records_from_jsonl(
+        final_path, Config()
+    )
+    assert rewritten_records == [(1, pages[0]), (3, pages[2])]
+    assert complete is False
 
 
 def test_purge_main_supports_page_all(tmp_path: Path, capsys):
@@ -184,7 +218,7 @@ def test_purge_main_supports_page_all(tmp_path: Path, capsys):
         complete=True,
     )
 
-    rc = purge.main(["--out", str(out_dir), "--page", "all"])
+    rc = purge.main(["--out", str(out_dir), "--no-dry-run", "--page", "all"])
 
     assert rc == 0
     out = capsys.readouterr().out
