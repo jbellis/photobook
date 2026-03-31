@@ -413,11 +413,13 @@ def _curation_cache_metadata(
 def _score_snapshot_metadata(
     *,
     face_cache_path: Path,
+    score_path: Path,
     det_size: int,
     det_thresh: float,
 ) -> dict[str, Any]:
     return {
         "face_cache": _cache_dependency_signature(face_cache_path),
+        "score_cache": _cache_dependency_signature(score_path),
         "det_size": det_size,
         "det_thresh": det_thresh,
     }
@@ -430,7 +432,6 @@ def _load_score_snapshot(path: Path) -> dict[str, Any]:
 
 
 def _try_load_score_snapshot(
-    photos: list[Photo],
     *,
     cache_base: Path,
     det_size: int,
@@ -439,6 +440,7 @@ def _try_load_score_snapshot(
     cached = _load_score_snapshot(score_snapshot_path(cache_base))
     expected = _score_snapshot_metadata(
         face_cache_path=face_cache_path(cache_base),
+        score_path=score_cache_path(cache_base),
         det_size=det_size,
         det_thresh=det_thresh,
     )
@@ -446,16 +448,9 @@ def _try_load_score_snapshot(
         return None
 
     records = cached.get("records", {})
-    out: dict[str, dict[str, Any]] = {}
-    for photo in photos:
-        key = _face_cache_key(photo.path, det_size, det_thresh)
-        record = records.get(key)
-        if record is None:
-            return None
-        if record.get("signature") != _score_signature(photo, det_size, det_thresh):
-            return None
-        out[key] = record
-    return out
+    if not isinstance(records, dict):
+        return None
+    return records
 
 
 def _save_score_snapshot(
@@ -472,8 +467,6 @@ def _save_score_snapshot(
         record = score_cache.get(key)
         if record is None:
             raise ValueError(f"Missing score cache record for {photo.path}")
-        if record.get("signature") != _score_signature(photo, det_size, det_thresh):
-            raise ValueError(f"Stale score cache record for {photo.path}")
         records[key] = record
 
     _save_json_cache(
@@ -482,6 +475,7 @@ def _save_score_snapshot(
             "version": 1,
             "metadata": _score_snapshot_metadata(
                 face_cache_path=face_cache_path(cache_base),
+                score_path=score_cache_path(cache_base),
                 det_size=det_size,
                 det_thresh=det_thresh,
             ),
@@ -931,24 +925,17 @@ def ensure_flash_scores(
     det_thresh: float,
     threads: int,
 ) -> dict[str, dict[str, Any]]:
-    score_path = score_cache_path(cache_base)
     scored_cache = _try_load_score_snapshot(
-        photos,
         cache_base=cache_base,
         det_size=det_size,
         det_thresh=det_thresh,
     )
-    if scored_cache is None:
-        scored_cache = _load_score_cache(score_path)
+    if scored_cache is not None:
+        return scored_cache
 
-    to_score: list[Photo] = []
-    for photo in photos:
-        key = _face_cache_key(photo.path, det_size, det_thresh)
-        cached = scored_cache.get(key)
-        signature = _score_signature(photo, det_size, det_thresh)
-        if cached and cached.get("signature") == signature:
-            continue
-        to_score.append(photo)
+    score_path = score_cache_path(cache_base)
+    scored_cache = {}
+    to_score = list(photos)
 
     if to_score:
         api_key = resolve_gemini_api_key()
@@ -984,8 +971,7 @@ def ensure_flash_scores(
     for photo in photos:
         key = _face_cache_key(photo.path, det_size, det_thresh)
         cached = scored_cache.get(key)
-        signature = _score_signature(photo, det_size, det_thresh)
-        if not cached or cached.get("signature") != signature:
+        if not cached:
             missing_paths.append(photo.path)
     if missing_paths:
         sample = ", ".join(missing_paths[:5])

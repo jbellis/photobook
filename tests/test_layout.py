@@ -513,10 +513,14 @@ def test_reflow_pages_with_page_time_emits_progress_bar_when_debug_disabled(
             self.total = int(kwargs.get("total", 0))
             self.closed = False
             self.n = 0
+            self.postfix_str = ""
             created.append(self)
 
         def __iter__(self):
             return iter(self.iterable)
+
+        def set_postfix_str(self, value: str) -> None:
+            self.postfix_str = value
 
         def close(self) -> None:
             self.closed = True

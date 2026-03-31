@@ -373,10 +373,13 @@ def test_ensure_flash_scores_uses_snapshot_cache(
     assert loaded == {key: record}
 
 
-def test_ensure_flash_scores_backfills_snapshot_from_jsonl(tmp_path: Path) -> None:
+def test_ensure_flash_scores_invalid_snapshot_rescores_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cache_base = tmp_path / "cache"
     cache_base.mkdir()
-    faces.face_cache_path(cache_base).write_text("{}", encoding="utf-8")
+    face_cache_path = faces.face_cache_path(cache_base)
+    face_cache_path.write_text("{}", encoding="utf-8")
 
     photo = make_photo(
         path=str(tmp_path / "apply.jpg"),
@@ -398,10 +401,37 @@ def test_ensure_flash_scores_backfills_snapshot_from_jsonl(tmp_path: Path) -> No
         "bbox_path": "/tmp/bbox.jpg",
         "used_raw_fd": False,
     }
-    faces.score_cache_path(cache_base).write_text(
-        json.dumps(record, sort_keys=True) + "\n",
+    stale_snapshot = {
+        "version": 1,
+        "metadata": faces._score_snapshot_metadata(
+            face_cache_path=face_cache_path,
+            score_path=faces.score_cache_path(cache_base),
+            det_size=1024,
+            det_thresh=0.2,
+        ),
+        "records": {key: record},
+    }
+    faces.score_snapshot_path(cache_base).write_text(
+        json.dumps(stale_snapshot, sort_keys=True),
         encoding="utf-8",
     )
+    time.sleep(0.01)
+    face_cache_path.write_text('{"changed": true}', encoding="utf-8")
+
+    monkeypatch.setattr(faces, "resolve_gemini_api_key", lambda: "test-key")
+    monkeypatch.setattr(faces, "_write_bbox_overlay", lambda *_args, **_kwargs: None)
+
+    rescored: list[str] = []
+
+    def fake_score_photo(*args, **_kwargs):
+        photo_arg = args[0]
+        rescored.append(photo_arg.path)
+        rescored_record = dict(record)
+        rescored_record["bbox_bytes_b64"] = ""
+        rescored_record["bbox_path"] = str(tmp_path / "bbox.jpg")
+        return rescored_record
+
+    monkeypatch.setattr(faces, "_score_photo", fake_score_photo)
 
     loaded = faces.ensure_flash_scores(
         [photo],
@@ -414,9 +444,12 @@ def test_ensure_flash_scores_backfills_snapshot_from_jsonl(tmp_path: Path) -> No
     snapshot = json.loads(
         faces.score_snapshot_path(cache_base).read_text(encoding="utf-8")
     )
+    expected_record = dict(record)
+    expected_record["bbox_path"] = str(tmp_path / "bbox.jpg")
 
-    assert loaded == {key: record}
-    assert snapshot["records"] == {key: record}
+    assert rescored == [photo.path]
+    assert loaded == {key: expected_record}
+    assert snapshot["records"] == {key: expected_record}
 
 
 def test_save_cache_skips_rewriting_unchanged_json(tmp_path: Path) -> None:
