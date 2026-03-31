@@ -139,7 +139,7 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_s
     result_pages = reflow_pages_with_page_time([mock_page], photo_lookup, cfg)
 
     assert solver_calls["solve"] == 2
-    assert solver_calls["embiggen"] == 1
+    assert solver_calls["embiggen"] == 2
     assert result_pages == [mock_page]
     expected = _coverage_ratio_for_page(mock_page, cfg)
     assert captured_cover["ratio"] == pytest.approx(expected)
@@ -190,8 +190,8 @@ def test_reflow_runs_two_rounds_for_incomplete_coverage(
     result_pages = reflow_pages_with_page_time([first], photo_lookup, cfg)
 
     assert counts["solve"] == 3
-    assert counts["embiggen"] == 1
-    assert len(coverages) == 1
+    assert counts["embiggen"] == 2
+    assert len(coverages) == 2
     expected_base_cover = calculate_page_coverage(first, cfg)
     for observed in coverages:
         assert observed == pytest.approx(expected_base_cover)
@@ -243,8 +243,8 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_c
 
     result_pages = reflow_pages_with_page_time([mock_page], photo_lookup, cfg)
 
-    assert solver_calls["solve"] == 5
-    assert solver_calls["embiggen"] == 1
+    assert solver_calls["solve"] == 2
+    assert solver_calls["embiggen"] == 2
     assert result_pages == [mock_page]
     expected = _coverage_ratio_for_page(mock_page, cfg)
     assert captured_cover["ratio"] == pytest.approx(expected)
@@ -295,4 +295,3 @@ def test_reflow_debug_reports_two_round_coverage(
     assert f"Page 1: iter 1: solve={calculate_page_coverage(first, cfg):.3f}" in out
     assert "Page 1: iter 1: no improvement" in out
     assert "Page 1: shrink 1: target=[20]" in out
-    assert f"Page 1: shrink 1: solve={calculate_page_coverage(second, cfg):.3f}" in out

@@ -172,6 +172,24 @@ def natural_sort_key(s: str) -> list[Any]:
     ]
 
 
+def _format_page_number_spans(page_numbers: Iterable[int]) -> str:
+    nums = sorted(set(page_numbers))
+    if not nums:
+        return "none"
+
+    spans: list[str] = []
+    start = nums[0]
+    end = nums[0]
+    for page_no in nums[1:]:
+        if page_no == end + 1:
+            end = page_no
+            continue
+        spans.append(f"{start}-{end}" if start != end else str(start))
+        start = end = page_no
+    spans.append(f"{start}-{end}" if start != end else str(start))
+    return ",".join(spans)
+
+
 def _sort_photos(photos: list[Photo]) -> list[Photo]:
     """Consistent sort key: chronological with filename tiebreak."""
     return sorted(
@@ -1762,8 +1780,11 @@ class _ReflowPagePassResult:
     layout: PageLayout
     coverage: float
     photos: list[Photo]
+    pass_no: int
     attempt: int
     phase_label: str | None
+    entered_shrink_loop: bool
+    final_solve_attempted: bool
     log_lines: list[str]
     layout_records: list[dict[str, Any]]
 
@@ -1815,6 +1836,8 @@ def _run_reflow_page_pass(
     best_photos = page_photos
     best_attempt = 0
     best_phase_label: str | None = None
+    entered_shrink_loop = False
+    final_solve_attempted = False
     grow_found_improvement = False
     if first_cover < REFLOW_TARGET_COVERAGE:
         reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
@@ -2034,10 +2057,16 @@ def _run_reflow_page_pass(
             grow_found_improvement = True
 
         if not grow_found_improvement:
+            entered_shrink_loop = True
             shrinkable_count = sum(
                 1
                 for photo in page_photos
                 if max(photo.inner_w_grid, photo.inner_h_grid) > 1
+            )
+            max_shrink_target_count = max(1, math.ceil(shrinkable_count / 2))
+            live_area_grid = (
+                (cfg.page_w_grid - 2 * cfg.page_margin_grid)
+                * (cfg.page_h_grid - 2 * cfg.page_margin_grid)
             )
             shrink_target_count = 1
             shrink_iteration = 0
@@ -2075,6 +2104,26 @@ def _run_reflow_page_pass(
                     if shrink_found_improvement:
                         break
                 else:
+                    max_possible_cover = min(
+                        1.0,
+                        sum(
+                            photo.inner_w_grid * photo.inner_h_grid
+                            for photo in shrink_photos
+                        )
+                        / live_area_grid,
+                    )
+                    if max_possible_cover <= best_cover:
+                        page_log_lines.append(
+                            " ".join(
+                                [
+                                    f"shrink={shrink_target_count}",
+                                    "stop=no_overlap_upper_bound",
+                                    f"upper_bound={max_possible_cover:.3f}",
+                                    f"coverage={best_cover:.3f}",
+                                ]
+                            )
+                        )
+                        break
                     shrink_pass = _solve_single_page_with_budget(
                         shrink_photos, rough_solve_cfg
                     )
@@ -2127,9 +2176,24 @@ def _run_reflow_page_pass(
                         f"shrink={shrink_target_count} stop=all_tried coverage={best_cover:.3f}"
                     )
                     break
-                shrink_target_count = min(shrinkable_count, shrink_target_count * 2)
+                next_shrink_target_count = min(
+                    shrinkable_count, shrink_target_count * 2
+                )
+                if next_shrink_target_count > max_shrink_target_count:
+                    page_log_lines.append(
+                        f"shrink={shrink_target_count} stop=half_tried coverage={best_cover:.3f}"
+                    )
+                    break
+                shrink_target_count = next_shrink_target_count
 
-    if final_solve_time > 0.0:
+    if best_cover >= REFLOW_TARGET_COVERAGE:
+        page_log_lines.append(
+            f"final_solve skipped; rough_coverage_already_met_target={best_cover:.3f}"
+        )
+    elif final_solve_time > 0.0:
+        final_solve_attempted = True
+        if reflow_progress is not None:
+            reflow_progress.set_postfix_str(f"final: {best_cover:.3f}")
         final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
         if final_pass:
             best_layout = final_pass[0]
@@ -2156,8 +2220,11 @@ def _run_reflow_page_pass(
         layout=best_layout,
         coverage=output_cover,
         photos=best_photos,
+        pass_no=pass_no,
         attempt=best_attempt,
         phase_label=best_phase_label,
+        entered_shrink_loop=entered_shrink_loop,
+        final_solve_attempted=final_solve_attempted,
         log_lines=page_log_lines,
         layout_records=layout_records,
     )
@@ -2183,6 +2250,24 @@ def reflow_pages_with_page_time(
 
     target_pages = pages
     refined: list[PageLayout] = []
+    shrink_loop_pages = 0
+    double_plan_time_pages = 0
+    final_solve_needed_pages = 0
+    shrink_best_iterations: list[int] = []
+    source_counts = {
+        "Incoming": 0,
+        "Grow": 0,
+        "Shrink": 0,
+        "Grow 2x": 0,
+        "Shrink 2x": 0,
+    }
+
+    def _source_label(result: _ReflowPagePassResult) -> str:
+        if result.phase_label == "grow":
+            return "Grow" if result.pass_no == 1 else "Grow 2x"
+        if result.phase_label == "shrink":
+            return "Shrink" if result.pass_no == 1 else "Shrink 2x"
+        return "Incoming"
 
     def _emit(page: PageLayout) -> None:
         refined.append(page)
@@ -2202,6 +2287,7 @@ def reflow_pages_with_page_time(
     if show_reflow_progress:
         reflow_progress = _tqdm(
             target_pages,
+            total=len(target_pages),
             desc="Final reflow",
             unit="page",
         )
@@ -2261,8 +2347,12 @@ def reflow_pages_with_page_time(
         page_log_lines.extend(first_pass.log_lines)
         layout_records.extend(first_pass.layout_records)
         best_result = first_pass
+        if first_pass.entered_shrink_loop:
+            shrink_loop_pages += 1
+        final_solve_attempted_for_page = first_pass.final_solve_attempted
 
         if first_pass.coverage < REFLOW_TARGET_COVERAGE:
+            double_plan_time_pages += 1
             retry_rough_time = rough_solve_time * 2.0
             retry_final_time = final_solve_time * 2.0
             page_log_lines.append(
@@ -2287,6 +2377,9 @@ def reflow_pages_with_page_time(
             )
             page_log_lines.extend(retry_pass.log_lines)
             layout_records.extend(retry_pass.layout_records)
+            final_solve_attempted_for_page = (
+                final_solve_attempted_for_page or retry_pass.final_solve_attempted
+            )
             if retry_pass.coverage > first_pass.coverage:
                 best_result = retry_pass
                 page_log_lines.append(
@@ -2296,6 +2389,8 @@ def reflow_pages_with_page_time(
                 page_log_lines.append(
                     f"retry_selected=pass1 coverage={first_pass.coverage:.3f}"
                 )
+        if final_solve_attempted_for_page:
+            final_solve_needed_pages += 1
 
         if (
             reflow_progress is not None
@@ -2313,10 +2408,42 @@ def reflow_pages_with_page_time(
                 layout_records=layout_records,
             )
 
+        source_counts[_source_label(best_result)] += 1
+        if best_result.phase_label == "shrink":
+            shrink_best_iterations.append(best_result.attempt)
         _emit(best_result.layout)
 
     if reflow_progress is not None:
         reflow_progress.close()
+
+    print(
+        (
+            "final reflow stats: "
+            f"shrink_loop_pages={shrink_loop_pages} "
+            f"double_plan_time_pages={double_plan_time_pages}"
+        ),
+        file=sys.stderr,
+    )
+    print("final reflow source chart:", file=sys.stderr)
+    max_count = max(source_counts.values()) if source_counts else 0
+    bar_width = 24
+    for label in ["Incoming", "Grow", "Shrink", "Grow 2x", "Shrink 2x"]:
+        count = source_counts[label]
+        bar_len = 0 if max_count == 0 else math.ceil((count / max_count) * bar_width)
+        print(
+            f"{label:<9} {'#' * bar_len} ({count})",
+            file=sys.stderr,
+        )
+    if shrink_best_iterations:
+        print(
+            "final reflow shrink-best iterations: "
+            + ",".join(str(iteration) for iteration in shrink_best_iterations),
+            file=sys.stderr,
+        )
+    print(
+        f"final reflow final-solve-needed: {final_solve_needed_pages}",
+        file=sys.stderr,
+    )
 
     return refined
 
@@ -4657,13 +4784,15 @@ def main(argv: list[str]) -> int:
     ]
     remaining_pages = [regular_pages[page_no - 1] for page_no in remaining_page_numbers]
     if resume_mode == "final" and saved_final_page_records:
+        cached_page_nos = [page_no for page_no, _ in saved_final_page_records]
         if remaining_page_numbers:
             print(
                 (
                     "Resume final cache: "
                     f"using {len(saved_final_page_records)} cached pages, "
+                    f"cached=[{_format_page_number_spans(cached_page_nos)}], "
                     f"recomputing {len(remaining_page_numbers)} missing pages "
-                    f"starting at page {remaining_page_numbers[0]}"
+                    f"missing=[{_format_page_number_spans(remaining_page_numbers)}]"
                 ),
                 file=sys.stderr,
             )
@@ -4672,6 +4801,7 @@ def main(argv: list[str]) -> int:
                 (
                     "Resume final cache: "
                     f"using all {len(saved_final_page_records)} cached pages; "
+                    f"cached=[{_format_page_number_spans(cached_page_nos)}]; "
                     "nothing to recompute"
                 ),
                 file=sys.stderr,

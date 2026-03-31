@@ -542,6 +542,7 @@ def test_reflow_pages_with_page_time_emits_progress_bar_when_debug_disabled(
     assert len(result) == 1
     assert len(created) == 1
     assert created[0].desc == "Final reflow"
+    assert created[0].total == 1
     assert created[0].closed is True
 
 
@@ -603,9 +604,9 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
     monkeypatch.setattr(
         collage,
         "calculate_page_coverage",
-        lambda candidate, _cfg: 0.90
+        lambda candidate, _cfg: 0.05
         if candidate is page or candidate is page_b
-        else 0.96
+        else 0.06
         if candidate is page_c
         else 1.0,
     )
@@ -626,11 +627,11 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
         for line in (tmp_path / "log" / "0001.jsonl").read_text(encoding="utf-8").splitlines()
     ]
 
-    assert "incoming coverage=0.900" in log_text
+    assert "incoming coverage=0.050" in log_text
     assert "scale_ratio=" in log_text
     assert "shrink=1" in log_text
     assert "target=[1]" in log_text
-    assert "shrink=1 solved_coverage=0.960" in log_text
+    assert "shrink=1 solved_coverage=0.060" in log_text
     assert "final_solve coverage=1.000" in log_text
     assert "output coverage=1.000" in log_text
     assert [record["stage"] for record in log_records] == [
@@ -704,11 +705,11 @@ def test_reflow_shrink_fallback_doubles_from_incoming_sizes_and_updates_tqdm(
     monkeypatch.setattr(
         collage,
         "calculate_page_coverage",
-        lambda candidate, _cfg: 0.50
+        lambda candidate, _cfg: 0.20
         if candidate is incoming_page or candidate is grow_page
-        else 0.56
+        else 0.26
         if candidate is shrink_page
-        else 0.54
+        else 0.24
         if candidate is shrink_worse_page
         else 1.0,
     )
@@ -726,10 +727,190 @@ def test_reflow_shrink_fallback_doubles_from_incoming_sizes_and_updates_tqdm(
     assert any(text.startswith("grow 1:") for text in postfixes)
     assert any(text.startswith("shrink 1:") for text in postfixes)
     assert any(text.startswith("shrink 2:") for text in postfixes)
+    assert any(text.startswith("final:") for text in postfixes)
+
+
+def test_reflow_shrink_stops_before_doubling_past_half_the_photos(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    photos = [make_test_photo(i, outer_w_grid=20, outer_h_grid=16) for i in range(6)]
+    incoming_page = make_lb_page(photos)
+    grow_page = make_lb_page(photos)
+    shrink_page = make_lb_page(photos)
+    shrink_better_page = make_lb_page(photos)
+    final_page = make_lb_page(photos)
+    photo_lookup = {photo.id: photo for photo in photos}
+    postfixes: list[str] = []
+    solve_count = {"count": 0}
+
+    class FakeTqdm:
+        def __init__(self, iterable, **kwargs):
+            self.items = list(iterable)
+
+        def __iter__(self):
+            return iter(self.items)
+
+        def set_postfix_str(self, text: str) -> None:
+            postfixes.append(text)
+
+        def close(self) -> None:
+            pass
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        solve_count["count"] += 1
+        if solve_count["count"] == 1:
+            return [grow_page]
+        if solve_count["count"] == 2:
+            return [shrink_page]
+        if solve_count["count"] == 3:
+            return [shrink_better_page]
+        return [final_page]
+
+    monkeypatch.setattr(collage, "_tqdm", FakeTqdm)
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(
+        collage,
+        "_embiggen_photos_to_reverse",
+        lambda photos_arg, *_args, **_kwargs: (photos_arg, True),
+    )
+    monkeypatch.setattr(
+        collage,
+        "_max_scale_to_keep_300_dpi",
+        lambda photo_arg, _cfg: 2.0 if photo_arg.id == 0 else 1.0,
+    )
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.50
+        if candidate is incoming_page or candidate is grow_page
+        else 0.56
+        if candidate is shrink_page
+        else 0.58
+        if candidate is shrink_better_page
+        else 1.0,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+    )
+
+    assert result_pages == [final_page]
+    assert solve_count["count"] == 4
+    assert any(text.startswith("shrink 1:") for text in postfixes)
+    assert any(text.startswith("shrink 2:") for text in postfixes)
+    assert not any(text.startswith("shrink 3:") for text in postfixes)
+
+
+def test_reflow_shrink_stops_when_no_overlap_upper_bound_cannot_beat_best(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    photo = make_test_photo(1, outer_w_grid=20, outer_h_grid=16)
+    incoming_page = make_lb_page([photo])
+    grow_page = make_lb_page([photo])
+    final_page = make_lb_page([photo])
+    photo_lookup = {photo.id: photo}
+    solve_count = {"count": 0}
+    shrunk_photo = make_test_photo(50, outer_w_grid=20, outer_h_grid=16)
+    shrunk_photo.inner_w_grid = 1
+    shrunk_photo.inner_h_grid = 1
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        solve_count["count"] += 1
+        if solve_count["count"] == 1:
+            return [grow_page]
+        return [final_page]
+
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(
+        collage,
+        "_embiggen_photos_to_reverse",
+        lambda photos_arg, *_args, **_kwargs: (photos_arg, True),
+    )
+    monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 2.0)
+    monkeypatch.setattr(
+        collage,
+        "_shrink_largest_photos_once",
+        lambda *_args, **_kwargs: ([shrunk_photo], [photo.id], ["tiny"], True),
+    )
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.90
+        if candidate is incoming_page or candidate is grow_page
+        else 1.0,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+        log_dir=tmp_path / "log",
+    )
+
+    assert result_pages == [final_page]
+    assert solve_count["count"] == 2
+    log_text = (tmp_path / "log" / "0001.log").read_text(encoding="utf-8")
+    assert "stop=no_overlap_upper_bound" in log_text
+
+
+def test_reflow_skips_final_when_rough_already_hits_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    cfg = Config()
+    photo = make_test_photo(1, outer_w_grid=20, outer_h_grid=16)
+    incoming_page = make_lb_page([photo])
+    grow_page = make_lb_page([photo])
+    photo_lookup = {photo.id: photo}
+    solve_count = {"count": 0}
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        solve_count["count"] += 1
+        return [grow_page]
+
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(
+        collage,
+        "_embiggen_photos_to_reverse",
+        lambda photos_arg, *_args, **_kwargs: (photos_arg, True),
+    )
+    monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 2.0)
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.95 if candidate is incoming_page else 1.0,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+        log_dir=tmp_path / "log",
+    )
+
+    assert result_pages == [grow_page]
+    assert solve_count["count"] == 1
+    log_text = (tmp_path / "log" / "0001.log").read_text(encoding="utf-8")
+    err = capsys.readouterr().err
+    assert "final_solve skipped; rough_coverage_already_met_target=1.000" in log_text
+    assert "final reflow final-solve-needed: 0" in err
 
 
 def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ):
     cfg = Config()
     photo = make_test_photo(1, outer_w_grid=24, outer_h_grid=16)
@@ -740,14 +921,18 @@ def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
     final_second = make_lb_page([photo])
     photo_lookup = {photo.id: photo}
     solve_times: list[float] = []
+    embiggen_coverages: list[float] = []
     solve_results = iter([[shrink_first], [final_first], [shrink_second], [final_second]])
 
     monkeypatch.setattr(
         collage,
         "_embiggen_photos_to_reverse",
-        lambda photos_arg, *_args, **_kwargs: (photos_arg, False),
+        lambda photos_arg, _cfg, covered_ratio, **_kwargs: (
+            embiggen_coverages.append(covered_ratio) or photos_arg,
+            False,
+        ),
     )
-    monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 1.0)
+    monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 2.0)
 
     def fake_solve(_photos: list[Photo], cfg_arg: Config) -> list[PageLayout]:
         solve_times.append(cfg_arg.page_time)
@@ -757,13 +942,13 @@ def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
     monkeypatch.setattr(
         collage,
         "calculate_page_coverage",
-        lambda candidate, _cfg: 0.50
+        lambda candidate, _cfg: 0.05
         if candidate is incoming_page
-        else 0.60
+        else 0.06
         if candidate is shrink_first
-        else 0.70
+        else 0.07
         if candidate is final_first
-        else 0.80
+        else 0.08
         if candidate is shrink_second
         else 1.0,
     )
@@ -779,14 +964,24 @@ def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
 
     assert result_pages == [final_second]
     assert solve_times == [0.2, 0.3, 0.4, 0.6]
+    assert embiggen_coverages == [0.05, 0.05]
     log_text = (tmp_path / "log" / "0001.log").read_text(encoding="utf-8")
     log_records = [
         json.loads(line)
         for line in (tmp_path / "log" / "0001.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert "retry_after_final_solve coverage=0.700 rough_time=0.400 final_time=0.600" in log_text
+    err = capsys.readouterr().err
+    assert "retry_after_final_solve coverage=0.070 rough_time=0.400 final_time=0.600" in log_text
     assert "retry_selected=pass2 coverage=1.000" in log_text
     assert [record["pass_no"] for record in log_records] == [1, 1, 2, 2]
+    assert (
+        "final reflow stats: shrink_loop_pages=1 double_plan_time_pages=1" in err
+    )
+    assert "final reflow source chart:" in err
+    assert "Shrink 2x" in err
+    assert "(1)" in err
+    assert "final reflow shrink-best iterations: 1" in err
+    assert "final reflow final-solve-needed: 1" in err
 
 
 def test_parse_args_heros_flag_defaults_off():
@@ -806,6 +1001,12 @@ def test_apply_page_limit():
     assert _apply_page_limit(pages, 2) == pages[:2]
     assert _apply_page_limit(pages, 5) == pages
     assert _apply_page_limit(pages, 1) == [pages[0]]
+
+
+def test_format_page_number_spans():
+    assert collage._format_page_number_spans([]) == "none"
+    assert collage._format_page_number_spans([7]) == "7"
+    assert collage._format_page_number_spans([1, 2, 3, 7, 8, 10]) == "1-3,7-8,10"
 
 
 def test_parse_args_resume_mode():
@@ -1450,7 +1651,8 @@ def test_main_with_sparse_final_resume_logs_cached_vs_missing_pages(
     assert rc == 0
     err = capsys.readouterr().err
     assert "using 2 cached pages" in err
-    assert "recomputing 1 missing pages starting at page 2" in err
+    assert "cached=[1,3]" in err
+    assert "missing=[2]" in err
 
 
 def test_find_optimal_insertion_minimizes_adjacent_sort_distance():
@@ -1911,7 +2113,7 @@ class TestCoverageAndReflow:
         finally:
             monkeypatch.undo()
 
-        assert solve_calls["count"] == 1
+        assert solve_calls["count"] == 0
         assert embiggen_calls["count"] == 0
         assert len(result_pages) == 1
 
@@ -1993,10 +2195,10 @@ class TestCoverageAndReflow:
         finally:
             monkeypatch.undo()
 
-        assert solve_calls["count"] == 3
+        assert solve_calls["count"] == 2
         assert embiggen_targets == [None, {0, 1}]
         assert len(result_pages) == 1
-        assert result_pages[0] is final_page
+        assert result_pages[0] is improved_page
 
     def test_reflow_scale_factor_uses_overlap_waste(self):
         cfg = Config()
