@@ -1700,7 +1700,7 @@ def reflow_pages_with_page_time(
     if not pages:
         return pages
 
-    reflow_target_coverage = 0.99
+    reflow_target_coverage = 0.999
 
     final_solve_time = cfg.page_time if page_time is None else page_time
     rough_solve_time = cfg.page_time if rough_time is None else rough_time
@@ -2990,13 +2990,14 @@ def _append_jsonl_complete(path: Path, *, page_count: int) -> None:
     )
 
 
-def append_plan_page_jsonl(path: Path, photo_ids: list[int], page_index: int) -> None:
+def append_plan_page_jsonl(path: Path, page: PageLayout, page_index: int) -> None:
     _append_jsonl_record(
         path,
         {
             "type": "page",
             "page_no": page_index + 1,
-            "photo_ids": list(photo_ids),
+            "photo_ids": [pl.photo_id for pl in page.placements],
+            "placements": [_placement_to_json_obj(pl) for pl in page.placements],
         },
     )
 
@@ -3018,7 +3019,7 @@ def append_rough_attempt_jsonl(path: Path, record: dict[str, Any]) -> None:
 
 def _write_plan_jsonl_artifact(
     path: Path,
-    page_photo_ids: list[list[int]],
+    pages: list[PageLayout],
     *,
     cfg: Config,
     stage_page_time: float | None,
@@ -3030,10 +3031,10 @@ def _write_plan_jsonl_artifact(
         cfg=cfg,
         stage_page_time=stage_page_time,
     )
-    for idx, photo_ids in enumerate(page_photo_ids):
-        append_plan_page_jsonl(path, photo_ids, idx)
+    for idx, page in enumerate(pages):
+        append_plan_page_jsonl(path, page, idx)
     if complete:
-        _append_jsonl_complete(path, page_count=len(page_photo_ids))
+        _append_jsonl_complete(path, page_count=len(pages))
 
 
 def _write_final_jsonl_artifact(
@@ -3105,22 +3106,31 @@ def _load_jsonl_artifact(path: Path, cfg: Config) -> _JsonlArtifactState:
     )
 
 
-def load_plan_pages_from_jsonl(path: Path, cfg: Config) -> tuple[list[list[int]], bool, dict[str, Any]]:
+def load_plan_pages_from_jsonl(
+    path: Path, cfg: Config
+) -> tuple[list[PageLayout], bool, dict[str, Any]]:
     state = _load_jsonl_artifact(path, cfg)
     if state.kind != "plan":
         raise ValueError(f"Expected plan.jsonl artifact, got {state.kind}: {path}")
 
-    pages: list[list[int]] = []
+    pages: list[PageLayout] = []
     for idx, record in enumerate(state.page_records, start=1):
         page_no = int(record.get("page_no", idx))
         if page_no != idx:
             raise ValueError(f"Non-contiguous page numbering in {path}: expected {idx}, got {page_no}")
-        photo_ids = record.get("photo_ids")
-        if not isinstance(photo_ids, list) or not all(isinstance(v, int) for v in photo_ids):
+        placements = record.get("placements")
+        if not isinstance(placements, list):
             raise ValueError(f"Invalid plan page record in {path}: {record}")
+        page = PageLayout(placements=[_placement_from_json(pl) for pl in placements])
+        photo_ids = [pl.photo_id for pl in page.placements]
         if not photo_ids:
             raise ValueError(f"Empty plan page in {path}: page_no={page_no}")
-        pages.append(list(photo_ids))
+        stored_photo_ids = record.get("photo_ids")
+        if stored_photo_ids is not None and list(stored_photo_ids) != photo_ids:
+            raise ValueError(
+                f"Plan page ids do not match placements in {path}: page_no={page_no}"
+            )
+        pages.append(page)
 
     return pages, state.complete_record is not None, state.header
 
@@ -3818,7 +3828,7 @@ def main(argv: list[str]) -> int:
     photo_map: dict[int, Photo] = {}
     rough_durations: list[float] = []
 
-    resume_plan_ids: list[list[int]] = []
+    resume_plan_pages: list[PageLayout] = []
     resume_plan_complete = False
     resume_plan_header: dict[str, Any] | None = None
     resume_plan_path: Path | None = None
@@ -3830,7 +3840,7 @@ def main(argv: list[str]) -> int:
     if resume_mode == "rough":
         resume_plan_path = resume_artifact_dir / "plan.jsonl"
         try:
-            resume_plan_ids, resume_plan_complete, resume_plan_header = (
+            resume_plan_pages, resume_plan_complete, resume_plan_header = (
                 load_plan_pages_from_jsonl(resume_plan_path, cfg)
             )
         except ValueError as e:
@@ -3838,7 +3848,7 @@ def main(argv: list[str]) -> int:
             return 1
         print(
             f"Resumed rough plan: {resume_plan_path} "
-            f"(pages={len(resume_plan_ids)}, photos={sum(len(pg) for pg in resume_plan_ids)})",
+            f"(pages={len(resume_plan_pages)}, photos={sum(len(pg.placements) for pg in resume_plan_pages)})",
             file=sys.stderr,
         )
     elif resume_mode == "final":
@@ -3860,7 +3870,7 @@ def main(argv: list[str]) -> int:
             if not resume_final_complete:
                 resume_plan_path = resume_artifact_dir / "plan.jsonl"
                 try:
-                    resume_plan_ids, resume_plan_complete, resume_plan_header = (
+                    resume_plan_pages, resume_plan_complete, resume_plan_header = (
                         load_plan_pages_from_jsonl(resume_plan_path, cfg)
                     )
                 except ValueError as e:
@@ -3887,7 +3897,7 @@ def main(argv: list[str]) -> int:
         else:
             resume_plan_path = resume_artifact_dir / "plan.jsonl"
             try:
-                resume_plan_ids, resume_plan_complete, resume_plan_header = (
+                resume_plan_pages, resume_plan_complete, resume_plan_header = (
                     load_plan_pages_from_jsonl(resume_plan_path, cfg)
                 )
             except ValueError as e:
@@ -3901,7 +3911,7 @@ def main(argv: list[str]) -> int:
                 return 1
             print(
                 f"Resumed final from rough plan: {resume_plan_path} "
-                f"(pages={len(resume_plan_ids)}, photos={sum(len(pg) for pg in resume_plan_ids)})",
+                f"(pages={len(resume_plan_pages)}, photos={sum(len(pg.placements) for pg in resume_plan_pages)})",
                 file=sys.stderr,
             )
 
@@ -3994,14 +4004,14 @@ def main(argv: list[str]) -> int:
             )
 
     if resume_plan_path is not None and resume_final_pages:
-        if len(resume_final_pages) > len(resume_plan_ids):
+        if len(resume_final_pages) > len(resume_plan_pages):
             print(
                 "Error: final.jsonl has more pages than plan.jsonl",
                 file=sys.stderr,
             )
             return 1
         for idx, page in enumerate(resume_final_pages):
-            expected_ids = resume_plan_ids[idx]
+            expected_ids = [pl.photo_id for pl in resume_plan_pages[idx].placements]
             actual_ids = [pl.photo_id for pl in page.placements]
             if actual_ids != expected_ids:
                 print(
@@ -4040,7 +4050,7 @@ def main(argv: list[str]) -> int:
             max_pages=args.pages,
             rough_time=rough_time,
             on_committed_page=lambda page, idx: append_plan_page_jsonl(
-                plan_path, [pl.photo_id for pl in page.placements], idx
+                plan_path, page, idx
             ),
             on_rough_attempt=_on_rough_attempt if rough_time > 0.0 else None,
         )
@@ -4048,11 +4058,15 @@ def main(argv: list[str]) -> int:
     else:
         if resume_mode == "rough":
             assert resume_plan_path is not None
-            selected_ids = {photo_id for page_ids in resume_plan_ids for photo_id in page_ids}
+            selected_ids = {
+                pl.photo_id
+                for page in resume_plan_pages
+                for pl in page.placements
+            }
             if resume_plan_path != plan_path:
                 _write_plan_jsonl_artifact(
                     plan_path,
-                    resume_plan_ids,
+                    resume_plan_pages,
                     cfg=cfg,
                     stage_page_time=(resume_plan_header or {}).get("stage_page_time"),
                     complete=resume_plan_complete,
@@ -4072,45 +4086,29 @@ def main(argv: list[str]) -> int:
                     remaining_regular,
                     cfg,
                     seed=int(args.seed),
-                    max_pages=None if args.pages is None else max(0, args.pages - len(resume_plan_ids)),
+                    max_pages=None if args.pages is None else max(0, args.pages - len(resume_plan_pages)),
                     rough_time=rough_time,
                     on_committed_page=lambda page, idx: append_plan_page_jsonl(
-                        plan_path, [pl.photo_id for pl in page.placements], idx
+                        plan_path, page, idx
                     ),
                     on_rough_attempt=_on_rough_attempt if rough_time > 0.0 else None,
-                    page_index_offset=len(resume_plan_ids),
+                    page_index_offset=len(resume_plan_pages),
                 )
-                resume_plan_ids.extend(
-                    [[pl.photo_id for pl in page.placements] for page in new_pages]
-                )
-                _append_jsonl_complete(plan_path, page_count=len(resume_plan_ids))
+                resume_plan_pages.extend(new_pages)
+                _append_jsonl_complete(plan_path, page_count=len(resume_plan_pages))
                 resume_plan_complete = True
 
-            if photo_map:
-                regular_pages = _reconstruct_pages_from_plan_records(
-                    resume_plan_ids,
-                    photo_map,
-                    cfg,
-                    rough_time=rough_time,
-                    seed=int(args.seed),
-                )
+            regular_pages = list(resume_plan_pages)
         elif resume_plan_path is not None:
             if resume_plan_path != plan_path:
                 _write_plan_jsonl_artifact(
                     plan_path,
-                    resume_plan_ids,
+                    resume_plan_pages,
                     cfg=cfg,
                     stage_page_time=(resume_plan_header or {}).get("stage_page_time"),
                     complete=resume_plan_complete,
                 )
-            if photo_map:
-                regular_pages = _reconstruct_pages_from_plan_records(
-                    resume_plan_ids,
-                    photo_map,
-                    cfg,
-                    rough_time=rough_time,
-                    seed=int(args.seed),
-                )
+            regular_pages = list(resume_plan_pages)
         elif resume_final_complete:
             regular_pages = resume_final_pages
         else:

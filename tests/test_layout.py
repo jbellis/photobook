@@ -61,7 +61,7 @@ def make_lb_page(photos: list[Photo]) -> PageLayout:
 def write_plan_jsonl(
     path: Path,
     cfg: Config,
-    page_photo_ids: list[list[int]],
+    pages: list[PageLayout],
     *,
     complete: bool = True,
     stage_page_time: float = 12.0,
@@ -72,10 +72,10 @@ def write_plan_jsonl(
         cfg=cfg,
         stage_page_time=stage_page_time,
     )
-    for idx, photo_ids in enumerate(page_photo_ids):
-        append_plan_page_jsonl(path, photo_ids, idx)
+    for idx, page in enumerate(pages):
+        append_plan_page_jsonl(path, page, idx)
     if complete:
-        _append_jsonl_complete(path, page_count=len(page_photo_ids))
+        _append_jsonl_complete(path, page_count=len(pages))
 
 
 def write_final_jsonl(
@@ -96,6 +96,22 @@ def write_final_jsonl(
         append_final_page_jsonl(path, page, idx)
     if complete:
         _append_jsonl_complete(path, page_count=len(pages))
+
+
+def test_load_plan_pages_from_jsonl_reads_placements(tmp_path: Path) -> None:
+    cfg = Config()
+    photo = make_test_photo(1)
+    page = make_lb_page([photo])
+    path = tmp_path / "plan.jsonl"
+
+    write_plan_jsonl(path, cfg, [page])
+
+    pages, complete, _ = load_plan_pages_from_jsonl(path, Config())
+
+    assert complete is True
+    assert len(pages) == 1
+    assert [pl.photo_id for pl in pages[0].placements] == [photo.id]
+    assert pages[0].placements[0].outer == page.placements[0].outer
 
 
 def _coverage_ratio_for_single_placement(placement: Placement, cfg: Config) -> float:
@@ -597,7 +613,7 @@ def test_main_with_resume_final_runs_final_reflow(
     resume_dir = tmp_path / "resume"
     resume_dir.mkdir()
     plan_path = resume_dir / "plan.jsonl"
-    write_plan_jsonl(plan_path, cfg, [[photo.id]])
+    write_plan_jsonl(plan_path, cfg, [make_lb_page([photo])])
 
     def fake_reflow(
         pages_arg: list[PageLayout],
@@ -833,7 +849,7 @@ def test_main_with_resume_final_writes_jpg_after_final_reflow(
     resume_dir = tmp_path / "resume"
     resume_dir.mkdir()
     plan_path = resume_dir / "plan.jsonl"
-    write_plan_jsonl(plan_path, cfg, [[photo.id]])
+    write_plan_jsonl(plan_path, cfg, [make_lb_page([photo])])
 
     def fake_reflow(
         pages_arg: list[PageLayout],
@@ -907,12 +923,13 @@ def test_main_with_resume_rough_restarts_final_even_when_final_exists(
     cfg = Config()
     p0 = make_test_photo(0)
     p1 = make_test_photo(1)
+    plan_pages = [make_lb_page([p0]), make_lb_page([p1])]
     resume_dir = tmp_path / "resume"
     resume_dir.mkdir()
     out_dir = tmp_path / "out"
     plan_path = resume_dir / "plan.jsonl"
     final_path = resume_dir / "final.jsonl"
-    write_plan_jsonl(plan_path, cfg, [[p0.id], [p1.id]])
+    write_plan_jsonl(plan_path, cfg, plan_pages)
     write_final_jsonl(final_path, cfg, [make_lb_page([p0])], complete=False)
 
     called: dict[str, Any] = {}
@@ -962,6 +979,7 @@ def test_main_with_resume_rough_restarts_final_even_when_final_exists(
 
     assert rc == 0
     assert len(called["pages_arg"]) == 2
+    assert called["pages_arg"] == plan_pages
     pages, complete, _ = load_final_pages_from_jsonl(out_dir / "final.jsonl", Config())
     assert complete is True
     assert len(pages) == 2
@@ -981,7 +999,7 @@ def test_main_with_partial_final_resume_only_reflows_remaining_pages(
     out_dir = tmp_path / "out"
     plan_path = resume_dir / "plan.jsonl"
     final_path = resume_dir / "final.jsonl"
-    write_plan_jsonl(plan_path, cfg, [[p0.id, p1.id], [p2.id, p3.id]])
+    write_plan_jsonl(plan_path, cfg, [make_lb_page([p0, p1]), make_lb_page([p2, p3])])
     write_final_jsonl(final_path, cfg, [make_lb_page([p0, p1])], complete=False)
 
     called: dict[str, Any] = {}
@@ -1452,7 +1470,7 @@ class TestCoverageAndReflow:
             embiggen_calls["count"] += 1
             return _photos, False
 
-        coverage_values = iter([0.95, 0.995])
+        coverage_values = iter([0.95, 0.9995])
 
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
