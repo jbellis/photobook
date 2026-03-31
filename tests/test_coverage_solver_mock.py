@@ -244,7 +244,7 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_c
     result_pages = reflow_pages_with_page_time([mock_page], photo_lookup, cfg)
 
     assert solver_calls["solve"] == 2
-    assert solver_calls["embiggen"] == 2
+    assert solver_calls["embiggen"] == 6
     assert result_pages == [mock_page]
     expected = _coverage_ratio_for_page(mock_page, cfg)
     assert captured_cover["ratio"] == pytest.approx(expected)

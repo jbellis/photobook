@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -158,6 +159,21 @@ def make_test_photo(
     photo.inner_w_px = photo.inner_w_grid * 75
     photo.inner_h_px = photo.inner_h_grid * 75
     return photo
+
+
+def grown_test_photo(photo: Photo, dw: int = 1, dh: int = 1) -> Photo:
+    grown = replace(photo)
+    grown.inner_w_grid += dw
+    grown.inner_h_grid += dh
+    grown.outer_w_grid = grown.inner_w_grid + 2
+    grown.outer_h_grid = grown.inner_h_grid + 2
+    grown.inner_w_px = grown.inner_w_grid * 75
+    grown.inner_h_px = grown.inner_h_grid * 75
+    return grown
+
+
+def photo_object_signature(photos: list[Photo]) -> tuple[int, ...]:
+    return tuple(id(photo) for photo in photos)
 
 
 def test_render_ascii_debug_header_includes_coverage(default_config: Config, capsys: pytest.CaptureFixture[str]):
@@ -729,6 +745,227 @@ def test_reflow_shrink_fallback_doubles_from_incoming_sizes_and_updates_tqdm(
     assert any(text.startswith("shrink 2:") for text in postfixes)
     assert not any(text.startswith("shrink 3:") for text in postfixes)
     assert any(text.startswith("final:") for text in postfixes)
+
+
+def test_reflow_grow_repeats_same_target_count_from_successful_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    photos = [make_test_photo(i, outer_w_grid=20, outer_h_grid=16) for i in range(3)]
+    incoming_page = make_lb_page(photos)
+    grown_once = [grown_test_photo(photo) for photo in photos]
+    grown_twice = [grown_test_photo(photo) for photo in grown_once]
+    grow_page_1 = make_lb_page(grown_once)
+    grow_page_2 = make_lb_page(grown_twice)
+    photo_lookup = {photo.id: photo for photo in photos}
+    embiggen_inputs: list[list[tuple[int, int, int]]] = []
+    target_history: list[list[int]] = []
+    solve_count = {"count": 0}
+    photos_sig = [(photo.id, photo.inner_w_px, photo.inner_h_px) for photo in photos]
+    grown_once_sig = [
+        (photo.id, photo.inner_w_px, photo.inner_h_px) for photo in grown_once
+    ]
+
+    def fake_embiggen(
+        photos_arg: list[Photo],
+        _cfg: Config,
+        _covered_ratio: float,
+        **kwargs,
+    ) -> tuple[list[Photo], bool]:
+        sig = [(photo.id, photo.inner_w_px, photo.inner_h_px) for photo in photos_arg]
+        embiggen_inputs.append(sig)
+        target_history.append(sorted(kwargs["target_indices"]))
+        if sig == photos_sig:
+            return grown_once, True
+        if sig == grown_once_sig:
+            return grown_twice, True
+        raise AssertionError("unexpected grow baseline")
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        solve_count["count"] += 1
+        if solve_count["count"] == 1:
+            return [grow_page_1]
+        return [grow_page_2]
+
+    monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 2.0)
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.20
+        if candidate is incoming_page
+        else 0.40
+        if candidate is grow_page_1
+        else 1.0,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+    )
+
+    assert result_pages == [grow_page_2]
+    assert solve_count["count"] == 2
+    assert embiggen_inputs == [photos_sig, grown_once_sig]
+    assert target_history == [[0, 1, 2], [0, 1, 2]]
+
+
+def test_reflow_grow_failure_retries_from_last_successful_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    photos = [make_test_photo(i, outer_w_grid=20, outer_h_grid=16) for i in range(3)]
+    incoming_page = make_lb_page(photos)
+    grown_once = [grown_test_photo(photo) for photo in photos]
+    grown_twice = [grown_test_photo(photo) for photo in grown_once]
+    grown_half = [grown_test_photo(photo, dw=1, dh=0) if idx == 0 else photo for idx, photo in enumerate(grown_once)]
+    grow_success_page = make_lb_page(grown_once)
+    grow_fail_page = make_lb_page(grown_twice)
+    grow_retry_page = make_lb_page(grown_half)
+    photo_lookup = {photo.id: photo for photo in photos}
+    embiggen_inputs: list[list[tuple[int, int, int]]] = []
+    target_history: list[list[int]] = []
+    solve_count = {"count": 0}
+    photos_sig = [(photo.id, photo.inner_w_px, photo.inner_h_px) for photo in photos]
+    grown_once_sig = [
+        (photo.id, photo.inner_w_px, photo.inner_h_px) for photo in grown_once
+    ]
+
+    def fake_embiggen(
+        photos_arg: list[Photo],
+        _cfg: Config,
+        _covered_ratio: float,
+        **kwargs,
+    ) -> tuple[list[Photo], bool]:
+        sig = [(photo.id, photo.inner_w_px, photo.inner_h_px) for photo in photos_arg]
+        embiggen_inputs.append(sig)
+        target_history.append(sorted(kwargs["target_indices"]))
+        targets = sorted(kwargs["target_indices"])
+        if sig == photos_sig and targets == [0, 1, 2]:
+            return grown_once, True
+        if sig == grown_once_sig and targets == [0, 1, 2]:
+            return grown_twice, True
+        if sig == grown_once_sig and targets == [0]:
+            return grown_half, True
+        raise AssertionError("unexpected grow retry")
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        solve_count["count"] += 1
+        if solve_count["count"] == 1:
+            return [grow_success_page]
+        if solve_count["count"] == 2:
+            return [grow_fail_page]
+        return [grow_retry_page]
+
+    monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 2.0)
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.20
+        if candidate is incoming_page
+        else 0.40
+        if candidate is grow_success_page
+        else 0.40
+        if candidate is grow_fail_page
+        else 1.0,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+    )
+
+    assert result_pages == [grow_retry_page]
+    assert solve_count["count"] == 3
+    assert embiggen_inputs == [photos_sig, grown_once_sig, grown_once_sig]
+    assert target_history == [[0, 1, 2], [0, 1, 2], [0]]
+
+
+def test_reflow_grow_clips_to_scalable_count_without_repeating_same_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    photos = [make_test_photo(i, outer_w_grid=20, outer_h_grid=16) for i in range(4)]
+    incoming_page = make_lb_page(photos)
+    grow_fail_page_1 = make_lb_page(photos)
+    grow_fail_page_2 = make_lb_page(photos)
+    shrink_page = make_lb_page(photos)
+    final_page = make_lb_page(photos)
+    photo_lookup = {photo.id: photo for photo in photos}
+    target_history: list[list[int]] = []
+    embiggen_inputs: list[list[tuple[int, int, int]]] = []
+    solve_count = {"count": 0}
+    photos_sig = [(photo.id, photo.inner_w_px, photo.inner_h_px) for photo in photos]
+
+    def fake_embiggen(
+        photos_arg: list[Photo],
+        _cfg: Config,
+        _covered_ratio: float,
+        **kwargs,
+    ) -> tuple[list[Photo], bool]:
+        sig = [(photo.id, photo.inner_w_px, photo.inner_h_px) for photo in photos_arg]
+        embiggen_inputs.append(sig)
+        target_history.append(sorted(kwargs["target_indices"]))
+        assert sig == photos_sig
+        return photos_arg, True
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        solve_count["count"] += 1
+        if solve_count["count"] == 1:
+            return [grow_fail_page_1]
+        if solve_count["count"] == 2:
+            return [grow_fail_page_2]
+        if solve_count["count"] == 3:
+            return [shrink_page]
+        return [final_page]
+
+    monkeypatch.setattr(collage, "_embiggen_photos_to_reverse", fake_embiggen)
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(
+        collage,
+        "_max_scale_to_keep_300_dpi",
+        lambda photo_arg, _cfg: 2.0 if photo_arg.id in {0, 1} else 1.0,
+    )
+    monkeypatch.setattr(
+        collage,
+        "_shrink_largest_photos_once",
+        lambda photos_arg, _cfg, _count: (photos_arg, [0], ["shrunk"], True),
+    )
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.20
+        if candidate is incoming_page
+        else 0.20
+        if candidate is grow_fail_page_1
+        else 0.20
+        if candidate is grow_fail_page_2
+        else 0.30
+        if candidate is shrink_page
+        else 1.0,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+    )
+
+    assert result_pages == [final_page]
+    assert solve_count["count"] == 4
+    assert embiggen_inputs == [photos_sig, photos_sig]
+    assert target_history == [[0, 1], [0]]
 
 
 def test_reflow_shrink_stops_before_doubling_past_half_the_photos(
@@ -1730,7 +1967,7 @@ def test_main_with_sparse_final_resume_logs_cached_vs_missing_pages(
 
     assert rc == 0
     err = capsys.readouterr().err
-    assert "using 2 cached pages" in err
+    assert "Resume final: recomputing 1 pages;" in err
     assert "cached=[1,3]" in err
     assert "missing=[2]" in err
 
@@ -2276,7 +2513,7 @@ class TestCoverageAndReflow:
             monkeypatch.undo()
 
         assert solve_calls["count"] == 2
-        assert embiggen_targets == [None, {0, 1}]
+        assert embiggen_targets == [{0, 1, 2, 3}, {0, 1}]
         assert len(result_pages) == 1
         assert result_pages[0] is improved_page
 

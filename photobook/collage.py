@@ -1850,7 +1850,9 @@ def _run_reflow_page_pass(
             )
 
         iteration = 0
-        fallback_scale_count: int | None = None
+        grow_target_count = len(page_photos)
+        grow_baseline_photos = page_photos
+        last_successful_photos = page_photos
 
         def _eligible_scaleable_photos(
             photos_for_selection: list[Photo],
@@ -1863,35 +1865,23 @@ def _run_reflow_page_pass(
             indices.sort(key=lambda item: item[1].inner_w_px * item[1].inner_h_px)
             return [i for i, _ in indices]
 
-        def _target_ids_for_iter(
-            photos_for_selection: list[Photo],
-        ) -> set[int]:
-            assert fallback_scale_count is not None
-            eligible = _eligible_scaleable_photos(photos_for_selection)
-            return {
-                photos_for_selection[i].id
-                for i in eligible[:fallback_scale_count]
-            }
-
-        def _fallback_after_unsuccessful_rough_solve(
+        def _backoff_after_unsuccessful_grow(
             reason: str,
             extra: str = "",
         ) -> bool:
-            nonlocal fallback_scale_count
+            nonlocal grow_target_count, grow_baseline_photos
             suffix = f" {extra}" if extra else ""
             page_log_lines.append(
                 f"iter={iteration} stop={reason}{suffix} coverage={best_cover:.3f}"
             )
-            eligible = _eligible_scaleable_photos(best_photos)
-            if fallback_scale_count is None:
-                fallback_scale_count = len(eligible) // 2
-            else:
-                fallback_scale_count //= 2
-            return fallback_scale_count > 0
+            grow_target_count //= 2
+            grow_baseline_photos = (
+                last_successful_photos if grow_found_improvement else page_photos
+            )
+            return grow_target_count > 0
 
         while True:
             iteration += 1
-            best_attempt = iteration
             if reflow_progress is not None:
                 reflow_progress.set_postfix_str(f"grow {iteration}: {best_cover:.3f}")
             if best_cover >= REFLOW_TARGET_COVERAGE:
@@ -1905,7 +1895,7 @@ def _run_reflow_page_pass(
                 )
                 break
 
-            eligible = _eligible_scaleable_photos(best_photos)
+            eligible = _eligible_scaleable_photos(grow_baseline_photos)
             if not eligible:
                 if cfg.debug_ascii:
                     print(
@@ -1916,25 +1906,25 @@ def _run_reflow_page_pass(
                 )
                 break
 
-            if fallback_scale_count is None:
-                target_ids = None
-            else:
-                target_ids = set(_target_ids_for_iter(best_photos))
-                if fallback_scale_count <= 0 or len(target_ids) == 0:
-                    if cfg.debug_ascii:
-                        print(
-                            f"Page {page_num}: iter {iteration}: stopping "
-                            "(target subset reduced to 0)"
-                        )
-                    page_log_lines.append(
-                        f"iter={iteration} stop=target_subset_zero coverage={best_cover:.3f}"
+            grow_target_count = min(grow_target_count, len(eligible))
+            target_ids = {
+                grow_baseline_photos[i].id for i in eligible[:grow_target_count]
+            }
+            if grow_target_count <= 0 or len(target_ids) == 0:
+                if cfg.debug_ascii:
+                    print(
+                        f"Page {page_num}: iter {iteration}: stopping "
+                        "(target subset reduced to 0)"
                     )
-                    break
+                page_log_lines.append(
+                    f"iter={iteration} stop=target_subset_zero coverage={best_cover:.3f}"
+                )
+                break
 
-            if fallback_scale_count is None:
-                target_size_desc = "all photos"
+            if grow_target_count >= len(eligible):
+                target_size_desc = "all scalable photos"
             else:
-                target_size_desc = f"smallest {fallback_scale_count} scalable photos"
+                target_size_desc = f"smallest {grow_target_count} scalable photos"
 
             if cfg.debug_ascii:
                 print(
@@ -1944,25 +1934,21 @@ def _run_reflow_page_pass(
                     f"Page {page_num}: iter {iteration}: scaling {target_size_desc}"
                 )
 
-            targeted_ids = (
-                {photo.id for photo in best_photos}
-                if target_ids is None
-                else set(target_ids)
-            )
+            targeted_ids = set(target_ids)
             no_res_to_scale = [
                 photo.id
-                for photo in best_photos
+                for photo in grow_baseline_photos
                 if photo.id in targeted_ids
                 and _max_scale_to_keep_300_dpi(photo, cfg) <= 1.0
             ]
             dpi_limited = [
                 photo.id
-                for photo in best_photos
+                for photo in grow_baseline_photos
                 if photo.id in targeted_ids
                 and 1.0 < _max_scale_to_keep_300_dpi(photo, cfg) < reverse_scale
             ]
             second_photos, did_scale = _embiggen_photos_to_reverse(
-                best_photos,
+                grow_baseline_photos,
                 cfg,
                 fixed_cover_for_reflow,
                 debug=cfg.debug_ascii,
@@ -1972,7 +1958,7 @@ def _run_reflow_page_pass(
             )
             changed_photo_sizes = [
                 f"{before.id}=({before.inner_w_px},{before.inner_h_px})->({after.inner_w_px},{after.inner_h_px})"
-                for before, after in zip(best_photos, second_photos)
+                for before, after in zip(grow_baseline_photos, second_photos)
                 if (
                     after.inner_w_px != before.inner_w_px
                     or after.inner_h_px != before.inner_h_px
@@ -1983,6 +1969,7 @@ def _run_reflow_page_pass(
                     [
                         f"iter={iteration}",
                         f"incoming_coverage={best_cover:.3f}",
+                        f"target_count={grow_target_count}",
                         f"scale_ratio={reverse_scale:.3f}",
                         f"target={sorted(targeted_ids)}",
                         f"changed={changed_photo_sizes}",
@@ -1996,21 +1983,15 @@ def _run_reflow_page_pass(
                     print(
                         f"Page {page_num}: iter {iteration}: stopping (no effective reverse scale)"
                     )
-                page_log_lines.append(
-                    f"iter={iteration} stop=no_effective_scale coverage={best_cover:.3f}"
-                )
-                if fallback_scale_count is not None:
-                    fallback_scale_count //= 2
-                    if fallback_scale_count <= 0:
-                        break
-                    continue
-                break
+                if not _backoff_after_unsuccessful_grow("no_effective_scale"):
+                    break
+                continue
 
             second_pass = _solve_single_page_with_budget(second_photos, rough_solve_cfg)
             if not second_pass:
                 if cfg.debug_ascii:
                     print(f"Page {page_num}: iter {iteration}: rough solve failed")
-                if not _fallback_after_unsuccessful_rough_solve(
+                if not _backoff_after_unsuccessful_grow(
                     "solve_failed",
                     f"after_scale_ratio={reverse_scale:.3f}",
                 ):
@@ -2044,14 +2025,15 @@ def _run_reflow_page_pass(
             if second_cover <= best_cover:
                 if cfg.debug_ascii:
                     print(f"Page {page_num}: iter {iteration}: no improvement")
-                if not _fallback_after_unsuccessful_rough_solve("no_improvement"):
+                if not _backoff_after_unsuccessful_grow("no_improvement"):
                     break
                 continue
 
             best_cover = second_cover
             best_layout = second_layout
             best_photos = second_photos
-            fallback_scale_count = None
+            grow_baseline_photos = second_photos
+            last_successful_photos = second_photos
             best_attempt = iteration
             best_phase_label = "grow"
             grow_found_improvement = True
@@ -4797,10 +4779,9 @@ def main(argv: list[str]) -> int:
         if remaining_page_numbers:
             print(
                 (
-                    "Resume final cache: "
-                    f"using {len(saved_final_page_records)} cached pages, "
+                    "Resume final: "
+                    f"recomputing {len(remaining_page_numbers)} pages; "
                     f"cached=[{_format_page_number_spans(cached_page_nos)}], "
-                    f"recomputing {len(remaining_page_numbers)} missing pages "
                     f"missing=[{_format_page_number_spans(remaining_page_numbers)}]"
                 ),
                 file=sys.stderr,
