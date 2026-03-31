@@ -1681,6 +1681,74 @@ def _embiggen_photos_to_reverse(
     return embiggened, did_change
 
 
+def _shrink_page_photo_on_long_side(photo: Photo, cfg: Config) -> Photo:
+    target_w_grid = photo.inner_w_grid
+    target_h_grid = photo.inner_h_grid
+    if photo.inner_w_grid >= photo.inner_h_grid:
+        target_w_grid -= 1
+    else:
+        target_h_grid -= 1
+
+    if target_w_grid < 1 or target_h_grid < 1:
+        return photo
+
+    shrunk = replace(photo)
+    shrunk._apply_grid_constrained_size(
+        cfg,
+        grid_to_pixels(target_w_grid, cfg.dpi),
+        grid_to_pixels(target_h_grid, cfg.dpi),
+    )
+    return shrunk
+
+
+def _shrink_largest_photos_once(
+    photos: list[Photo], cfg: Config, shrink_count: int
+) -> tuple[list[Photo], list[int], list[str], bool]:
+    if shrink_count <= 0:
+        return photos, [], [], False
+
+    eligible_indices = [
+        i
+        for i, photo in enumerate(photos)
+        if max(photo.inner_w_grid, photo.inner_h_grid) > 1
+    ]
+    eligible_indices.sort(
+        key=lambda i: (
+            photos[i].inner_w_grid * photos[i].inner_h_grid,
+            max(photos[i].inner_w_grid, photos[i].inner_h_grid),
+            photos[i].id,
+        ),
+        reverse=True,
+    )
+    target_indices = eligible_indices[:shrink_count]
+    if not target_indices:
+        return photos, [], [], False
+
+    target_index_set = set(target_indices)
+    target_ids: list[int] = []
+    changed_photo_sizes: list[str] = []
+    shrunk_photos: list[Photo] = []
+    did_change = False
+    for i, photo in enumerate(photos):
+        if i not in target_index_set:
+            shrunk_photos.append(photo)
+            continue
+
+        target_ids.append(photo.id)
+        shrunk = _shrink_page_photo_on_long_side(photo, cfg)
+        shrunk_photos.append(shrunk)
+        if (
+            shrunk.inner_w_px != photo.inner_w_px
+            or shrunk.inner_h_px != photo.inner_h_px
+        ):
+            changed_photo_sizes.append(
+                f"{photo.id}=({photo.inner_w_px},{photo.inner_h_px})->({shrunk.inner_w_px},{shrunk.inner_h_px})"
+            )
+            did_change = True
+
+    return shrunk_photos, target_ids, changed_photo_sizes, did_change
+
+
 def _solve_single_page_with_budget(photos: list[Photo], cfg: Config) -> list[PageLayout]:
     try:
         placer = CPSatPlacer(photos, cfg, max_pages=1)
@@ -1796,6 +1864,8 @@ def reflow_pages_with_page_time(
         best_layout = first_layout
         best_photos = page_photos
         best_attempt = 0
+        best_phase_label: str | None = None
+        grow_found_improvement = False
         if first_cover < REFLOW_TARGET_COVERAGE:
             reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
             fixed_cover_for_reflow = first_cover
@@ -1850,9 +1920,7 @@ def reflow_pages_with_page_time(
                 iteration += 1
                 best_attempt = iteration
                 if reflow_progress is not None:
-                    reflow_progress.set_postfix_str(
-                        f"attempt {iteration}: {best_cover:.3f}"
-                    )
+                    reflow_progress.set_postfix_str(f"grow {iteration}: {best_cover:.3f}")
                 if best_cover >= REFLOW_TARGET_COVERAGE:
                     if cfg.debug_ascii:
                         print(
@@ -2017,6 +2085,107 @@ def reflow_pages_with_page_time(
                 best_photos = second_photos
                 fallback_scale_count = None
                 best_attempt = iteration
+                best_phase_label = "grow"
+                grow_found_improvement = True
+
+            if not grow_found_improvement:
+                shrinkable_count = sum(
+                    1
+                    for photo in page_photos
+                    if max(photo.inner_w_grid, photo.inner_h_grid) > 1
+                )
+                shrink_target_count = 1
+                shrink_iteration = 0
+                shrink_found_improvement = False
+                while shrink_target_count <= shrinkable_count:
+                    shrink_iteration += 1
+                    if reflow_progress is not None:
+                        reflow_progress.set_postfix_str(
+                            f"shrink {shrink_iteration}: {best_cover:.3f}"
+                        )
+
+                    shrink_photos, shrink_target_ids, shrink_changed_sizes, did_shrink = (
+                        _shrink_largest_photos_once(
+                            page_photos, cfg, shrink_target_count
+                        )
+                    )
+                    page_log_lines.append(
+                        " ".join(
+                            [
+                                f"shrink={shrink_target_count}",
+                                f"incoming_coverage={first_cover:.3f}",
+                                f"target={shrink_target_ids}",
+                                f"changed={shrink_changed_sizes}",
+                            ]
+                        )
+                    )
+                    if cfg.debug_ascii:
+                        print(
+                            f"Page {page_num}: shrink {shrink_target_count}: "
+                            f"target={shrink_target_ids}"
+                        )
+
+                    if not did_shrink:
+                        page_log_lines.append(
+                            f"shrink={shrink_target_count} stop=no_effective_shrink coverage={best_cover:.3f}"
+                        )
+                        if shrink_found_improvement:
+                            break
+                    else:
+                        shrink_pass = _solve_single_page_with_budget(
+                            shrink_photos, rough_solve_cfg
+                        )
+                        if not shrink_pass:
+                            page_log_lines.append(
+                                f"shrink={shrink_target_count} solve_failed coverage={best_cover:.3f}"
+                            )
+                            if shrink_found_improvement:
+                                break
+                        else:
+                            shrink_layout = shrink_pass[0]
+                            shrink_cover = calculate_page_coverage(shrink_layout, cfg)
+                            layout_records.append(
+                                _reflow_layout_record(
+                                    shrink_layout,
+                                    cfg,
+                                    page_num=page_num,
+                                    stage="shrink_iter_solve",
+                                    solver="rough",
+                                    iteration=shrink_iteration,
+                                    target_count=shrink_target_count,
+                                )
+                            )
+                            page_log_lines.append(
+                                f"shrink={shrink_target_count} solved_coverage={shrink_cover:.3f} "
+                                f"delta={shrink_cover - first_cover:+.3f}"
+                            )
+                            if cfg.debug_ascii:
+                                print(
+                                    f"Page {page_num}: shrink {shrink_target_count}: "
+                                    f"solve={shrink_cover:.3f} (Δ{shrink_cover - first_cover:+.3f})"
+                                )
+
+                            if shrink_cover > best_cover:
+                                best_cover = shrink_cover
+                                best_layout = shrink_layout
+                                best_photos = shrink_photos
+                                best_attempt = shrink_iteration
+                                best_phase_label = "shrink"
+                                shrink_found_improvement = True
+                            elif shrink_found_improvement:
+                                page_log_lines.append(
+                                    f"shrink={shrink_target_count} stop=worse_after_improvement coverage={best_cover:.3f}"
+                                )
+                                break
+
+                    if shrink_target_count >= shrinkable_count:
+                        page_log_lines.append(
+                            f"shrink={shrink_target_count} stop=all_tried coverage={best_cover:.3f}"
+                        )
+                        break
+                    shrink_target_count = min(
+                        shrinkable_count, shrink_target_count * 2
+                    )
 
         if final_solve_time > 0.0:
             final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
@@ -2039,9 +2208,9 @@ def reflow_pages_with_page_time(
                 page_log_lines.append("final_solve failed; using best pre-final layout")
 
         output_cover = calculate_page_coverage(best_layout, cfg)
-        if reflow_progress is not None and best_attempt > 0:
+        if reflow_progress is not None and best_attempt > 0 and best_phase_label is not None:
             reflow_progress.set_postfix_str(
-                f"attempt {best_attempt}: {output_cover:.3f}"
+                f"{best_phase_label} {best_attempt}: {output_cover:.3f}"
             )
         page_log_lines.append(f"output coverage={output_cover:.3f}")
         if log_dir is not None:
@@ -3458,6 +3627,7 @@ def _reflow_layout_record(
     solver: str,
     iteration: int | None = None,
     scale_ratio: float | None = None,
+    target_count: int | None = None,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "type": "layout",
@@ -3471,6 +3641,8 @@ def _reflow_layout_record(
         record["iteration"] = iteration
     if scale_ratio is not None:
         record["scale_ratio"] = scale_ratio
+    if target_count is not None:
+        record["target_count"] = target_count
     return record
 
 

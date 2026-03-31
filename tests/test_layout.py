@@ -586,9 +586,9 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
     page = make_lb_page([photo])
     page_b = make_lb_page([photo])
     page_c = make_lb_page([photo])
+    page_d = make_lb_page([photo])
     photo_lookup = {photo.id: photo}
-    solve_results = iter([[page_b], [page_c], [page_c], [page_c]])
-    coverage_values = iter([0.90, 0.95, 0.96, 0.96, 0.96, 0.96, 0.96, 0.96, 0.96, 0.96])
+    solve_results = iter([[page_b], [page_c], [page_d]])
 
     monkeypatch.setattr(
         collage,
@@ -598,12 +598,16 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
     monkeypatch.setattr(
         collage,
         "_embiggen_photos_to_reverse",
-        lambda photos, *_args, **_kwargs: ([collage._scaled_page_photo(photos[0], cfg, 1.1)], True),
+        lambda photos, *_args, **_kwargs: (photos, True),
     )
     monkeypatch.setattr(
         collage,
         "calculate_page_coverage",
-        lambda *_args, **_kwargs: next(coverage_values),
+        lambda candidate, _cfg: 0.90
+        if candidate is page or candidate is page_b
+        else 0.96
+        if candidate is page_c
+        else 0.97,
     )
 
     result = reflow_pages_with_page_time(
@@ -615,7 +619,7 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
         log_dir=tmp_path / "log",
     )
 
-    assert result == [page_c]
+    assert result == [page_d]
     log_text = (tmp_path / "log" / "0001.log").read_text(encoding="utf-8")
     log_records = [
         json.loads(line)
@@ -623,14 +627,105 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
     ]
 
     assert "incoming coverage=0.900" in log_text
-    assert "rough_local_solve skipped; using incoming layout as baseline" in log_text
     assert "scale_ratio=" in log_text
-    assert "final_solve coverage=0.960" in log_text
-    assert "output coverage=0.960" in log_text
-    assert [record["stage"] for record in log_records[:-1]] == [
-        "reflow_iter_solve"
-    ] * (len(log_records) - 1)
-    assert log_records[-1]["stage"] == "final_solve"
+    assert "shrink=1" in log_text
+    assert "target=[1]" in log_text
+    assert "shrink=1 solved_coverage=0.960" in log_text
+    assert "final_solve coverage=0.970" in log_text
+    assert "output coverage=0.970" in log_text
+    assert [record["stage"] for record in log_records] == [
+        "reflow_iter_solve",
+        "shrink_iter_solve",
+        "final_solve",
+    ]
+
+
+def test_reflow_shrink_fallback_doubles_from_incoming_sizes_and_updates_tqdm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    photos = [
+        make_test_photo(0, outer_w_grid=24, outer_h_grid=16),
+        make_test_photo(1, outer_w_grid=20, outer_h_grid=16),
+        make_test_photo(2, outer_w_grid=16, outer_h_grid=12),
+    ]
+    incoming_page = make_lb_page(photos)
+    grow_page = make_lb_page(photos)
+    shrink_page = make_lb_page(photos)
+    shrink_worse_page = make_lb_page(photos)
+    final_page = make_lb_page(photos)
+    photo_lookup = {photo.id: photo for photo in photos}
+    shrink_calls: list[int] = []
+    postfixes: list[str] = []
+    solve_count = {"count": 0}
+    real_shrink = collage._shrink_page_photo_on_long_side
+
+    class FakeTqdm:
+        def __init__(self, iterable, **kwargs):
+            self.items = list(iterable)
+            self.desc = kwargs.get("desc", "")
+
+        def __iter__(self):
+            return iter(self.items)
+
+        def set_postfix_str(self, text: str) -> None:
+            postfixes.append(text)
+
+        def close(self) -> None:
+            pass
+
+    def wrapped_shrink(photo_arg: Photo, cfg_arg: Config) -> Photo:
+        shrink_calls.append(photo_arg.id)
+        return real_shrink(photo_arg, cfg_arg)
+
+    def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
+        solve_count["count"] += 1
+        if solve_count["count"] == 1:
+            return [grow_page]
+        if solve_count["count"] == 2:
+            return [shrink_page]
+        if solve_count["count"] == 3:
+            return [shrink_worse_page]
+        return [final_page]
+
+    monkeypatch.setattr(collage, "_tqdm", FakeTqdm)
+    monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
+    monkeypatch.setattr(
+        collage,
+        "_embiggen_photos_to_reverse",
+        lambda photos_arg, *_args, **_kwargs: (photos_arg, True),
+    )
+    monkeypatch.setattr(
+        collage,
+        "_max_scale_to_keep_300_dpi",
+        lambda photo_arg, _cfg: 2.0 if photo_arg.id == 0 else 1.0,
+    )
+    monkeypatch.setattr(collage, "_shrink_page_photo_on_long_side", wrapped_shrink)
+    monkeypatch.setattr(
+        collage,
+        "calculate_page_coverage",
+        lambda candidate, _cfg: 0.50
+        if candidate is incoming_page or candidate is grow_page
+        else 0.56
+        if candidate is shrink_page
+        else 0.54
+        if candidate is shrink_worse_page
+        else 0.57,
+    )
+
+    result_pages = reflow_pages_with_page_time(
+        [incoming_page],
+        photo_lookup,
+        cfg,
+        page_time=0.2,
+        rough_time=0.2,
+    )
+
+    assert result_pages == [final_page]
+    assert shrink_calls == [0, 0, 1]
+    assert any(text.startswith("grow 1:") for text in postfixes)
+    assert any(text.startswith("shrink 1:") for text in postfixes)
+    assert any(text.startswith("shrink 2:") for text in postfixes)
 
 
 def test_parse_args_heros_flag_defaults_off():
