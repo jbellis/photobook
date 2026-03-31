@@ -1795,6 +1795,7 @@ def reflow_pages_with_page_time(
         best_cover = first_cover
         best_layout = first_layout
         best_photos = page_photos
+        best_attempt = 0
         if first_cover < REFLOW_TARGET_COVERAGE:
             reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
             fixed_cover_for_reflow = first_cover
@@ -1830,10 +1831,14 @@ def reflow_pages_with_page_time(
                     for i in eligible[:fallback_scale_count]
                 }
 
-            def _fallback_after_unsuccessful_rough_solve(reason: str) -> bool:
+            def _fallback_after_unsuccessful_rough_solve(
+                reason: str,
+                extra: str = "",
+            ) -> bool:
                 nonlocal fallback_scale_count
+                suffix = f" {extra}" if extra else ""
                 page_log_lines.append(
-                    f"iter={iteration} stop={reason} coverage={best_cover:.3f}"
+                    f"iter={iteration} stop={reason}{suffix} coverage={best_cover:.3f}"
                 )
                 if fallback_scale_count is None:
                     fallback_scale_count = len(eligible) // 2
@@ -1843,6 +1848,11 @@ def reflow_pages_with_page_time(
 
             while True:
                 iteration += 1
+                best_attempt = iteration
+                if reflow_progress is not None:
+                    reflow_progress.set_postfix_str(
+                        f"attempt {iteration}: {best_cover:.3f}"
+                    )
                 if best_cover >= REFLOW_TARGET_COVERAGE:
                     if cfg.debug_ascii:
                         print(
@@ -1919,8 +1929,8 @@ def reflow_pages_with_page_time(
                     reverse_scale=reverse_scale,
                     target_indices=target_ids,
                 )
-                changed_photo_ids = [
-                    after.id
+                changed_photo_sizes = [
+                    f"{before.id}=({before.inner_w_px},{before.inner_h_px})->({after.inner_w_px},{after.inner_h_px})"
                     for before, after in zip(best_photos, second_photos)
                     if (
                         after.inner_w_px != before.inner_w_px
@@ -1934,7 +1944,7 @@ def reflow_pages_with_page_time(
                             f"incoming_coverage={best_cover:.3f}",
                             f"scale_ratio={reverse_scale:.3f}",
                             f"target={sorted(targeted_ids)}",
-                            f"changed={changed_photo_ids}",
+                            f"changed={changed_photo_sizes}",
                             f"no_res_to_scale={no_res_to_scale}",
                             f"dpi_limited={dpi_limited}",
                         ]
@@ -1963,10 +1973,10 @@ def reflow_pages_with_page_time(
                         print(
                             f"Page {page_num}: iter {iteration}: rough solve failed"
                         )
-                    page_log_lines.append(
-                        f"iter={iteration} solve_failed after_scale_ratio={reverse_scale:.3f}"
-                    )
-                    if not _fallback_after_unsuccessful_rough_solve("solve_failed"):
+                    if not _fallback_after_unsuccessful_rough_solve(
+                        "solve_failed",
+                        f"after_scale_ratio={reverse_scale:.3f}",
+                    ):
                         break
                     continue
 
@@ -2006,6 +2016,7 @@ def reflow_pages_with_page_time(
                 best_layout = second_layout
                 best_photos = second_photos
                 fallback_scale_count = None
+                best_attempt = iteration
 
         if final_solve_time > 0.0:
             final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
@@ -2028,6 +2039,10 @@ def reflow_pages_with_page_time(
                 page_log_lines.append("final_solve failed; using best pre-final layout")
 
         output_cover = calculate_page_coverage(best_layout, cfg)
+        if reflow_progress is not None and best_attempt > 0:
+            reflow_progress.set_postfix_str(
+                f"attempt {best_attempt}: {output_cover:.3f}"
+            )
         page_log_lines.append(f"output coverage={output_cover:.3f}")
         if log_dir is not None:
             _write_reflow_page_logs(
