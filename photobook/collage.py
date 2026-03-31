@@ -113,6 +113,7 @@ from photobook.rect import (
 
 
 _TQDM_ENABLED = True
+REFLOW_TARGET_COVERAGE = 0.999
 
 
 def set_tqdm_enabled(enabled: bool) -> None:
@@ -1702,8 +1703,6 @@ def reflow_pages_with_page_time(
     if not pages:
         return pages
 
-    reflow_target_coverage = 0.999
-
     final_solve_time = cfg.page_time if page_time is None else page_time
     rough_solve_time = cfg.page_time if rough_time is None else rough_time
 
@@ -1827,7 +1826,7 @@ def reflow_pages_with_page_time(
         best_cover = first_cover
         best_layout = first_layout
         best_photos = page_photos
-        if first_cover < reflow_target_coverage:
+        if first_cover < REFLOW_TARGET_COVERAGE:
             reverse_scale = _reflow_scale_factor(first_cover, cfg.overlap_max)
             fixed_cover_for_reflow = first_cover
             if cfg.debug_ascii:
@@ -1864,11 +1863,10 @@ def reflow_pages_with_page_time(
 
             while True:
                 iteration += 1
-                if best_cover >= reflow_target_coverage:
+                if best_cover >= REFLOW_TARGET_COVERAGE:
                     if cfg.debug_ascii:
-                        target_percent = int(round(reflow_target_coverage * 100))
                         print(
-                            f"Page {page_num}: iter {iteration}: stopping ({target_percent}% target reached "
+                            f"Page {page_num}: iter {iteration}: stopping ({REFLOW_TARGET_COVERAGE * 100:.1f}% target reached "
                             f"at {best_cover:.3f})"
                         )
                     page_log_lines.append(

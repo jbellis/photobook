@@ -1562,7 +1562,17 @@ class TestCoverageAndReflow:
             embiggen_calls["count"] += 1
             return _photos, False
 
-        coverage_values = iter([0.95, 0.9995, 0.9995, 0.9996, 0.9996, 0.9996])
+        threshold = collage.REFLOW_TARGET_COVERAGE
+        coverage_values = iter(
+            [
+                0.95,
+                threshold + 0.0005,
+                threshold + 0.0005,
+                threshold + 0.0006,
+                threshold + 0.0006,
+                threshold + 0.0006,
+            ]
+        )
 
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
