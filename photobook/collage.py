@@ -1781,46 +1781,15 @@ def reflow_pages_with_page_time(
         live_area = (cfg.page_w_in - 2 * cfg.page_margin_in) * (
             cfg.page_h_in - 2 * cfg.page_margin_in
         )
-        first_pass = _solve_single_page_with_budget(page_photos, rough_solve_cfg)
-        if first_pass:
-            first_layout = first_pass[0]
-            first_cover = calculate_page_coverage(first_layout, cfg)
-            layout_records.append(
-                _reflow_layout_record(
-                    first_layout,
-                    cfg,
-                    page_num=page_num,
-                    stage="rough_local_solve",
-                    solver="rough",
-                )
-            )
-            page_log_lines.append(
-                f"rough_local_solve coverage={first_cover:.3f} delta={first_cover - incoming_cover:+.3f}"
-            )
-        else:
-            # Keep the incoming page as the rough baseline if the first
-            # local rough solve fails, then continue iterative + final passes.
-            first_layout = page
-            first_cover = incoming_cover
-            page_log_lines.append("rough_local_solve failed; using incoming layout")
+        first_layout = page
+        first_cover = incoming_cover
+        page_log_lines.append("rough_local_solve skipped; using incoming layout as baseline")
 
-        if cfg.debug_ascii and first_pass:
-            uncovered_ratio = clamp(1.0 - first_cover, 0.0, 1.0)
-            uncovered_sq = uncovered_ratio * live_area
-            inc_uncovered_sq = (1.0 - incoming_cover) * live_area
+        if cfg.debug_ascii:
             print(
                 f"Reflow page {page_num}: "
                 f"iter0_incoming_coverage={incoming_cover:.3f}, "
-                f"iter1_local_solve={first_cover:.3f} "
-                f"(Δ{first_cover - incoming_cover:+.3f} / {live_area * (first_cover - incoming_cover):.2f} sq in), "
-                f"iter1_uncovered={uncovered_ratio:.3f} ({uncovered_sq:.2f}/{live_area:.2f} sq in), "
-                f"iter0_uncovered={1.0 - incoming_cover:.3f} ({inc_uncovered_sq:.2f}/{live_area:.2f} sq in)"
-            )
-        elif cfg.debug_ascii:
-            print(
-                f"Reflow page {page_num}: "
-                f"iter0_incoming_coverage={incoming_cover:.3f}, "
-                "iter1_local_solve=FAILED (using incoming layout as rough baseline)"
+                "iter1_local_solve=SKIPPED (using incoming layout as rough baseline)"
             )
 
         best_cover = first_cover
@@ -1860,6 +1829,17 @@ def reflow_pages_with_page_time(
                     photos_for_selection[i].id
                     for i in eligible[:fallback_scale_count]
                 }
+
+            def _fallback_after_unsuccessful_rough_solve(reason: str) -> bool:
+                nonlocal fallback_scale_count
+                page_log_lines.append(
+                    f"iter={iteration} stop={reason} coverage={best_cover:.3f}"
+                )
+                if fallback_scale_count is None:
+                    fallback_scale_count = len(eligible) // 2
+                else:
+                    fallback_scale_count //= 2
+                return fallback_scale_count > 0
 
             while True:
                 iteration += 1
@@ -1981,12 +1961,14 @@ def reflow_pages_with_page_time(
                 if not second_pass:
                     if cfg.debug_ascii:
                         print(
-                            f"Page {page_num}: iter {iteration}: stopping (SAT solve failed)"
+                            f"Page {page_num}: iter {iteration}: rough solve failed"
                         )
                     page_log_lines.append(
                         f"iter={iteration} solve_failed after_scale_ratio={reverse_scale:.3f}"
                     )
-                    break
+                    if not _fallback_after_unsuccessful_rough_solve("solve_failed"):
+                        break
+                    continue
 
                 second_layout = second_pass[0]
                 second_cover = calculate_page_coverage(second_layout, cfg)
@@ -2014,16 +1996,9 @@ def reflow_pages_with_page_time(
                 if second_cover <= best_cover:
                     if cfg.debug_ascii:
                         print(
-                            f"Page {page_num}: iter {iteration}: stopping (no improvement)"
+                            f"Page {page_num}: iter {iteration}: no improvement"
                         )
-                    page_log_lines.append(
-                        f"iter={iteration} stop=no_improvement coverage={second_cover:.3f}"
-                    )
-                    if fallback_scale_count is None:
-                        fallback_scale_count = len(eligible) // 2
-                    else:
-                        fallback_scale_count //= 2
-                    if fallback_scale_count <= 0:
+                    if not _fallback_after_unsuccessful_rough_solve("no_improvement"):
                         break
                     continue
 
@@ -3705,7 +3680,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Primary output format. Use 'both' for JPG and PDF.",
     )
     p.add_argument(
+        "--maxpage",
         "--pages",
+        dest="maxpage",
         type=int,
         default=None,
         help="Stop after the first N completed pages. Must be >=1. Omit for all pages.",
@@ -3851,6 +3828,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help="Read resume artifacts from this out dir instead of --out.",
     )
+    p.add_argument(
+        "--resume-page",
+        type=int,
+        default=None,
+        help=(
+            "Reprocess the resumed phase starting with this 1-based page number "
+            "instead of the first missing page."
+        ),
+    )
 
     p.add_argument(
         "--print-requirements",
@@ -3871,6 +3857,23 @@ def _apply_page_limit(
         return []
 
     return pages[:max_pages]
+
+
+def _resume_prefix_page_count(
+    resume_page: int | None, existing_page_count: int, phase_name: str
+) -> int:
+    if resume_page is None:
+        return existing_page_count
+    if resume_page < 1:
+        raise ValueError(f"--resume-page must be >= 1 (got {resume_page})")
+
+    max_resume_page = existing_page_count + 1
+    if resume_page > max_resume_page:
+        raise ValueError(
+            f"--resume-page {resume_page} is out of range for --resume {phase_name} "
+            f"(saved pages={existing_page_count}; allowed range 1-{max_resume_page})"
+        )
+    return resume_page - 1
 
 
 def _plan_regular_pages(
@@ -4001,10 +4004,13 @@ def main(argv: list[str]) -> int:
     cfg.debug_overlay = args.debug_overlay
     cfg.render = args.render
     cfg.checkpoint_dir = out_dir
-    if args.pages is not None and args.pages < 1:
-        print(f"Error: --pages must be >= 1 (got {args.pages})", file=sys.stderr)
+    if args.maxpage is not None and args.maxpage < 1:
+        print(f"Error: --maxpage must be >= 1 (got {args.maxpage})", file=sys.stderr)
         return 1
     resume_mode = args.resume
+    if args.resume_page is not None and resume_mode is None:
+        print("Error: --resume-page requires --resume", file=sys.stderr)
+        return 1
     resume_artifact_dir = _resume_artifact_dir_from_args(args.resume_out, out_dir)
 
     plan_path = out_dir / "plan.jsonl"
@@ -4028,6 +4034,8 @@ def main(argv: list[str]) -> int:
     resume_final_complete = False
     resume_final_header: dict[str, Any] | None = None
     resume_final_path: Path | None = None
+    resume_plan_prefix_count: int | None = None
+    resume_final_prefix_count: int | None = None
 
     if resume_mode == "rough":
         resume_plan_path = resume_artifact_dir / "plan.jsonl"
@@ -4043,6 +4051,13 @@ def main(argv: list[str]) -> int:
             f"(pages={len(resume_plan_pages)}, photos={sum(len(pg.placements) for pg in resume_plan_pages)})",
             file=sys.stderr,
         )
+        try:
+            resume_plan_prefix_count = _resume_prefix_page_count(
+                args.resume_page, len(resume_plan_pages), "rough"
+            )
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
     elif resume_mode == "final":
         resume_final_candidate = resume_artifact_dir / "final.jsonl"
         if resume_final_candidate.exists():
@@ -4059,7 +4074,17 @@ def main(argv: list[str]) -> int:
                 f"(pages={len(resume_final_pages)}, photos={sum(len(pg.placements) for pg in resume_final_pages)})",
                 file=sys.stderr,
             )
-            if not resume_final_complete:
+            try:
+                resume_final_prefix_count = _resume_prefix_page_count(
+                    args.resume_page, len(resume_final_pages), "final"
+                )
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+            if (
+                not resume_final_complete
+                or resume_final_prefix_count < len(resume_final_pages)
+            ):
                 resume_plan_path = resume_artifact_dir / "plan.jsonl"
                 try:
                     resume_plan_pages, resume_plan_complete, resume_plan_header = (
@@ -4087,6 +4112,13 @@ def main(argv: list[str]) -> int:
                     print(f"Error: {e}", file=sys.stderr)
                     return 1
         else:
+            try:
+                resume_final_prefix_count = _resume_prefix_page_count(
+                    args.resume_page, 0, "final"
+                )
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
             resume_plan_path = resume_artifact_dir / "plan.jsonl"
             try:
                 resume_plan_pages, resume_plan_complete, resume_plan_header = (
@@ -4246,7 +4278,7 @@ def main(argv: list[str]) -> int:
             regular_metas_set,
             cfg,
             seed=int(args.seed),
-            max_pages=args.pages,
+            max_pages=args.maxpage,
             rough_time=rough_time,
             on_committed_page=lambda page, idx: append_plan_page_jsonl(
                 plan_path, page, idx
@@ -4257,20 +4289,27 @@ def main(argv: list[str]) -> int:
     else:
         if resume_mode == "rough":
             assert resume_plan_path is not None
+            assert resume_plan_prefix_count is not None
+            original_plan_page_count = len(resume_plan_pages)
+            resume_plan_pages = list(resume_plan_pages[:resume_plan_prefix_count])
             selected_ids = {
                 pl.photo_id
                 for page in resume_plan_pages
                 for pl in page.placements
             }
-            if resume_plan_path != plan_path:
+            needs_rough_replan = (
+                resume_plan_prefix_count < original_plan_page_count
+                or not resume_plan_complete
+            )
+            if resume_plan_path != plan_path or needs_rough_replan:
                 _write_plan_jsonl_artifact(
                     plan_path,
                     resume_plan_pages,
                     cfg=cfg,
                     stage_page_time=(resume_plan_header or {}).get("stage_page_time"),
-                    complete=resume_plan_complete,
+                    complete=resume_plan_complete and not needs_rough_replan,
                 )
-            if not resume_plan_complete:
+            if needs_rough_replan:
                 if rough_time > 0.0 and not rough_stats_path.exists():
                     _initialize_jsonl_artifact(
                         rough_stats_path,
@@ -4285,7 +4324,9 @@ def main(argv: list[str]) -> int:
                     remaining_regular,
                     cfg,
                     seed=int(args.seed),
-                    max_pages=None if args.pages is None else max(0, args.pages - len(resume_plan_pages)),
+                    max_pages=None
+                    if args.maxpage is None
+                    else max(0, args.maxpage - len(resume_plan_pages)),
                     rough_time=rough_time,
                     on_committed_page=lambda page, idx: append_plan_page_jsonl(
                         plan_path, page, idx
@@ -4321,42 +4362,54 @@ def main(argv: list[str]) -> int:
         print("No pages produced.", file=sys.stderr)
         return 1
 
-    regular_pages = _apply_page_limit(regular_pages, args.pages)
+    regular_pages = _apply_page_limit(regular_pages, args.maxpage)
     if resume_final_pages:
-        resume_final_pages = _apply_page_limit(resume_final_pages, args.pages)
+        resume_final_pages = _apply_page_limit(resume_final_pages, args.maxpage)
 
-    if resume_final_complete:
-        if resume_final_path is not None and resume_final_path != final_path:
+    final_stage_time = final_time
+    if resume_final_pages and final_stage_time <= 0.0:
+        final_stage_time = float((resume_final_header or {}).get("stage_page_time", 1.0))
+
+    final_prefix_pages = list(resume_final_pages)
+    if resume_mode == "final" and resume_final_prefix_count is not None:
+        final_prefix_pages = list(
+            resume_final_pages[: min(resume_final_prefix_count, len(resume_final_pages))]
+        )
+
+    remaining_pages = regular_pages[len(final_prefix_pages) :]
+    if not remaining_pages:
+        if (
+            resume_final_path is None
+            or resume_final_path != final_path
+            or resume_final_pages != final_prefix_pages
+            or not resume_final_complete
+        ):
             _write_final_jsonl_artifact(
                 final_path,
-                resume_final_pages,
+                final_prefix_pages,
                 cfg=cfg,
-                stage_page_time=(resume_final_header or {}).get("stage_page_time"),
+                stage_page_time=final_stage_time,
                 complete=True,
             )
-        regular_pages = resume_final_pages
+        regular_pages = final_prefix_pages
     else:
-        final_stage_time = final_time
-        if resume_final_pages and final_stage_time <= 0.0:
-            final_stage_time = float(
-                (resume_final_header or {}).get("stage_page_time", 1.0)
-            )
-
-        if resume_final_path is None or resume_final_path != final_path:
+        if (
+            resume_final_path is None
+            or resume_final_path != final_path
+            or resume_final_pages != final_prefix_pages
+            or resume_final_complete
+        ):
             _write_final_jsonl_artifact(
                 final_path,
-                resume_final_pages,
+                final_prefix_pages,
                 cfg=cfg,
                 stage_page_time=final_stage_time,
                 complete=False,
             )
-            final_prefix_pages = list(resume_final_pages)
             final_target_path = final_path
         else:
-            final_prefix_pages = list(resume_final_pages)
             final_target_path = resume_final_path
 
-        remaining_pages = regular_pages[len(final_prefix_pages) :]
         if final_stage_time > 0.0 and remaining_pages:
             new_final_pages = reflow_pages_with_page_time(
                 remaining_pages,
@@ -4378,10 +4431,9 @@ def main(argv: list[str]) -> int:
                 append_final_page_jsonl(final_target_path, page, idx)
 
         regular_pages = final_prefix_pages + new_final_pages
-        if not resume_final_complete:
-            _append_jsonl_complete(final_target_path, page_count=len(regular_pages))
+        _append_jsonl_complete(final_target_path, page_count=len(regular_pages))
 
-    pages = list(_apply_page_limit(regular_pages, args.pages))
+    pages = list(_apply_page_limit(regular_pages, args.maxpage))
 
     if use_heros and heroes:
         all_photo_map = {p.id: p for p in regular_metas_set + heroes}

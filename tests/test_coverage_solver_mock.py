@@ -138,7 +138,7 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_s
 
     result_pages = reflow_pages_with_page_time([mock_page], photo_lookup, cfg)
 
-    assert solver_calls["solve"] == 2
+    assert solver_calls["solve"] == 1
     assert solver_calls["embiggen"] == 1
     assert result_pages == [mock_page]
     expected = _coverage_ratio_for_page(mock_page, cfg)
@@ -189,15 +189,15 @@ def test_reflow_runs_two_rounds_for_incomplete_coverage(
 
     result_pages = reflow_pages_with_page_time([first], photo_lookup, cfg)
 
-    assert counts["solve"] == 4
-    assert counts["embiggen"] == 2
-    assert len(coverages) == 2
+    assert counts["solve"] == 2
+    assert counts["embiggen"] == 1
+    assert len(coverages) == 1
     expected_base_cover = calculate_page_coverage(first, cfg)
     for observed in coverages:
         assert observed == pytest.approx(expected_base_cover)
-    assert result_pages[0] == third
+    assert result_pages[0] == second
     assert calculate_page_coverage(result_pages[0], cfg) == pytest.approx(
-        _coverage_ratio_for_page(third, cfg)
+        _coverage_ratio_for_page(second, cfg)
     )
 
 
@@ -243,7 +243,7 @@ def test_reflow_uses_single_coverage_definition_with_mocked_single_page_solver_c
 
     result_pages = reflow_pages_with_page_time([mock_page], photo_lookup, cfg)
 
-    assert solver_calls["solve"] == 2
+    assert solver_calls["solve"] == 1
     assert solver_calls["embiggen"] == 1
     assert result_pages == [mock_page]
     expected = _coverage_ratio_for_page(mock_page, cfg)
@@ -289,8 +289,8 @@ def test_reflow_debug_reports_two_round_coverage(
     reflow_pages_with_page_time([first], photo_lookup, cfg)
     out = capsys.readouterr().out
 
-    assert counts["solve"] == 4
+    assert counts["solve"] == 2
     assert "Page 1: reflow_iter loop start: fixed reverse_scale=" in out
     assert "Page 1: iter 1: solve=" in out
-    assert f"Page 1: iter 1: solve={calculate_page_coverage(second, cfg):.3f}" in out
-    assert f"Page 1: iter 2: solve={calculate_page_coverage(third, cfg):.3f}" in out
+    assert f"Page 1: iter 1: solve={calculate_page_coverage(first, cfg):.3f}" in out
+    assert "Page 1: iter 1: no improvement" in out

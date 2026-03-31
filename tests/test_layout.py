@@ -375,9 +375,9 @@ def test_parse_args_debug_and_debug_overlay_flags():
     assert args.debug_overlay is True
 
 
-def test_parse_args_pages_flag():
-    args = parse_args(["/tmp", "--pages", "3"])
-    assert args.pages == 3
+def test_parse_args_maxpage_flag():
+    args = parse_args(["/tmp", "--maxpage", "3"])
+    assert args.maxpage == 3
 
 
 def test_parse_args_rough_final_zero_defaults_to_lower_bound_mode():
@@ -580,12 +580,11 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
     cfg = Config()
     photo = make_test_photo(1)
     page = make_lb_page([photo])
-    page_a = make_lb_page([photo])
     page_b = make_lb_page([photo])
     page_c = make_lb_page([photo])
     photo_lookup = {photo.id: photo}
-    solve_results = iter([[page_a], [page_b], [page_c]])
-    coverage_values = iter([0.90, 0.95, 0.95, 0.94, 0.94, 0.96, 0.96, 0.96])
+    solve_results = iter([[page_b], [page_c], [page_c], [page_c]])
+    coverage_values = iter([0.90, 0.95, 0.96, 0.96, 0.96, 0.96, 0.96, 0.96, 0.96, 0.96])
 
     monkeypatch.setattr(
         collage,
@@ -620,15 +619,14 @@ def test_reflow_pages_with_page_time_writes_detailed_page_logs(
     ]
 
     assert "incoming coverage=0.900" in log_text
-    assert "rough_local_solve coverage=0.950" in log_text
+    assert "rough_local_solve skipped; using incoming layout as baseline" in log_text
     assert "scale_ratio=" in log_text
     assert "final_solve coverage=0.960" in log_text
     assert "output coverage=0.960" in log_text
-    assert [record["stage"] for record in log_records] == [
-        "rough_local_solve",
-        "reflow_iter_solve",
-        "final_solve",
-    ]
+    assert [record["stage"] for record in log_records[:-1]] == [
+        "reflow_iter_solve"
+    ] * (len(log_records) - 1)
+    assert log_records[-1]["stage"] == "final_solve"
 
 
 def test_parse_args_heros_flag_defaults_off():
@@ -659,6 +657,17 @@ def test_parse_args_resume_out():
     args = parse_args(["/tmp", "--resume", "final", "--resume-out", "saved"])
     assert args.resume == "final"
     assert args.resume_out == "saved"
+
+
+def test_parse_args_resume_page():
+    args = parse_args(["/tmp", "--resume", "rough", "--resume-page", "3"])
+    assert args.resume == "rough"
+    assert args.resume_page == 3
+
+
+def test_main_rejects_resume_page_without_resume(tmp_path: Path):
+    rc = collage.main([str(tmp_path), "--resume-page", "2"])
+    assert rc == 1
 
 
 def test_main_with_resume_final_runs_final_reflow(
@@ -1054,6 +1063,98 @@ def test_main_with_resume_rough_restarts_final_even_when_final_exists(
     assert len(pages) == 2
 
 
+def test_main_with_resume_rough_resume_page_replans_from_requested_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    p0 = make_test_photo(0)
+    p1 = make_test_photo(1)
+    p2 = make_test_photo(2)
+    saved_pages = [make_lb_page([p0]), make_lb_page([p1]), make_lb_page([p2])]
+    replanned_pages = [make_lb_page([p1]), make_lb_page([p2])]
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    out_dir = tmp_path / "out"
+    write_plan_jsonl(resume_dir / "plan.jsonl", cfg, saved_pages)
+
+    called: dict[str, Any] = {}
+
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([p0, p1, p2], [], [p0, p1, p2]),
+    )
+
+    def fake_plan_regular_pages(
+        photos_arg: list[Photo],
+        cfg: Config,
+        seed: int,
+        max_pages: int | None,
+        rough_time: float,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        on_rough_attempt: Callable[[dict[str, Any]], None] | None = None,
+        page_index_offset: int = 0,
+    ) -> list[PageLayout]:
+        _ = (cfg, seed, rough_time, on_rough_attempt)
+        called["planned_photo_ids"] = [photo.id for photo in photos_arg]
+        called["max_pages"] = max_pages
+        called["page_index_offset"] = page_index_offset
+        if on_committed_page is not None:
+            for idx, page in enumerate(replanned_pages):
+                on_committed_page(page, page_index_offset + idx)
+        return replanned_pages
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
+    ) -> list[PageLayout]:
+        _ = (photo_lookup, cfg, page_time, rough_time, log_dir, page_index_offset)
+        called["reflow_input_ids"] = [
+            [pl.photo_id for pl in page.placements] for page in pages_arg
+        ]
+        if on_committed_page is not None:
+            for idx, page in enumerate(pages_arg):
+                on_committed_page(page, idx)
+        return pages_arg
+
+    monkeypatch.setattr(collage, "_plan_regular_pages", fake_plan_regular_pages)
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            "rough",
+            "--resume-page",
+            "2",
+            "--resume-out",
+            str(resume_dir),
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    assert called["planned_photo_ids"] == [p1.id, p2.id]
+    assert called["max_pages"] is None
+    assert called["page_index_offset"] == 1
+    assert called["reflow_input_ids"] == [[p0.id], [p1.id], [p2.id]]
+    pages, complete, _ = load_plan_pages_from_jsonl(out_dir / "plan.jsonl", Config())
+    assert complete is True
+    assert [[pl.photo_id for pl in page.placements] for page in pages] == [
+        [p0.id],
+        [p1.id],
+        [p2.id],
+    ]
+
+
 def test_main_with_partial_final_resume_only_reflows_remaining_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1128,6 +1229,78 @@ def test_main_with_partial_final_resume_only_reflows_remaining_pages(
     pages, complete, _ = load_final_pages_from_jsonl(out_dir / "final.jsonl", Config())
     assert complete is True
     assert len(pages) == 2
+
+
+def test_main_with_resume_final_resume_page_reflows_from_requested_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    p0 = make_test_photo(0)
+    p1 = make_test_photo(1)
+    p2 = make_test_photo(2)
+    plan_pages = [make_lb_page([p0]), make_lb_page([p1]), make_lb_page([p2])]
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    out_dir = tmp_path / "out"
+    write_plan_jsonl(resume_dir / "plan.jsonl", cfg, plan_pages)
+    write_final_jsonl(resume_dir / "final.jsonl", cfg, plan_pages)
+
+    called: dict[str, Any] = {}
+    reflow_result = [make_lb_page([p1]), make_lb_page([p2])]
+
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([p0, p1, p2], [], [p0, p1, p2]),
+    )
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
+    ) -> list[PageLayout]:
+        _ = (photo_lookup, cfg, page_time, rough_time, log_dir)
+        called["pages_arg_ids"] = [
+            [pl.photo_id for pl in page.placements] for page in pages_arg
+        ]
+        called["page_index_offset"] = page_index_offset
+        if on_committed_page is not None:
+            for idx, page in enumerate(reflow_result):
+                on_committed_page(page, idx)
+        return reflow_result
+
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            "final",
+            "--resume-page",
+            "2",
+            "--resume-out",
+            str(resume_dir),
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    assert called["pages_arg_ids"] == [[p1.id], [p2.id]]
+    assert called["page_index_offset"] == 1
+    pages, complete, _ = load_final_pages_from_jsonl(out_dir / "final.jsonl", Config())
+    assert complete is True
+    assert [[pl.photo_id for pl in page.placements] for page in pages] == [
+        [p0.id],
+        [p1.id],
+        [p2.id],
+    ]
 
 
 def test_find_optimal_insertion_minimizes_adjacent_sort_distance():
@@ -1535,7 +1708,7 @@ class TestCoverageAndReflow:
         assert embiggen_calls["count"] >= 1
         assert len(result_pages) == 1
 
-    def test_reflow_skips_iterative_loop_when_first_pass_hits_target_coverage(
+    def test_reflow_skips_iterative_loop_when_incoming_layout_hits_target_coverage(
         self, default_config: Config
     ):
         cfg = default_config
@@ -1565,8 +1738,6 @@ class TestCoverageAndReflow:
         threshold = collage.REFLOW_TARGET_COVERAGE
         coverage_values = iter(
             [
-                0.95,
-                threshold + 0.0005,
                 threshold + 0.0005,
                 threshold + 0.0006,
                 threshold + 0.0006,
@@ -1590,22 +1761,25 @@ class TestCoverageAndReflow:
         finally:
             monkeypatch.undo()
 
-        assert solve_calls["count"] == 2
+        assert solve_calls["count"] == 1
         assert embiggen_calls["count"] == 0
         assert len(result_pages) == 1
 
-    def test_reflow_continues_with_incoming_layout_when_first_rough_solve_fails(
+    def test_reflow_retries_with_smaller_target_subset_after_rough_solve_failure(
         self, default_config: Config
     ):
         cfg = default_config
-        photo = make_test_photo(1, outer_w_grid=20, outer_h_grid=16)
-        incoming_page = make_lb_page([photo])
-        improved_page = make_lb_page([photo])
-        final_page = make_lb_page([photo])
-        photo_lookup = {photo.id: photo}
+        photos = [
+            make_test_photo(i, outer_w_grid=20, outer_h_grid=16)
+            for i in range(4)
+        ]
+        incoming_page = make_lb_page(photos)
+        improved_page = make_lb_page(photos)
+        final_page = make_lb_page(photos)
+        photo_lookup = {photo.id: photo for photo in photos}
 
         solve_calls = {"count": 0}
-        embiggen_calls = {"count": 0}
+        embiggen_targets: list[set[int] | None] = []
 
         def fake_solve(_photos: list[Photo], _cfg: Config) -> list[PageLayout]:
             solve_calls["count"] += 1
@@ -1617,24 +1791,40 @@ class TestCoverageAndReflow:
 
         def fake_embiggen(
             photos_input: list[Photo],
-            _cfg: Config,
+            cfg_arg: Config,
             _covered_ratio: float,
             debug: bool = False,
             page_no: int = 0,
             reverse_scale: float | None = None,
             target_indices: set[int] | None = None,
         ) -> tuple[list[Photo], bool]:
-            embiggen_calls["count"] += 1
-            if embiggen_calls["count"] == 1:
-                return photos_input, True
-            return photos_input, False
+            _ = (debug, page_no, reverse_scale)
+            embiggen_targets.append(
+                None if target_indices is None else set(target_indices)
+            )
+            target_ids = (
+                {photo.id for photo in photos_input}
+                if target_indices is None
+                else set(target_indices)
+            )
+            return (
+                [
+                    (
+                        collage._scaled_page_photo(photo, cfg_arg, 1.1)
+                        if photo.id in target_ids
+                        else photo
+                    )
+                    for photo in photos_input
+                ],
+                True,
+            )
 
         def fake_coverage(page: PageLayout, _cfg: Config) -> float:
             if page is incoming_page:
                 return 0.50
             if page is improved_page:
-                return 0.70
-            return 0.70
+                return 1.0
+            return 1.0
 
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(collage, "_solve_single_page_with_budget", fake_solve)
@@ -1654,7 +1844,7 @@ class TestCoverageAndReflow:
             monkeypatch.undo()
 
         assert solve_calls["count"] == 3
-        assert embiggen_calls["count"] == 2
+        assert embiggen_targets == [None, {0, 1}]
         assert len(result_pages) == 1
         assert result_pages[0] is final_page
 

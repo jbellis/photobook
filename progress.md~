@@ -1,0 +1,25 @@
+# 3-8-26
+
+## Margins
+
+Double margins next to each other look super ugly. attempted fix by making margin much narrower.
+
+Turns out that margin was hiding a multitude of sins, it's pretty bad now. (out_photobook_12_40_2)
+
+Do we try to fix this? Or go back and try to patch the double margin issue? (out_photobook_20)
+
+## throwaway
+
+Stashed some TQDM code that went sideways what we want is a progress bar by photo count
+
+# Bug?
+
+Seems to be something that kills processing partway through
+
+## Rough planning
+We did establish that ~12 is about optimal for rough planning.
+
+At 15s we got 79 pages
+At 20s we got 79 pages
+At 10s we got 80 pages
+
