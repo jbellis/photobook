@@ -562,6 +562,399 @@ def test_reflow_pages_with_page_time_emits_progress_bar_when_debug_disabled(
     assert created[0].closed is True
 
 
+def test_anchor_sparse_page_to_top_outer_edge_respects_page_parity(default_config: Config):
+    cfg = default_config
+    placements = [
+        Placement(
+            photo_id=1,
+            path="/test/photo.jpg",
+            face_count=0,
+            outer=GridRect(20, 15, 10, 8),
+            inner=GridRect(20, 15, 10, 8),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=80,
+            occluded_area_est=0,
+        ),
+        Placement(
+            photo_id=2,
+            path="/test/photo2.jpg",
+            face_count=0,
+            outer=GridRect(35, 18, 12, 8),
+            inner=GridRect(35, 18, 12, 8),
+            face_rects_page=[],
+            face_safe_rects_page=[],
+            inner_area=96,
+            occluded_area_est=0,
+        ),
+    ]
+    page = PageLayout(placements)
+    live = collage.PageState(cfg).live_rect()
+
+    odd_page = collage._anchor_sparse_page_to_top_outer_edge(page, cfg, page_num=1)
+    even_page = collage._anchor_sparse_page_to_top_outer_edge(page, cfg, page_num=2)
+
+    assert min(pl.inner.x for pl in odd_page.placements) == live.x
+    assert min(pl.inner.y for pl in odd_page.placements) == live.y
+    assert max(pl.inner.x2 for pl in even_page.placements) == live.x2
+    assert min(pl.inner.y for pl in even_page.placements) == live.y
+
+
+def test_last_page_binpack_dpi_limited_skips_optimizer(monkeypatch: pytest.MonkeyPatch):
+    cfg = Config()
+    first_photo = make_test_photo(1)
+    last_photo = make_test_photo(2)
+    last_photo_b = make_test_photo(3)
+    first_page = make_lb_page([first_photo])
+    last_page = make_lb_page([last_photo, last_photo_b])
+    photo_lookup = {photo.id: photo for photo in [first_photo, last_photo, last_photo_b]}
+    bootstrap_layout = make_lb_page([last_photo, last_photo_b])
+    solve_calls = {"count": 0}
+
+    def fake_bootstrap(
+        page_photos: list[Photo], _cfg: Config, page_num: int
+    ) -> collage._LastPageBinpackBootstrapResult | None:
+        if page_num != 2:
+            return None
+        assert [photo.id for photo in page_photos] == [last_photo.id, last_photo_b.id]
+        return collage._LastPageBinpackBootstrapResult(
+            layout=bootstrap_layout,
+            photos=page_photos,
+            dpi_limited=True,
+            log_lines=["last_page_binpack seed=success"],
+            layout_records=[],
+        )
+
+    def fake_run_reflow(*_args: Any, **_kwargs: Any) -> collage._ReflowPagePassResult:
+        solve_calls["count"] += 1
+        return collage._ReflowPagePassResult(
+            layout=first_page,
+            coverage=1.0,
+            photos=[first_photo],
+            pass_no=1,
+            attempt=0,
+            phase_label=None,
+            entered_shrink_loop=False,
+            final_solve_attempted=False,
+            log_lines=[],
+            layout_records=[],
+        )
+
+    monkeypatch.setattr(collage, "_bootstrap_last_page_binpack_growth", fake_bootstrap)
+    monkeypatch.setattr(collage, "_run_reflow_page_pass", fake_run_reflow)
+
+    result = reflow_pages_with_page_time(
+        [first_page, last_page],
+        photo_lookup,
+        cfg,
+        page_time=0.1,
+        rough_time=0.1,
+        page_numbers=[1, 2],
+    )
+
+    assert result == [first_page, bootstrap_layout]
+    assert solve_calls["count"] == 1
+
+
+def test_last_page_binpack_success_hands_off_to_grow_only_reflow(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    first_photo = make_test_photo(1)
+    last_photo = make_test_photo(2)
+    last_photo_b = make_test_photo(3)
+    first_page = make_lb_page([first_photo])
+    last_page = make_lb_page([last_photo, last_photo_b])
+    seeded_layout = make_lb_page([last_photo, last_photo_b])
+    grown_photo = grown_test_photo(last_photo)
+    grown_photo_b = grown_test_photo(last_photo_b)
+    final_layout = make_lb_page([grown_photo, grown_photo_b])
+    photo_lookup = {photo.id: photo for photo in [first_photo, last_photo, last_photo_b]}
+    reflow_calls: list[dict[str, Any]] = []
+
+    def fake_bootstrap(
+        page_photos: list[Photo], _cfg: Config, page_num: int
+    ) -> collage._LastPageBinpackBootstrapResult | None:
+        if page_num != 2:
+            return None
+        return collage._LastPageBinpackBootstrapResult(
+            layout=seeded_layout,
+            photos=[grown_photo, grown_photo_b],
+            dpi_limited=False,
+            log_lines=["last_page_binpack seed=success"],
+            layout_records=[],
+        )
+
+    def fake_run_reflow(
+        page: PageLayout,
+        page_photos: list[Photo],
+        _cfg: Config,
+        *,
+        grow_only: bool = False,
+        page_num: int,
+        rough_solve_time: float,
+        final_solve_time: float,
+        reflow_progress: Any = None,
+        pass_no: int = 1,
+    ) -> collage._ReflowPagePassResult:
+        _ = (rough_solve_time, final_solve_time, reflow_progress)
+        reflow_calls.append(
+            {
+                "page_num": page_num,
+                "grow_only": grow_only,
+                "page": page,
+                "photo_ids": [photo.id for photo in page_photos],
+                "pass_no": pass_no,
+            }
+        )
+        if page_num == 1:
+            return collage._ReflowPagePassResult(
+                layout=first_page,
+                coverage=1.0,
+                photos=[first_photo],
+                pass_no=pass_no,
+                attempt=0,
+                phase_label=None,
+                entered_shrink_loop=False,
+                final_solve_attempted=False,
+                log_lines=[],
+                layout_records=[],
+            )
+        return collage._ReflowPagePassResult(
+            layout=final_layout,
+            coverage=1.0,
+            photos=page_photos,
+            pass_no=pass_no,
+            attempt=1,
+            phase_label="grow",
+            entered_shrink_loop=False,
+            final_solve_attempted=False,
+            log_lines=[],
+            layout_records=[],
+        )
+
+    monkeypatch.setattr(collage, "_bootstrap_last_page_binpack_growth", fake_bootstrap)
+    monkeypatch.setattr(collage, "_run_reflow_page_pass", fake_run_reflow)
+
+    result = reflow_pages_with_page_time(
+        [first_page, last_page],
+        photo_lookup,
+        cfg,
+        page_time=0.1,
+        rough_time=0.1,
+        page_numbers=[1, 2],
+    )
+
+    assert result == [first_page, final_layout]
+    assert reflow_calls[0]["page_num"] == 1
+    assert reflow_calls[0]["grow_only"] is False
+    assert reflow_calls[1]["page_num"] == 2
+    assert reflow_calls[1]["grow_only"] is True
+    assert reflow_calls[1]["page"] is seeded_layout
+    assert reflow_calls[1]["photo_ids"] == [grown_photo.id, grown_photo_b.id]
+
+
+def test_last_page_binpack_runs_for_sparse_last_page_with_three_photos(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    first_photo = make_test_photo(1)
+    last_photo_a = make_test_photo(2)
+    last_photo_b = make_test_photo(3)
+    last_photo_c = make_test_photo(4)
+    first_page = make_lb_page([first_photo])
+    last_page = make_lb_page([last_photo_a, last_photo_b, last_photo_c])
+    seeded_layout = make_lb_page([last_photo_a, last_photo_b, last_photo_c])
+    photo_lookup = {
+        photo.id: photo
+        for photo in [first_photo, last_photo_a, last_photo_b, last_photo_c]
+    }
+    bootstrap_calls: list[tuple[int, list[int]]] = []
+    reflow_calls: list[dict[str, Any]] = []
+
+    def fake_bootstrap(
+        page_photos: list[Photo], _cfg: Config, page_num: int
+    ) -> collage._LastPageBinpackBootstrapResult | None:
+        bootstrap_calls.append((page_num, [photo.id for photo in page_photos]))
+        if page_num != 2:
+            return None
+        return collage._LastPageBinpackBootstrapResult(
+            layout=seeded_layout,
+            photos=page_photos,
+            dpi_limited=False,
+            log_lines=["last_page_binpack seed=success"],
+            layout_records=[],
+        )
+
+    def fake_run_reflow(
+        page: PageLayout,
+        page_photos: list[Photo],
+        _cfg: Config,
+        *,
+        grow_only: bool = False,
+        page_num: int,
+        rough_solve_time: float,
+        final_solve_time: float,
+        reflow_progress: Any = None,
+        pass_no: int = 1,
+    ) -> collage._ReflowPagePassResult:
+        _ = (rough_solve_time, final_solve_time, reflow_progress)
+        reflow_calls.append(
+            {
+                "page_num": page_num,
+                "grow_only": grow_only,
+                "page": page,
+                "photo_ids": [photo.id for photo in page_photos],
+                "pass_no": pass_no,
+            }
+        )
+        if page_num == 1:
+            return collage._ReflowPagePassResult(
+                layout=first_page,
+                coverage=1.0,
+                photos=[first_photo],
+                pass_no=pass_no,
+                attempt=0,
+                phase_label=None,
+                entered_shrink_loop=False,
+                final_solve_attempted=False,
+                log_lines=[],
+                layout_records=[],
+            )
+        return collage._ReflowPagePassResult(
+            layout=seeded_layout,
+            coverage=1.0,
+            photos=page_photos,
+            pass_no=pass_no,
+            attempt=1,
+            phase_label="grow",
+            entered_shrink_loop=False,
+            final_solve_attempted=False,
+            log_lines=[],
+            layout_records=[],
+        )
+
+    monkeypatch.setattr(collage, "_bootstrap_last_page_binpack_growth", fake_bootstrap)
+    monkeypatch.setattr(collage, "_run_reflow_page_pass", fake_run_reflow)
+
+    result = reflow_pages_with_page_time(
+        [first_page, last_page],
+        photo_lookup,
+        cfg,
+        page_time=0.1,
+        rough_time=0.1,
+        page_numbers=[1, 2],
+    )
+
+    assert result == [first_page, seeded_layout]
+    assert bootstrap_calls == [
+        (2, [last_photo_a.id, last_photo_b.id, last_photo_c.id])
+    ]
+    assert reflow_calls[1]["page_num"] == 2
+    assert reflow_calls[1]["grow_only"] is True
+    assert reflow_calls[1]["page"] is seeded_layout
+    assert reflow_calls[1]["photo_ids"] == [
+        last_photo_a.id,
+        last_photo_b.id,
+        last_photo_c.id,
+    ]
+
+
+def test_last_page_binpack_runs_for_last_page_without_photo_count_gate(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = Config()
+    first_photo = make_test_photo(1)
+    last_photos = [make_test_photo(i) for i in range(2, 6)]
+    first_page = make_lb_page([first_photo])
+    last_page = make_lb_page(last_photos)
+    seeded_layout = make_lb_page(last_photos)
+    photo_lookup = {photo.id: photo for photo in [first_photo, *last_photos]}
+    bootstrap_calls: list[tuple[int, list[int]]] = []
+    reflow_calls: list[dict[str, Any]] = []
+
+    def fake_bootstrap(
+        page_photos: list[Photo], _cfg: Config, page_num: int
+    ) -> collage._LastPageBinpackBootstrapResult | None:
+        bootstrap_calls.append((page_num, [photo.id for photo in page_photos]))
+        if page_num != 2:
+            return None
+        return collage._LastPageBinpackBootstrapResult(
+            layout=seeded_layout,
+            photos=page_photos,
+            dpi_limited=False,
+            log_lines=["last_page_binpack seed=success"],
+            layout_records=[],
+        )
+
+    def fake_run_reflow(
+        page: PageLayout,
+        page_photos: list[Photo],
+        _cfg: Config,
+        *,
+        grow_only: bool = False,
+        page_num: int,
+        rough_solve_time: float,
+        final_solve_time: float,
+        reflow_progress: Any = None,
+        pass_no: int = 1,
+    ) -> collage._ReflowPagePassResult:
+        _ = (rough_solve_time, final_solve_time, reflow_progress)
+        reflow_calls.append(
+            {
+                "page_num": page_num,
+                "grow_only": grow_only,
+                "page": page,
+                "photo_ids": [photo.id for photo in page_photos],
+                "pass_no": pass_no,
+            }
+        )
+        if page_num == 1:
+            return collage._ReflowPagePassResult(
+                layout=first_page,
+                coverage=1.0,
+                photos=[first_photo],
+                pass_no=pass_no,
+                attempt=0,
+                phase_label=None,
+                entered_shrink_loop=False,
+                final_solve_attempted=False,
+                log_lines=[],
+                layout_records=[],
+            )
+        return collage._ReflowPagePassResult(
+            layout=seeded_layout,
+            coverage=1.0,
+            photos=page_photos,
+            pass_no=pass_no,
+            attempt=1,
+            phase_label="grow",
+            entered_shrink_loop=False,
+            final_solve_attempted=False,
+            log_lines=[],
+            layout_records=[],
+        )
+
+    monkeypatch.setattr(collage, "_bootstrap_last_page_binpack_growth", fake_bootstrap)
+    monkeypatch.setattr(collage, "_run_reflow_page_pass", fake_run_reflow)
+
+    result = reflow_pages_with_page_time(
+        [first_page, last_page],
+        photo_lookup,
+        cfg,
+        page_time=0.1,
+        rough_time=0.1,
+        page_numbers=[1, 2],
+    )
+
+    assert result == [first_page, seeded_layout]
+    assert bootstrap_calls == [(2, [photo.id for photo in last_photos])]
+    assert reflow_calls[1]["page_num"] == 2
+    assert reflow_calls[1]["grow_only"] is True
+    assert reflow_calls[1]["page"] is seeded_layout
+    assert reflow_calls[1]["photo_ids"] == [photo.id for photo in last_photos]
+
+
 def test_reflow_pages_with_page_time_suppresses_progress_bar_when_debug_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1224,12 +1617,14 @@ def test_reflow_skips_final_when_rough_already_hits_target(
     assert "final reflow final-solve-needed: 0" in err
 
 
-def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
+def test_reflow_retries_once_with_relaxed_constraints_when_final_stays_under_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ):
     cfg = Config()
+    normal_overlap = 0.2
+    cfg.overlap_max = normal_overlap
     photo = make_test_photo(1, outer_w_grid=24, outer_h_grid=16)
     incoming_page = make_lb_page([photo])
     shrink_first = make_lb_page([photo])
@@ -1238,6 +1633,7 @@ def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
     final_second = make_lb_page([photo])
     photo_lookup = {photo.id: photo}
     solve_times: list[float] = []
+    solve_cfgs: list[Config] = []
     embiggen_coverages: list[float] = []
     solve_results = iter([[shrink_first], [final_first], [shrink_second], [final_second]])
 
@@ -1252,6 +1648,7 @@ def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
     monkeypatch.setattr(collage, "_max_scale_to_keep_300_dpi", lambda *_args, **_kwargs: 2.0)
 
     def fake_solve(_photos: list[Photo], cfg_arg: Config) -> list[PageLayout]:
+        solve_cfgs.append(cfg_arg)
         solve_times.append(cfg_arg.page_time)
         return next(solve_results)
 
@@ -1280,15 +1677,25 @@ def test_reflow_retries_once_with_doubled_budgets_when_final_stays_under_target(
     )
 
     assert result_pages == [final_second]
-    assert solve_times == [0.2, 0.3, 0.4, 0.6]
+    assert solve_times == [0.2, 0.3, 0.2, 0.3]
     assert embiggen_coverages == [0.05, 0.05]
+    assert [cfg_pass.overlap_max for cfg_pass in solve_cfgs[:2]] == [
+        normal_overlap,
+        normal_overlap,
+    ]
+    assert solve_cfgs[2].overlap_max == pytest.approx(normal_overlap * 1.5)
+    assert solve_cfgs[3].overlap_max == pytest.approx(normal_overlap * 1.5)
+    assert [cfg_pass.face_safe_in for cfg_pass in solve_cfgs] == [0.25, 0.25, 0.0, 0.0]
     log_text = (tmp_path / "log" / "0001.log").read_text(encoding="utf-8")
     log_records = [
         json.loads(line)
         for line in (tmp_path / "log" / "0001.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     err = capsys.readouterr().err
-    assert "retry_after_final_solve coverage=0.070 rough_time=0.400 final_time=0.600" in log_text
+    assert (
+        "retry_after_final_solve coverage=0.070 rough_time=0.200 final_time=0.300"
+        f" face_safe_in=0.000 overlap_max={normal_overlap * 1.5:.3f}" in log_text
+    )
     assert "retry_selected=pass2 coverage=1.000" in log_text
     assert [record["pass_no"] for record in log_records] == [1, 1, 2, 2]
     assert (

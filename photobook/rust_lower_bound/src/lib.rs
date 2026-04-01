@@ -1,107 +1,6 @@
+use binpack2d::maxrects::{Heuristic, MaxRectsBin};
+use binpack2d::Dimension;
 use pyo3::prelude::*;
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-impl Rect {
-    fn x2(&self) -> i32 {
-        self.x + self.w
-    }
-
-    fn y2(&self) -> i32 {
-        self.y + self.h
-    }
-
-    fn area(&self) -> i32 {
-        self.w * self.h
-    }
-
-    fn intersects(&self, other: &Rect) -> bool {
-        !(self.x2() <= other.x
-            || other.x2() <= self.x
-            || self.y2() <= other.y
-            || other.y2() <= self.y)
-    }
-}
-
-fn split_free_rect(free: Rect, placed: Rect) -> Vec<Rect> {
-    if !free.intersects(&placed) {
-        return vec![free];
-    }
-
-    let mut out: Vec<Rect> = Vec::new();
-    if placed.x > free.x && placed.x < free.x2() {
-        out.push(Rect {
-            x: free.x,
-            y: free.y,
-            w: placed.x - free.x,
-            h: free.h,
-        });
-    }
-    if placed.x2() < free.x2() && placed.x2() > free.x {
-        out.push(Rect {
-            x: placed.x2(),
-            y: free.y,
-            w: free.x2() - placed.x2(),
-            h: free.h,
-        });
-    }
-    if placed.y > free.y && placed.y < free.y2() {
-        out.push(Rect {
-            x: free.x,
-            y: free.y,
-            w: free.w,
-            h: placed.y - free.y,
-        });
-    }
-    if placed.y2() < free.y2() && placed.y2() > free.y {
-        out.push(Rect {
-            x: free.x,
-            y: placed.y2(),
-            w: free.w,
-            h: free.y2() - placed.y2(),
-        });
-    }
-    out
-}
-
-fn prune_free_rects(mut free_rects: Vec<Rect>) -> Vec<Rect> {
-    free_rects.retain(|r| r.area() > 0);
-    let mut kept: Vec<Rect> = Vec::new();
-
-    'candidate: for (idx, rect) in free_rects.iter().copied().enumerate() {
-        for (other_idx, other) in free_rects.iter().copied().enumerate() {
-            if idx == other_idx {
-                continue;
-            }
-            if rect.area() <= 0 {
-                continue 'candidate;
-            }
-            if other.area() <= 0 {
-                continue;
-            }
-            if rect.x >= other.x
-                && rect.y >= other.y
-                && rect.x2() <= other.x2()
-                && rect.y2() <= other.y2()
-            {
-                continue 'candidate;
-            }
-        }
-        if !kept.iter().any(|r| {
-            r.x == rect.x && r.y == rect.y && r.w == rect.w && r.h == rect.h
-        }) {
-            kept.push(rect);
-        }
-    }
-
-    kept
-}
 
 #[pyfunction]
 fn pack_no_overlap(
@@ -113,46 +12,31 @@ fn pack_no_overlap(
         return Ok(Vec::new());
     }
 
-    let mut free_rects: Vec<Rect> = vec![Rect {
-        x: 0,
-        y: 0,
-        w: page_w,
-        h: page_h,
-    }];
-    let mut placements: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
-
-    for (photo_id, width, height) in photos {
-        if width <= 0 || height <= 0 || width > page_w || height > page_h {
-            continue;
-        }
-
-        let mut options = free_rects.clone();
-        options.sort_by(|a, b| a.y.cmp(&b.y).then(a.x.cmp(&b.x)).then(a.w.cmp(&b.w).then(a.h.cmp(&b.h))));
-        let mut chosen: Option<Rect> = None;
-        for free in options.iter() {
-            if width <= free.w && height <= free.h {
-                chosen = Some(*free);
-                break;
+    let mut bin = MaxRectsBin::with_capacity(page_w, page_h, photos.len());
+    let dims: Vec<Dimension> = photos
+        .iter()
+        .filter_map(|(photo_id, width, height)| {
+            if *width <= 0 || *height <= 0 || *width > page_w || *height > page_h {
+                return None;
             }
-        }
-        let Some(free) = chosen else {
-            continue;
-        };
+            Some(Dimension::with_id(*photo_id as isize, *width, *height, 0))
+        })
+        .collect();
 
-        let placed = Rect {
-            x: free.x,
-            y: free.y,
-            w: width,
-            h: height,
-        };
-        placements.push((photo_id, free.x, free.y, width, height));
-
-        let mut next_free: Vec<Rect> = Vec::new();
-        for free_rect in free_rects {
-            next_free.extend(split_free_rect(free_rect, placed));
-        }
-        free_rects = prune_free_rects(next_free);
-    }
+    let (inserted, _) = bin.insert_list(&dims, Heuristic::BottomLeftRule);
+    let mut placements: Vec<(i32, i32, i32, i32, i32)> = inserted
+        .into_iter()
+        .map(|rect| {
+            (
+                rect.id() as i32,
+                rect.x(),
+                rect.y(),
+                rect.width(),
+                rect.height(),
+            )
+        })
+        .collect();
+    placements.sort_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
 
     Ok(placements)
 }

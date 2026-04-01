@@ -139,7 +139,7 @@ def test_lower_bound_uses_visible_bbox_for_packing() -> None:
     assert result.placements == []
     assert captured_specs == [
         (1, 14, 10),
-        (2, 16, 10),
+        (2, 17, 10),
     ]
 
 
@@ -155,8 +155,8 @@ def test_lower_bound_reconstructs_outer_origin_from_visible_bbox() -> None:
 
     def fake_pack_no_overlap(page_w: int, page_h: int, photo_specs: list[tuple[int, int, int]]):
         del page_w, page_h
-        assert photo_specs == [(1, 16, 10)]
-        return [(1, 5, 7, 16, 10)]
+        assert photo_specs == [(1, 17, 10)]
+        return [(1, 5, 7, 17, 10)]
 
     lower_bound._pack_no_overlap_rust.cache_clear()
     original = lower_bound._pack_no_overlap_rust
@@ -168,5 +168,36 @@ def test_lower_bound_reconstructs_outer_origin_from_visible_bbox() -> None:
 
     live = PageState(cfg=cfg).live_rect()
     assert len(result.placements) == 1
-    assert result.placements[0].outer.x == live.x + 5
+    assert result.placements[0].outer.x == live.x + 6
     assert result.placements[0].outer.y == live.y + 5
+
+
+def test_last_page_no_overlap_can_align_right() -> None:
+    cfg = Config(page_w_in=20.0, page_h_in=20.0, overlap_max=0.5)
+    photos = [
+        make_test_photo(1, outer_w_grid=8, outer_h_grid=6, face_count=1),
+        make_test_photo(2, outer_w_grid=6, outer_h_grid=5, face_count=1),
+    ]
+
+    def fake_pack_no_overlap(page_w: int, page_h: int, photo_specs: list[tuple[int, int, int]]):
+        del page_w, page_h
+        assert photo_specs == [(1, 8, 6), (2, 6, 5)]
+        return [(1, 0, 0, 8, 6), (2, 8, 0, 6, 5)]
+
+    lower_bound._pack_no_overlap_rust.cache_clear()
+    original = lower_bound._pack_no_overlap_rust
+    lower_bound._pack_no_overlap_rust = lambda: fake_pack_no_overlap
+    try:
+        result = lower_bound.solve_last_page_no_overlap(
+            photos,
+            cfg,
+            align_right=True,
+        )
+    finally:
+        lower_bound._pack_no_overlap_rust = original
+
+    live = PageState(cfg=cfg).live_rect()
+    assert len(result.placements) == 2
+    assert result.placements[0].outer.x == live.x2 - 8
+    assert result.placements[1].outer.x == live.x2 - 14
+    assert all(pl.outer.y == live.y for pl in result.placements)

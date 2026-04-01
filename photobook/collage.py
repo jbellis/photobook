@@ -113,7 +113,7 @@ from photobook.rect import (
 
 
 _TQDM_ENABLED = True
-REFLOW_TARGET_COVERAGE = 0.999
+REFLOW_TARGET_COVERAGE = 1.0
 
 
 def set_tqdm_enabled(enabled: bool) -> None:
@@ -1768,11 +1768,48 @@ def _shrink_largest_photos_once(
 
 
 def _solve_single_page_with_budget(photos: list[Photo], cfg: Config) -> list[PageLayout]:
+    global _LAST_SINGLE_PAGE_SOLVE_TIMING
+    build_start = time.perf_counter()
+    solve_start = build_start
+    build_s = 0.0
+    solve_s = 0.0
     try:
         placer = CPSatPlacer(photos, cfg, max_pages=1)
-        return placer.solve()
+        solve_start = time.perf_counter()
+        build_s = solve_start - build_start
+        pages = placer.solve()
+        solve_s = time.perf_counter() - solve_start
+        return pages
     except RuntimeError:
         return []
+    finally:
+        finished = time.perf_counter()
+        if build_s == 0.0:
+            build_s = min(finished - build_start, max(0.0, solve_start - build_start))
+        if solve_s == 0.0 and solve_start > build_start:
+            solve_s = finished - solve_start
+        _LAST_SINGLE_PAGE_SOLVE_TIMING = _SinglePageSolveTiming(
+            build_s=build_s,
+            solve_s=solve_s,
+            total_s=finished - build_start,
+        )
+
+
+@dataclass
+class _SinglePageSolveTiming:
+    build_s: float
+    solve_s: float
+    total_s: float
+
+
+_LAST_SINGLE_PAGE_SOLVE_TIMING: _SinglePageSolveTiming | None = None
+
+
+def _consume_single_page_solve_timing() -> _SinglePageSolveTiming | None:
+    global _LAST_SINGLE_PAGE_SOLVE_TIMING
+    timing = _LAST_SINGLE_PAGE_SOLVE_TIMING
+    _LAST_SINGLE_PAGE_SOLVE_TIMING = None
+    return timing
 
 
 @dataclass
@@ -1789,6 +1826,164 @@ class _ReflowPagePassResult:
     layout_records: list[dict[str, Any]]
 
 
+@dataclass
+class _LastPageBinpackBootstrapResult:
+    layout: PageLayout
+    photos: list[Photo]
+    dpi_limited: bool
+    log_lines: list[str]
+    layout_records: list[dict[str, Any]]
+
+
+def _translate_page_layout(page: PageLayout, dx: int, dy: int) -> PageLayout:
+    if dx == 0 and dy == 0:
+        return page
+
+    def shift_rect(rect: GridRect) -> GridRect:
+        return GridRect(rect.x + dx, rect.y + dy, rect.w, rect.h)
+
+    return PageLayout(
+        placements=[
+            replace(
+                placement,
+                outer=shift_rect(placement.outer),
+                inner=shift_rect(placement.inner),
+                face_rects_page=[shift_rect(face) for face in placement.face_rects_page],
+                face_safe_rects_page=[
+                    shift_rect(face) for face in placement.face_safe_rects_page
+                ],
+            )
+            for placement in page.placements
+        ]
+    )
+
+
+def _anchor_sparse_page_to_top_outer_edge(
+    page: PageLayout, cfg: Config, page_num: int
+) -> PageLayout:
+    if not page.placements:
+        return page
+
+    live = PageState(cfg).live_rect()
+    min_x = min(placement.inner.x for placement in page.placements)
+    max_x2 = max(placement.inner.x2 for placement in page.placements)
+    min_y = min(placement.inner.y for placement in page.placements)
+    dx = live.x - min_x if page_num % 2 == 1 else live.x2 - max_x2
+    dy = live.y - min_y
+    return _translate_page_layout(page, dx, dy)
+
+
+def _solve_last_page_binpack_layout(
+    photos: list[Photo], cfg: Config, page_num: int
+) -> PageLayout | None:
+    from photobook.lower_bound import solve_last_page_no_overlap
+
+    if not photos:
+        return PageLayout(placements=[])
+
+    result = solve_last_page_no_overlap(
+        photos,
+        cfg,
+        align_right=page_num % 2 == 0,
+    )
+    if result.selected_ids != {photo.id for photo in photos}:
+        return None
+    return PageLayout(placements=result.placements)
+
+
+def _bootstrap_last_page_binpack_growth(
+    page_photos: list[Photo], cfg: Config, page_num: int
+) -> _LastPageBinpackBootstrapResult | None:
+    seeded_layout = _solve_last_page_binpack_layout(page_photos, cfg, page_num)
+    if seeded_layout is None:
+        return None
+
+    log_lines = ["last_page_binpack seed=success"]
+    layout_records = [
+        _reflow_layout_record(
+            seeded_layout,
+            cfg,
+            page_num=page_num,
+            stage="last_page_binpack_seed",
+            solver="lower_bound",
+        )
+    ]
+    best_layout = seeded_layout
+    best_photos = page_photos
+    growth_step = 1.1
+    iteration = 0
+
+    while True:
+        iteration += 1
+        grown_photos: list[Photo] = []
+        did_grow = False
+        has_dpi_flexible_photo = False
+        capped_ids: list[int] = []
+
+        for photo in best_photos:
+            max_allowed = _max_scale_to_keep_300_dpi(photo, cfg)
+            if max_allowed > 1.0:
+                has_dpi_flexible_photo = True
+            applied_scale = min(growth_step, max_allowed)
+            grown = _scaled_page_photo(photo, cfg, applied_scale)
+            if (
+                grown.inner_w_px != photo.inner_w_px
+                or grown.inner_h_px != photo.inner_h_px
+            ):
+                did_grow = True
+            elif max_allowed < growth_step:
+                capped_ids.append(photo.id)
+            grown_photos.append(grown)
+
+        if not did_grow:
+            stop_reason = "dpi_limit" if not has_dpi_flexible_photo else "no_effective_growth"
+            log_lines.append(
+                " ".join(
+                    [
+                        f"last_page_binpack iter={iteration}",
+                        f"stop={stop_reason}",
+                        f"capped={capped_ids}",
+                    ]
+                )
+            )
+            return _LastPageBinpackBootstrapResult(
+                layout=best_layout,
+                photos=best_photos,
+                dpi_limited=not has_dpi_flexible_photo,
+                log_lines=log_lines,
+                layout_records=layout_records,
+            )
+
+        grown_layout = _solve_last_page_binpack_layout(grown_photos, cfg, page_num)
+        if grown_layout is None:
+            log_lines.append(
+                f"last_page_binpack iter={iteration} stop=pack_failed"
+            )
+            return _LastPageBinpackBootstrapResult(
+                layout=best_layout,
+                photos=best_photos,
+                dpi_limited=False,
+                log_lines=log_lines,
+                layout_records=layout_records,
+            )
+
+        best_layout = grown_layout
+        best_photos = grown_photos
+        log_lines.append(
+            f"last_page_binpack iter={iteration} status=success coverage={calculate_page_coverage(best_layout, cfg):.3f}"
+        )
+        layout_records.append(
+            _reflow_layout_record(
+                best_layout,
+                cfg,
+                page_num=page_num,
+                stage="last_page_binpack_grow",
+                solver="lower_bound",
+                iteration=iteration,
+                scale_ratio=growth_step,
+            )
+        )
+
 def _run_reflow_page_pass(
     page: PageLayout,
     page_photos: list[Photo],
@@ -1799,6 +1994,7 @@ def _run_reflow_page_pass(
     final_solve_time: float,
     reflow_progress: Any = None,
     pass_no: int = 1,
+    grow_only: bool = False,
 ) -> _ReflowPagePassResult:
     import copy
 
@@ -1947,6 +2143,7 @@ def _run_reflow_page_pass(
                 if photo.id in targeted_ids
                 and 1.0 < _max_scale_to_keep_300_dpi(photo, cfg) < reverse_scale
             ]
+            scale_start = time.perf_counter()
             second_photos, did_scale = _embiggen_photos_to_reverse(
                 grow_baseline_photos,
                 cfg,
@@ -1956,6 +2153,7 @@ def _run_reflow_page_pass(
                 reverse_scale=reverse_scale,
                 target_indices=target_ids,
             )
+            scale_wall_s = time.perf_counter() - scale_start
             changed_photo_sizes = [
                 f"{before.id}=({before.inner_w_px},{before.inner_h_px})->({after.inner_w_px},{after.inner_h_px})"
                 for before, after in zip(grow_baseline_photos, second_photos)
@@ -1973,6 +2171,7 @@ def _run_reflow_page_pass(
                         f"scale_ratio={reverse_scale:.3f}",
                         f"target={sorted(targeted_ids)}",
                         f"changed={changed_photo_sizes}",
+                        f"scale_wall={scale_wall_s:.3f}",
                         f"no_res_to_scale={no_res_to_scale}",
                         f"dpi_limited={dpi_limited}",
                     ]
@@ -1987,7 +2186,20 @@ def _run_reflow_page_pass(
                     break
                 continue
 
+            _consume_single_page_solve_timing()
             second_pass = _solve_single_page_with_budget(second_photos, rough_solve_cfg)
+            solve_timing = _consume_single_page_solve_timing()
+            if solve_timing is not None:
+                page_log_lines.append(
+                    " ".join(
+                        [
+                            f"iter={iteration}",
+                            f"solve_build_wall={solve_timing.build_s:.3f}",
+                            f"solve_wall={solve_timing.solve_s:.3f}",
+                            f"solve_total_wall={solve_timing.total_s:.3f}",
+                        ]
+                    )
+                )
             if not second_pass:
                 if cfg.debug_ascii:
                     print(f"Page {page_num}: iter {iteration}: rough solve failed")
@@ -1998,6 +2210,7 @@ def _run_reflow_page_pass(
                     break
                 continue
 
+            post_solve_start = time.perf_counter()
             second_layout = second_pass[0]
             second_cover = calculate_page_coverage(second_layout, cfg)
             layout_records.append(
@@ -2012,8 +2225,12 @@ def _run_reflow_page_pass(
                     pass_no=pass_no,
                 )
             )
+            post_solve_wall_s = time.perf_counter() - post_solve_start
             page_log_lines.append(
                 f"iter={iteration} solved_coverage={second_cover:.3f} delta={second_cover - best_cover:+.3f}"
+            )
+            page_log_lines.append(
+                f"iter={iteration} post_solve_wall={post_solve_wall_s:.3f}"
             )
             if cfg.debug_ascii:
                 second_delta = second_cover - best_cover
@@ -2038,7 +2255,7 @@ def _run_reflow_page_pass(
             best_phase_label = "grow"
             grow_found_improvement = True
 
-        if not grow_found_improvement:
+        if not grow_found_improvement and not grow_only:
             entered_shrink_loop = True
             shrinkable_count = sum(
                 1
@@ -2107,9 +2324,22 @@ def _run_reflow_page_pass(
                             )
                         )
                         break
+                    _consume_single_page_solve_timing()
                     shrink_pass = _solve_single_page_with_budget(
                         shrink_photos, rough_solve_cfg
                     )
+                    solve_timing = _consume_single_page_solve_timing()
+                    if solve_timing is not None:
+                        page_log_lines.append(
+                            " ".join(
+                                [
+                                    f"shrink={shrink_target_count}",
+                                    f"solve_build_wall={solve_timing.build_s:.3f}",
+                                    f"solve_wall={solve_timing.solve_s:.3f}",
+                                    f"solve_total_wall={solve_timing.total_s:.3f}",
+                                ]
+                            )
+                        )
                     if not shrink_pass:
                         page_log_lines.append(
                             f"shrink={shrink_target_count} solve_failed coverage={best_cover:.3f}"
@@ -2117,6 +2347,7 @@ def _run_reflow_page_pass(
                         if shrink_found_improvement:
                             break
                     else:
+                        post_solve_start = time.perf_counter()
                         shrink_layout = shrink_pass[0]
                         shrink_cover = calculate_page_coverage(shrink_layout, cfg)
                         layout_records.append(
@@ -2131,9 +2362,13 @@ def _run_reflow_page_pass(
                                 pass_no=pass_no,
                             )
                         )
+                        post_solve_wall_s = time.perf_counter() - post_solve_start
                         page_log_lines.append(
                             f"shrink={shrink_target_count} solved_coverage={shrink_cover:.3f} "
                             f"delta={shrink_cover - first_cover:+.3f}"
+                        )
+                        page_log_lines.append(
+                            f"shrink={shrink_target_count} post_solve_wall={post_solve_wall_s:.3f}"
                         )
                         if cfg.debug_ascii:
                             print(
@@ -2176,6 +2411,10 @@ def _run_reflow_page_pass(
                     )
                     break
                 shrink_target_count = next_shrink_target_count
+        elif grow_only and best_cover < REFLOW_TARGET_COVERAGE:
+            page_log_lines.append(
+                f"grow_only skipping_shrink coverage={best_cover:.3f}"
+            )
 
     if best_cover >= REFLOW_TARGET_COVERAGE:
         page_log_lines.append(
@@ -2185,8 +2424,22 @@ def _run_reflow_page_pass(
         final_solve_attempted = True
         if reflow_progress is not None:
             reflow_progress.set_postfix_str(f"final: {best_cover:.3f}")
+        _consume_single_page_solve_timing()
         final_pass = _solve_single_page_with_budget(best_photos, final_solve_cfg)
+        solve_timing = _consume_single_page_solve_timing()
+        if solve_timing is not None:
+            page_log_lines.append(
+                " ".join(
+                    [
+                        "final_solve_timing",
+                        f"build_wall={solve_timing.build_s:.3f}",
+                        f"solve_wall={solve_timing.solve_s:.3f}",
+                        f"total_wall={solve_timing.total_s:.3f}",
+                    ]
+                )
+            )
         if final_pass:
+            post_solve_start = time.perf_counter()
             best_layout = final_pass[0]
             final_cover = calculate_page_coverage(best_layout, cfg)
             layout_records.append(
@@ -2199,8 +2452,12 @@ def _run_reflow_page_pass(
                     pass_no=pass_no,
                 )
             )
+            post_solve_wall_s = time.perf_counter() - post_solve_start
             page_log_lines.append(
                 f"final_solve coverage={final_cover:.3f} delta={final_cover - best_cover:+.3f}"
+            )
+            page_log_lines.append(
+                f"final_solve post_solve_wall={post_solve_wall_s:.3f}"
             )
         else:
             page_log_lines.append("final_solve failed; using best pre-final layout")
@@ -2233,6 +2490,8 @@ def reflow_pages_with_page_time(
     page_numbers: list[int] | None = None,
 ) -> list[PageLayout]:
     """Run an iterative re-solve pass then one final solve."""
+    import copy
+
     if not pages:
         return pages
 
@@ -2294,6 +2553,11 @@ def reflow_pages_with_page_time(
         )
         page_log_lines = [f"page={page_num:04d}"]
         layout_records: list[dict[str, Any]] = []
+        is_last_page = (
+            page_num == max(page_numbers)
+            if page_numbers is not None
+            else local_page_num == len(target_pages)
+        )
         if not page.placements:
             page_log_lines.append("incoming_layout=empty")
             if log_dir is not None:
@@ -2325,15 +2589,43 @@ def reflow_pages_with_page_time(
             _emit(page)
             continue
 
+        reflow_seed_page = page
+        reflow_seed_photos = page_photos
+        grow_only = False
+        if is_last_page and len(target_pages) > 1 and page_photos:
+            last_page_bootstrap = _bootstrap_last_page_binpack_growth(
+                page_photos, cfg, page_num
+            )
+            if last_page_bootstrap is None:
+                page_log_lines.append("last_page_binpack seed=failed")
+            else:
+                page_log_lines.extend(last_page_bootstrap.log_lines)
+                layout_records.extend(last_page_bootstrap.layout_records)
+                if last_page_bootstrap.dpi_limited:
+                    source_counts["Grow"] += 1
+                    if log_dir is not None:
+                        _write_reflow_page_logs(
+                            log_dir,
+                            page_num=page_num,
+                            lines=page_log_lines,
+                            layout_records=layout_records,
+                        )
+                    _emit(last_page_bootstrap.layout)
+                    continue
+                reflow_seed_page = last_page_bootstrap.layout
+                reflow_seed_photos = last_page_bootstrap.photos
+                grow_only = True
+
         first_pass = _run_reflow_page_pass(
-            page,
-            page_photos,
+            reflow_seed_page,
+            reflow_seed_photos,
             cfg,
             page_num=page_num,
             rough_solve_time=rough_solve_time,
             final_solve_time=final_solve_time,
             reflow_progress=reflow_progress,
             pass_no=1,
+            grow_only=grow_only,
         )
         page_log_lines.extend(first_pass.log_lines)
         layout_records.extend(first_pass.layout_records)
@@ -2344,8 +2636,11 @@ def reflow_pages_with_page_time(
 
         if first_pass.coverage < REFLOW_TARGET_COVERAGE:
             double_plan_time_pages += 1
-            retry_rough_time = rough_solve_time * 2.0
-            retry_final_time = final_solve_time * 2.0
+            retry_rough_time = rough_solve_time
+            retry_final_time = final_solve_time
+            retry_cfg = copy.copy(cfg)
+            retry_cfg.face_safe_in = 0.0
+            retry_cfg.overlap_max = clamp(retry_cfg.overlap_max * 1.5, 0.0, 0.95)
             page_log_lines.append(
                 " ".join(
                     [
@@ -2353,18 +2648,21 @@ def reflow_pages_with_page_time(
                         f"coverage={first_pass.coverage:.3f}",
                         f"rough_time={retry_rough_time:.3f}",
                         f"final_time={retry_final_time:.3f}",
+                        f"face_safe_in={retry_cfg.face_safe_in:.3f}",
+                        f"overlap_max={retry_cfg.overlap_max:.3f}",
                     ]
                 )
             )
             retry_pass = _run_reflow_page_pass(
-                page,
-                page_photos,
-                cfg,
+                reflow_seed_page,
+                reflow_seed_photos,
+                retry_cfg,
                 page_num=page_num,
                 rough_solve_time=retry_rough_time,
                 final_solve_time=retry_final_time,
                 reflow_progress=reflow_progress,
                 pass_no=2,
+                grow_only=grow_only,
             )
             page_log_lines.extend(retry_pass.log_lines)
             layout_records.extend(retry_pass.layout_records)

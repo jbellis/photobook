@@ -55,10 +55,11 @@ def _visible_bbox_for_lower_bound(photo: Any, cfg: Any) -> GridRect:
     bottom = photo.inner_h_grid - crop_y
 
     for face in photo.face_rects_grid:
-        left = min(left, face.x)
-        top = min(top, face.y)
-        right = max(right, face.x2)
-        bottom = max(bottom, face.y2)
+        safe = face.expanded(cfg.face_safe_grid)
+        left = min(left, safe.x)
+        top = min(top, safe.y)
+        right = max(right, safe.x2)
+        bottom = max(bottom, safe.y2)
 
     return GridRect(left, top, right - left, bottom - top)
 
@@ -294,6 +295,56 @@ def _pack_one_page(ordered_photos: list[Any], cfg: Any) -> LowerBoundPage:
     return LowerBoundPage(placed, selected_ids, _estimate_score(placed))
 
 
+def _pack_one_page_grid_exact(
+    ordered_photos: list[Any],
+    cfg: Any,
+    *,
+    align_right: bool = False,
+) -> LowerBoundPage:
+    from photobook.collage import PageState, add_placement_to_page
+
+    page_state = PageState(cfg=cfg)
+    live = page_state.live_rect()
+    if not ordered_photos:
+        return LowerBoundPage([], set(), 0)
+
+    pack_no_overlap = _pack_no_overlap_rust()
+    photo_specs = []
+    for photo in ordered_photos:
+        if (
+            photo.outer_w_grid <= 0
+            or photo.outer_h_grid <= 0
+            or photo.outer_w_grid > live.w
+            or photo.outer_h_grid > live.h
+        ):
+            continue
+        photo_specs.append((photo.id, photo.outer_w_grid, photo.outer_h_grid))
+
+    placed = []
+    selected_ids = set[int]()
+    photo_by_id = {photo.id: photo for photo in ordered_photos}
+    for photo_id, packed_x, packed_y, packed_w, _ in pack_no_overlap(
+        live.w, live.h, photo_specs
+    ):
+        if align_right:
+            packed_x = live.w - packed_x - packed_w
+        photo = photo_by_id[photo_id]
+        attempted = _placement_valid_lower_bound(
+            photo,
+            page_state,
+            live.x + packed_x,
+            live.y + packed_y,
+            return_reason=True,
+        )
+        if isinstance(attempted, tuple):
+            continue
+        add_placement_to_page(page_state, attempted)
+        placed.append(attempted)
+        selected_ids.add(photo_id)
+
+    return LowerBoundPage(placed, selected_ids, _estimate_score(placed))
+
+
 def solve_lower_bound_page(
     photos: list[Any],
     cfg: Any,
@@ -301,6 +352,17 @@ def solve_lower_bound_page(
     if not photos:
         return LowerBoundPage([], set(), 0)
     return _pack_one_page(list(photos), cfg)
+
+
+def solve_last_page_no_overlap(
+    photos: list[Any],
+    cfg: Any,
+    *,
+    align_right: bool = False,
+) -> LowerBoundPage:
+    if not photos:
+        return LowerBoundPage([], set(), 0)
+    return _pack_one_page_grid_exact(list(photos), cfg, align_right=align_right)
 
 
 def solve_pages_lower_bound(
