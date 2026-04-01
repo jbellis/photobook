@@ -11,3 +11,9 @@
 
 # Rust extension artifacts
 photobook/rust_lower_bound/target/
+
+# Local Python and Codex artifacts
+*.pyc
+.codex
+__pycache__/
+out_photobook*/

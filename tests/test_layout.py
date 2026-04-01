@@ -2338,6 +2338,97 @@ def test_main_with_resume_rough_restarts_final_even_when_final_exists(
     assert len(pages) == 2
 
 
+def test_main_with_resume_rough_replays_only_final_pages_without_prior_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config()
+    p0 = make_test_photo(0)
+    p1 = make_test_photo(1)
+    initial_plan_page = make_lb_page([p0])
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    out_dir = tmp_path / "out"
+    write_plan_jsonl(resume_dir / "plan.jsonl", cfg, [initial_plan_page], complete=False)
+    cached_page_1 = make_lb_page([p0])
+    cached_page_2 = make_lb_page([p1])
+    write_final_jsonl(
+        resume_dir / "final.jsonl",
+        cfg,
+        [cached_page_1, cached_page_2],
+        complete=False,
+    )
+
+    called: dict[str, Any] = {}
+    replanned_page_2 = make_lb_page([p1])
+    reflowed_page_1 = make_lb_page([p0])
+
+    monkeypatch.setattr(
+        collage,
+        "_load_source_photos_for_layout",
+        lambda *_args, **_kwargs: ([p0, p1], [], [p0, p1]),
+    )
+
+    def fake_plan_regular_pages(
+        photos: list[Photo],
+        cfg: Config,
+        seed: int,
+        max_pages: int | None,
+        rough_time: float,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        on_rough_attempt: Callable[[dict[str, Any]], None] | None = None,
+        page_index_offset: int = 0,
+    ) -> list[PageLayout]:
+        _ = (cfg, seed, max_pages, rough_time, on_rough_attempt)
+        called["planned_photo_ids"] = [photo.id for photo in photos]
+        called["page_index_offset"] = page_index_offset
+        if on_committed_page is not None:
+            on_committed_page(replanned_page_2, page_index_offset)
+        return [replanned_page_2]
+
+    def fake_reflow(
+        pages_arg: list[PageLayout],
+        photo_lookup: dict[int, Photo],
+        cfg: Config,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_time: float | None = None,
+        rough_time: float | None = None,
+        log_dir: Path | None = None,
+        page_index_offset: int = 0,
+        page_numbers: list[int] | None = None,
+    ) -> list[PageLayout]:
+        _ = (photo_lookup, cfg, page_time, rough_time, log_dir, page_index_offset)
+        called["reflow_pages_arg"] = pages_arg
+        called["reflow_page_numbers"] = page_numbers
+        if on_committed_page is not None:
+            on_committed_page(reflowed_page_1, 0)
+        return [reflowed_page_1]
+
+    monkeypatch.setattr(collage, "_plan_regular_pages", fake_plan_regular_pages)
+    monkeypatch.setattr(collage, "reflow_pages_with_page_time", fake_reflow)
+
+    rc = collage.main(
+        [
+            str(tmp_path / "images"),
+            "--out",
+            str(out_dir),
+            "--resume",
+            "rough",
+            "--resume-out",
+            str(resume_dir),
+            "--no-render",
+        ]
+    )
+
+    assert rc == 0
+    assert called["planned_photo_ids"] == [p1.id]
+    assert called["page_index_offset"] == 1
+    assert called["reflow_pages_arg"] == [initial_plan_page]
+    assert called["reflow_page_numbers"] == [1]
+    pages, complete, _ = load_final_pages_from_jsonl(out_dir / "final.jsonl", Config())
+    assert complete is True
+    assert pages == [reflowed_page_1, cached_page_2]
+
+
 def test_main_with_partial_final_resume_only_reflows_remaining_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

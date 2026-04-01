@@ -4099,6 +4099,18 @@ def load_final_pages_from_jsonl(path: Path, cfg: Config) -> tuple[list[PageLayou
     return pages, complete, header
 
 
+def _filter_resume_rough_final_page_records(
+    page_records: list[tuple[int, PageLayout]],
+    *,
+    planned_before_resume_count: int,
+) -> list[tuple[int, PageLayout]]:
+    return [
+        (page_no, page)
+        for page_no, page in page_records
+        if page_no > planned_before_resume_count
+    ]
+
+
 def write_heros_json(
     path: Path,
     *,
@@ -4665,7 +4677,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help=(
             "Resume from prior progress in --resume-out or --out. "
-            "'rough' resumes/uses plan.jsonl and always restarts final.jsonl. "
+            "'rough' resumes/uses plan.jsonl, restarts final.jsonl, and only replays "
+            "cached final pages planned during this rough run. "
             "'final' resumes final.jsonl by recomputing only missing cached pages."
         ),
     )
@@ -4847,6 +4860,7 @@ def main(argv: list[str]) -> int:
     resume_plan_complete = False
     resume_plan_header: dict[str, Any] | None = None
     resume_plan_path: Path | None = None
+    resume_plan_pages_before_rough = 0
     resume_final_page_records: list[tuple[int, PageLayout]] = []
     resume_final_complete = False
     resume_final_header: dict[str, Any] | None = None
@@ -4860,6 +4874,21 @@ def main(argv: list[str]) -> int:
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
+        resume_plan_pages_before_rough = len(resume_plan_pages)
+        resume_final_candidate = resume_artifact_dir / "final.jsonl"
+        if resume_final_candidate.exists():
+            try:
+                (
+                    resume_final_page_records,
+                    resume_final_complete,
+                    resume_final_header,
+                ) = load_final_page_records_from_jsonl(resume_final_candidate, cfg)
+            except ValueError:
+                resume_final_page_records = []
+                resume_final_complete = False
+                resume_final_header = None
+            else:
+                resume_final_path = resume_final_candidate
         print(
             f"Resumed rough plan: {resume_plan_path} "
             f"(pages={len(resume_plan_pages)}, photos={sum(len(pg.placements) for pg in resume_plan_pages)})",
@@ -5019,26 +5048,6 @@ def main(argv: list[str]) -> int:
                 cfg=cfg,
             )
 
-    if resume_plan_path is not None and resume_final_page_records:
-        if any(page_no > len(resume_plan_pages) for page_no, _ in resume_final_page_records):
-            print(
-                "Error: final.jsonl has more pages than plan.jsonl",
-                file=sys.stderr,
-            )
-            return 1
-        for page_no, page in resume_final_page_records:
-            expected_ids = [pl.photo_id for pl in resume_plan_pages[page_no - 1].placements]
-            actual_ids = [pl.photo_id for pl in page.placements]
-            if actual_ids != expected_ids:
-                print(
-                    (
-                        f"Error: final/page entry does not match plan at page {page_no}: "
-                        f"expected {expected_ids}, got {actual_ids}"
-                    ),
-                    file=sys.stderr,
-                )
-                return 1
-
     def _on_rough_attempt(record: dict[str, Any]) -> None:
         append_rough_attempt_jsonl(rough_stats_path, record)
         if record.get("result") != "success":
@@ -5125,6 +5134,11 @@ def main(argv: list[str]) -> int:
                 resume_plan_complete = True
 
             regular_pages = list(resume_plan_pages)
+            if resume_final_page_records:
+                resume_final_page_records = _filter_resume_rough_final_page_records(
+                    resume_final_page_records,
+                    planned_before_resume_count=resume_plan_pages_before_rough,
+                )
         elif resume_plan_path is not None:
             if resume_plan_path != plan_path:
                 _write_plan_jsonl_artifact(
@@ -5143,6 +5157,26 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 1
+
+    if resume_plan_path is not None and resume_final_page_records:
+        if any(page_no > len(resume_plan_pages) for page_no, _ in resume_final_page_records):
+            print(
+                "Error: final.jsonl has more pages than plan.jsonl",
+                file=sys.stderr,
+            )
+            return 1
+        for page_no, page in resume_final_page_records:
+            expected_ids = [pl.photo_id for pl in resume_plan_pages[page_no - 1].placements]
+            actual_ids = [pl.photo_id for pl in page.placements]
+            if actual_ids != expected_ids:
+                print(
+                    (
+                        f"Error: final/page entry does not match plan at page {page_no}: "
+                        f"expected {expected_ids}, got {actual_ids}"
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
 
     if not regular_pages and not (use_heros and heroes):
         print("No pages produced.", file=sys.stderr)
