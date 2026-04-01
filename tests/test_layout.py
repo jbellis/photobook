@@ -315,6 +315,174 @@ def test_plan_pages_for_photos_emits_progress_bars_when_debug_disabled(
     assert any("attempt" in p for p in per_page[0].postfix_updates)
 
 
+def test_plan_pages_for_photos_absorbs_singleton_leftover_with_shrunk_retry(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import photobook.lower_bound as lower_bound
+
+    cfg = Config()
+    photos = [make_test_photo(i) for i in range(3)]
+    solve_calls: list[list[Photo]] = []
+
+    def fake_solve_pages_lower_bound(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        max_pages: int | None = None,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_index_offset: int = 0,
+    ) -> list[Any]:
+        _ = (cfg_arg, max_pages, on_committed_page, page_index_offset)
+        return [make_lb_page(photos_arg[:2])]
+
+    def fake_solve_single_page_pool(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+        satisfy_photo_ids: set[int] | None = None,
+    ) -> collage._SinglePagePoolSolveResult | None:
+        _ = (cfg_arg, seed, force_selected_ids, required_photo_ids, satisfy_photo_ids)
+        solve_calls.append(photos_arg)
+        if require_all:
+            return collage._SinglePagePoolSolveResult(
+                page=make_lb_page(photos_arg),
+                selected_photo_ids={photo.id for photo in photos_arg},
+            )
+        return collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg[:2]),
+            selected_photo_ids={photo.id for photo in photos_arg[:2]},
+        )
+
+    monkeypatch.setattr(lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound)
+    monkeypatch.setattr(
+        collage, "_solve_single_page_pool_fit_only", fake_solve_single_page_pool
+    )
+
+    pages = plan_pages_for_photos(photos, cfg, seed=7)
+
+    assert len(pages) == 1
+    assert [pl.photo_id for pl in pages[0].placements] == [0, 1, 2]
+    assert len(solve_calls) == 2
+    assert [photo.id for photo in solve_calls[1]] == [0, 1, 2]
+    for original, retried in zip(photos, solve_calls[1], strict=True):
+        assert retried.inner_w_px < original.inner_w_px
+        assert retried.inner_h_px < original.inner_h_px
+
+
+def test_plan_pages_for_photos_keeps_original_page_when_singleton_retry_fails(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import photobook.lower_bound as lower_bound
+
+    cfg = Config()
+    photos = [make_test_photo(i) for i in range(3)]
+    committed_pages: list[list[int]] = []
+    solve_calls: list[tuple[list[int], bool]] = []
+
+    def fake_solve_pages_lower_bound(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        max_pages: int | None = None,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_index_offset: int = 0,
+    ) -> list[Any]:
+        _ = (cfg_arg, max_pages, on_committed_page, page_index_offset)
+        return [make_lb_page(photos_arg[:2])]
+
+    def fake_solve_single_page_pool(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+        satisfy_photo_ids: set[int] | None = None,
+    ) -> collage._SinglePagePoolSolveResult | None:
+        _ = (cfg_arg, seed, force_selected_ids, required_photo_ids, satisfy_photo_ids)
+        solve_calls.append(([photo.id for photo in photos_arg], require_all))
+        if require_all:
+            return None
+        return collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg[:2]),
+            selected_photo_ids={photo.id for photo in photos_arg[:2]},
+        )
+
+    monkeypatch.setattr(lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound)
+    monkeypatch.setattr(
+        collage, "_solve_single_page_pool_fit_only", fake_solve_single_page_pool
+    )
+
+    pages = plan_pages_for_photos(
+        photos,
+        cfg,
+        seed=7,
+        on_committed_page=lambda page, _idx: committed_pages.append(
+            [pl.photo_id for pl in page.placements]
+        ),
+    )
+
+    assert len(pages) == 2
+    assert [pl.photo_id for pl in pages[0].placements] == [0, 1]
+    assert [pl.photo_id for pl in pages[1].placements] == [2]
+    assert committed_pages == [[0, 1], [2]]
+    assert solve_calls == [([0, 1, 2], False), ([0, 1, 2], True), ([2], False)]
+
+
+def test_plan_pages_for_photos_skips_singleton_retry_when_more_than_one_would_remain(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import photobook.lower_bound as lower_bound
+
+    cfg = Config()
+    photos = [make_test_photo(i) for i in range(4)]
+    solve_calls: list[tuple[list[int], bool]] = []
+
+    def fake_solve_pages_lower_bound(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        max_pages: int | None = None,
+        on_committed_page: Callable[[PageLayout, int], None] | None = None,
+        page_index_offset: int = 0,
+    ) -> list[Any]:
+        _ = (cfg_arg, max_pages, on_committed_page, page_index_offset)
+        return [make_lb_page(photos_arg[:2])]
+
+    def fake_solve_single_page_pool(
+        photos_arg: list[Photo],
+        cfg_arg: Config,
+        *,
+        seed: int,
+        require_all: bool = False,
+        force_selected_ids: set[int] | None = None,
+        required_photo_ids: set[int] | None = None,
+        satisfy_photo_ids: set[int] | None = None,
+    ) -> collage._SinglePagePoolSolveResult:
+        _ = (cfg_arg, seed, force_selected_ids, required_photo_ids, satisfy_photo_ids)
+        solve_calls.append(([photo.id for photo in photos_arg], require_all))
+        return collage._SinglePagePoolSolveResult(
+            page=make_lb_page(photos_arg[:2]),
+            selected_photo_ids={photo.id for photo in photos_arg[:2]},
+        )
+
+    monkeypatch.setattr(lower_bound, "solve_pages_lower_bound", fake_solve_pages_lower_bound)
+    monkeypatch.setattr(
+        collage, "_solve_single_page_pool_fit_only", fake_solve_single_page_pool
+    )
+
+    pages = plan_pages_for_photos(photos, cfg, seed=7, max_pages=1)
+
+    assert len(pages) == 1
+    assert [pl.photo_id for pl in pages[0].placements] == [0, 1]
+    assert solve_calls == [([0, 1, 2, 3], False)]
+
+
 def test_solve_single_page_pool_fit_only_has_no_optimize_flag():
     import inspect
 

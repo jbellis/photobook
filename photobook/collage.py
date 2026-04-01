@@ -1719,6 +1719,23 @@ def _shrink_page_photo_on_long_side(photo: Photo, cfg: Config) -> Photo:
     return shrunk
 
 
+def _shrink_page_photo_by_ratio(photo: Photo, cfg: Config, scale_factor: float) -> Photo:
+    if scale_factor >= 1.0:
+        return photo
+
+    assert scale_factor > 0.0
+    assert photo.inner_w_px > 0
+    assert photo.inner_h_px > 0
+
+    shrunk = replace(photo)
+    nominal_w_px = int(round(photo.inner_w_px * scale_factor))
+    nominal_h_px = int(round(photo.inner_h_px * scale_factor))
+    assert nominal_w_px > 0
+    assert nominal_h_px > 0
+    shrunk._apply_grid_constrained_size(cfg, nominal_w_px, nominal_h_px)
+    return shrunk
+
+
 def _shrink_largest_photos_once(
     photos: list[Photo], cfg: Config, shrink_count: int
 ) -> tuple[list[Photo], list[int], list[str], bool]:
@@ -3248,8 +3265,87 @@ def plan_pages_for_photos(
                 if solved is None:
                     raise RuntimeError("Page solver produced no result")
 
-                pages.append(solved.page)
                 selected_ids = solved.selected_photo_ids
+                remaining_after_page = [
+                    photo for photo in remaining if photo.id not in selected_ids
+                ]
+                if len(remaining_after_page) == 1:
+                    singleton_leftover = remaining_after_page[0]
+                    retry_pool = [
+                        photo
+                        for photo in remaining
+                        if photo.id in selected_ids or photo.id == singleton_leftover.id
+                    ]
+                    retry_pool = [
+                        _shrink_page_photo_by_ratio(photo, cfg, 0.9)
+                        for photo in retry_pool
+                    ]
+                    retry_attempt = solve_idx
+                    retry_seed = seed + retry_attempt
+                    _debug_pool_progress(
+                        cfg,
+                        (
+                            f"page {page_no}: singleton retry attempt with "
+                            f"{len(retry_pool)} photos after 10% shrink "
+                            f"(leftover={singleton_leftover.id}, seed={retry_seed})"
+                        ),
+                    )
+                    retry_start = time.perf_counter()
+                    retry_solved = _solve_single_page_pool_fit_only(
+                        retry_pool,
+                        cfg,
+                        seed=retry_seed,
+                        require_all=True,
+                    )
+                    retry_duration = time.perf_counter() - retry_start
+                    solve_idx += 1
+                    retry_record = {
+                        "type": "singleton_retry",
+                        "ts": dt.datetime.utcnow().isoformat() + "Z",
+                        "page_no": page_no,
+                        "solve_attempt": retry_attempt,
+                        "seed": retry_seed,
+                        "page_time": cfg.page_time,
+                        "duration_s": retry_duration,
+                        "selected_count": 0,
+                        "leftover_photo_id": singleton_leftover.id,
+                        "retry_pool_count": len(retry_pool),
+                        "scale_factor": 0.9,
+                    }
+                    if retry_solved is not None:
+                        retry_record["selected_count"] = len(
+                            retry_solved.selected_photo_ids
+                        )
+                    if (
+                        retry_solved is not None
+                        and retry_solved.selected_photo_ids
+                        == {photo.id for photo in retry_pool}
+                    ):
+                        solved = retry_solved
+                        selected_ids = solved.selected_photo_ids
+                        remaining_after_page = []
+                        retry_record["result"] = "accepted"
+                        _debug_pool_progress(
+                            cfg,
+                            (
+                                f"page {page_no}: singleton retry accepted; "
+                                f"absorbed leftover photo {singleton_leftover.id}"
+                            ),
+                        )
+                    else:
+                        retry_record["result"] = "rejected"
+                        _debug_pool_progress(
+                            cfg,
+                            (
+                                f"page {page_no}: singleton retry rejected; "
+                                f"keeping original selection and leftover photo "
+                                f"{singleton_leftover.id} for next page"
+                            ),
+                        )
+                    if on_rough_attempt is not None:
+                        on_rough_attempt(retry_record)
+
+                pages.append(solved.page)
                 if on_committed_page is not None:
                     on_committed_page(
                         solved.page, page_index_offset + len(pages) - 1
@@ -3262,7 +3358,7 @@ def plan_pages_for_photos(
                     ),
                 )
                 pinned_remaining.difference_update(selected_ids)
-                remaining = [photo for photo in remaining if photo.id not in selected_ids]
+                remaining = remaining_after_page
                 _debug_pool_progress(
                     cfg,
                     f"remaining after page {page_no}: {len(remaining)} photos",
